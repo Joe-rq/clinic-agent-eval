@@ -1,0 +1,24 @@
+[project]
+name = "clinic-eval"
+version = "0.1.0"
+description = "Rubric-graded evaluation harness for clinical consultation agents: mock clinic, authoritative traces, weighted rubrics, two-axis failure taxonomy"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Joe-rq" }]
+keywords = ["agent-evaluation", "clinical-simulation", "rubric", "llm-agent"]
+dependencies = []
+
+# 直接从克隆目录运行（`uv run python -m clinic_eval`），不打包、不安装。
+[tool.uv]
+package = false
+
+# 开发期静态检查，不进运行依赖：`uvx ruff check .`
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# UP017：datetime.UTC 是 3.11+ 才有的，要兼容 3.10 必须用 timezone.utc。
+ignore = ["UP017"]

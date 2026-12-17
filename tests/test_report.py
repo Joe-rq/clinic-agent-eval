@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import unittest
+
+from helpers import chart, envelope, prescription, ts, valid_case
+
+from clinic_eval.analyze import summarize
+from clinic_eval.report import delta, fmt, format_duration, render
+
+
+def complete(**overrides) -> dict:
+    snapshot = chart(chiefComplaint="咳嗽两天", history="两天前开始咳嗽", allergy="否认药物过敏史")
+    snapshot.update(overrides)
+    return snapshot
+
+
+def issued(frequency: str) -> dict:
+    row = prescription(frequency=frequency)
+    return envelope(
+        "prescriptions_issued",
+        action="rx-1",
+        input={"rows": [row]},
+        output={"accepted": [{"index": 0, "row": row}], "rejected": []},
+    )
+
+
+class FormatTests(unittest.TestCase):
+    def test_fmt(self) -> None:
+        self.assertEqual(fmt(None), "—")
+        self.assertEqual(fmt(""), "—")
+        self.assertEqual(fmt("a|b\nc"), "a\\|b<br>c")
+        self.assertEqual(fmt(["x"]), '["x"]')
+
+    def test_format_duration(self) -> None:
+        self.assertEqual(format_duration(None), "—")
+        self.assertEqual(format_duration(0), "0分00秒")
+        self.assertEqual(format_duration(75.9), "1分15秒")
+
+    def test_delta(self) -> None:
+        self.assertEqual(delta(5, 4.5), "+0.5")
+        self.assertEqual(delta(5, None), "—")
+
+
+class RenderTests(unittest.TestCase):
+    def test_sections_and_case_row(self) -> None:
+        snapshot = complete(
+            tests=[{"name": "test-alpha", "status": "resulted", "result": "ok"}],
+            diagnosis=[{"name": "dx-alpha", "certainty": "confirmed"}],
+        )
+        summary = summarize(valid_case(snapshot=snapshot), metadata={"agent": "scripted", "mode": "tools"})
+        report = render(summary)
+        for heading in (
+            "## 1. 运行概览",
+            "## 2. 病例概览",
+            "## 3. 失效分类（工程轴）",
+            "## 5. 时间消耗",
+            "## 6. 证据边界",
+        ):
+            self.assertIn(heading, report)
+        self.assertIn('| case-1 | 3 | 0分00秒 | 1 | 1 | 1 | ["dx-alpha"] | 0 | 0 | 0 | 已提交 | 否 | 有 |', report)
+        self.assertIn("| agent | scripted |", report)
+        self.assertIn("| 交互模式 | tools |", report)
+        self.assertIn("| 未记录到工程失效 | 0 |", report)
+        self.assertNotIn("## 4. 计划与实际不一致", report)
+
+    def test_failures_and_mismatches_are_listed(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", input={"question": "多久了？"}),
+            envelope("catalog_search", action="c-1", status="failed", errorCode="RATE_LIMITED"),
+            issued("每日3次"),
+            envelope(
+                "chart_snapshot", action="s-1", output=complete(prescriptions=[prescription(frequency="每日2次")])
+            ),
+            envelope("case_submitted", action="p-1"),
+        ]
+        report = render(summarize(events))
+        self.assertIn("| E10 catalog_rate_limited | 1 |", report)
+        self.assertIn("| E13 plan_state_mismatch | 1 |", report)
+        self.assertIn("## 4. 计划与实际不一致（E13）", report)
+        self.assertIn(
+            "| case-1 | 2026-01-01T00:00:00.000Z | prescriptions_issued | frequency | 每日3次 | 每日2次 |", report
+        )
+        self.assertIn(
+            "| case-1 | 2026-01-01T00:00:00.000Z | E10 catalog_rate_limited | catalog_search | 推断 | RATE_LIMITED |",
+            report,
+        )
+
+    def test_gaps_are_listed(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", ts=ts(0)),
+            envelope("results_read", action="r-1", ts=ts(90)),
+            envelope("chart_snapshot", action="s-1", ts=ts(91), output=complete()),
+            envelope("case_submitted", action="p-1", ts=ts(92)),
+        ]
+        report = render(summarize(events))
+        self.assertIn(
+            "| case-1 | 2026-01-01T00:00:00+00:00 | 2026-01-01T00:01:30+00:00 | 90.0 | question_asked | results_read |",
+            report,
+        )
+
+    def test_no_gaps_row(self) -> None:
+        self.assertIn("| — | — | — | 0 | — | — |", render(summarize(valid_case(snapshot=complete()))))
+
+    def test_baseline_columns(self) -> None:
+        baseline = summarize([envelope("run_started", case_id=None)])
+        summary = summarize([envelope("run_started", case_id=None), *valid_case(snapshot=complete())])
+        report = render(summary, baseline)
+        self.assertIn("| 指标 | 基线 | 本轮 | 变化 |", report)
+        self.assertIn("| 事件总数 | 1 | 4 | +3 |", report)
+        self.assertIn("| 病例数 | 0 | 1 | +1 |", report)
+        self.assertIn("| 字段完整率 | 100.00% | 100.00% | +0.00pp |", report)
+        self.assertIn("| agent | — | — | — |", report)
+
+    def test_without_baseline_has_no_baseline_columns(self) -> None:
+        report = render(summarize(valid_case(snapshot=complete())))
+        self.assertIn("| 指标 | 数值 |", report)
+        self.assertNotIn("基线", report)
+
+
+if __name__ == "__main__":
+    unittest.main()
