@@ -1,0 +1,13 @@
+# 过程材料与生成物：不入库
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+runs/
+.DS_Store
+
+# 本机评审配置：因机器而异，不入库
+.claude/dev-launch.review.md
+_work/
