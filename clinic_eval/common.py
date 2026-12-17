@@ -1,23 +1,35 @@
-"""Small shared helpers: timestamps, JSON/JSONL IO and content hashing."""
+"""Small shared helpers: timestamps, JSON/JSONL IO and text writing."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 
-def utc_now_iso() -> str:
-    """Return the current UTC time as an ISO-8601 string ending in ``Z``."""
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+def try_parse_ts(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp (a trailing ``Z`` means UTC); ``None`` when invalid."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
-def parse_ts(value: Any) -> datetime:
-    """Parse an ISO-8601 timestamp; a trailing ``Z`` means UTC."""
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+def is_nonnegative_number(value: Any) -> bool:
+    """True for an int or float that is not negative; booleans do not count."""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value >= 0
+
+
+def write_text(path: Path | str, text: str) -> Path:
+    """Write UTF-8 text, creating parent directories."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return target
 
 
 def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
@@ -39,10 +51,8 @@ def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
 
 def write_jsonl(path: Path | str, events: Iterable[dict[str, Any]]) -> int:
     """Write events as JSONL and return the number of lines written."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     rows = [json.dumps(event, ensure_ascii=False) for event in events]
-    target.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
+    write_text(path, "\n".join(rows) + ("\n" if rows else ""))
     return len(rows)
 
 
@@ -51,13 +61,4 @@ def load_json(path: Path | str) -> Any:
 
 
 def dump_json(path: Path | str, data: Any) -> Path:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return target
-
-
-def canonical_hash(data: Any) -> str:
-    """SHA-256 of a canonical JSON encoding (sorted keys, no whitespace)."""
-    payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")

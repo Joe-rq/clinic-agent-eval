@@ -25,35 +25,44 @@
 
 | 字段 | 说明 |
 |---|---|
-| `ts` | ISO-8601 时间戳，必须带时区；同一 run 内单调不减 |
+| `ts` | ISO-8601 时间戳，必须带时区；同一文件内单调不减 |
 | `runId` | 一次运行一个；一个文件里只能出现一个 |
 | `caseId` | 病例标识；运行级事件为 `null` |
 | `actionId` | 全文件唯一 |
-| `tool` | 工具名，同时就是事件类型（显式的 `type` 字段优先） |
+| `tool` | 工具名，同时就是事件类型 |
 | `input` / `output` | 结构化对象，不放大段页面文本 |
 | `durationMs` | 非负数 |
 | `status` | `success` / `failed` / `partial` / `skipped` |
 | `errorCode` | 失败时的机器可读错误码 |
+| `failureId`（可选） | harness 给事件显式贴的工程失效码，如 `"E02"`；优先级最高，见[失效分类](failure-taxonomy.md) |
+| `type`（可选） | 显式事件类型；不写时以 `tool` 为准 |
 
 ## 工具词表
 
-| 工具 | 层级 | 输入 | 输出 |
-|---|---|---|---|
-| `run_started` / `run_completed` | 运行 | 运行配置 | — |
-| `chart_read` | 病例 | — | 当前病历 |
-| `question_asked` | 病例 | `question` | `reply`、命中的话题 |
-| `catalog_search` | 病例 | `kind`、`query` | 候选项 |
-| `tests_ordered` | 病例 | `names` | `accepted`、`rejected` |
-| `results_read` | 病例 | — | `status`（`ready` / `pending`）、结果 |
-| `diagnosis_saved` | 病例 | `items`（整体替换） | 归档的诊断 |
-| `prescriptions_issued` | 病例 | `rows`（追加） | `accepted`、`rejected` |
-| `treatments_issued` | 病例 | `items`（追加） | `accepted`、`rejected` |
-| `instructions_saved` | 病例 | `text`（整体替换） | 归档的嘱托 |
-| `chart_snapshot` | 病例 | — | 病历终态 |
-| `case_submitted` | 病例 | — | `timeBudgetExhausted`、`remainingSeconds` |
-| `error` / `handoff` | 任意 | — | — |
+| 工具 | 层级 | 输入 | 输出 | 写入方式 |
+|---|---|---|---|---|
+| `run_started` / `run_completed` | 运行 | 运行配置 | — | — |
+| `chart_read` | 病例 | — | 当前病历 | — |
+| `question_asked` | 病例 | `question` | `reply`、命中的话题 | — |
+| `catalog_search` | 病例 | `kind`、`query` | 候选项 | — |
+| `tests_ordered` | 病例 | `names` | `accepted`、`rejected` | 追加 |
+| `results_read` | 病例 | — | `status`（`ready` / `pending`）、结果 | — |
+| `diagnosis_saved` | 病例 | `items` | 归档的诊断 | 整体替换 |
+| `prescriptions_issued` | 病例 | `rows` | `accepted`、`rejected` | 追加 |
+| `treatments_issued` | 病例 | `items` | `accepted`、`rejected` | 追加 |
+| `instructions_saved` | 病例 | `instructions` | 归档的嘱托 | 整体替换 |
+| `chart_snapshot` | 病例 | — | 病历终态 | — |
+| `case_submitted` | 病例 | — | `timeBudgetExhausted`、`remainingSeconds` | — |
+| `error` / `handoff` | 任意 | — | — | — |
 
 不在词表里的工具名可以出现，校验时给警告而不是报错，留给自定义 harness 使用。
+
+### 写入工具的两种语义
+
+- **追加**：每次调用往病历里加行。输出里的 `accepted` 列出被诊所收下的行（带输入里的 `index`），`rejected` 列出被拒的行；被拒的行没有进病历。
+- **整体替换**：每次调用覆盖整个字段，以最后一次成功写入为准。
+
+`analyze` 的 E13 审计按这两种语义把 agent 的计划和快照逐字段比对，见[失效分类](failure-taxonomy.md)。
 
 ## 病历快照
 
@@ -62,12 +71,14 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `chiefComplaint`、`history`、`pastHistory`、`familyHistory`、`allergy`、`physicalExam`、`instructions` | 字符串 | 文本字段，可为空 |
-| `tests` | 列表 | 每项 `{name, status, result}`，`status` 为 `resulted` 或 `pending` |
-| `diagnosis` | 列表 | 每项 `{name, certainty}` |
+| `tests` | 列表 | 每项 `{name, status, result}`，`status` 只能是 `resulted` 或 `pending` |
+| `diagnosis` | 列表 | 每项 `{name, certainty}`，`certainty` 只能是 `confirmed` 或 `possible` |
 | `prescriptions` | 列表 | 每项 `{medication, route, dose, doseUnit, frequency, days, quantity, quantityUnit}` |
 | `treatments` | 列表 | 每项 `{name, frequency, total}` |
 | `remainingSeconds` | 数值或 `null` | 快照时刻的剩余时间预算 |
 | `timeBudgetExhausted` | 布尔 | 是否因预算耗尽被提交 |
+
+`allergy`、`chiefComplaint`、`history` 三项在已提交的终态里不能为空，缺了记 E12。
 
 ## 结构规则
 
@@ -85,11 +96,17 @@
 
 ## 隐私规则
 
-校验遇到以下内容一律判错，需要先跑 `redact`：
+规则只在一处定义（`clinic_eval/privacy.py`），`validate` 和 `redact` 共用：`validate` 判错的每一类，`redact` 都能清掉。检查的是解码后的每个字符串字段，报错时给出所在位置。
 
-- 邮箱、手机号、令牌 / Cookie；
-- 身份字段：`demographic`、`patientName`、`realName`、`accountId`；
-- 个人绝对路径（用户目录、临时目录、Windows 盘符路径、UNC 路径）；
-- 整页文本：`observation` / `before` / `after` / `input` / `output` 下的 `text` 键，或 HTML 页面标记。
+| 内容 | `validate` | `redact` |
+|---|---|---|
+| 邮箱、手机号 | 判错 | 替换为占位符 |
+| 令牌、Cookie、私钥块 | 判错 | 替换为占位符（私钥整块替换，不只换头部） |
+| 个人绝对路径：盘符路径、UNC 路径、用户 / 临时 / 系统目录 | 判错 | 替换为 `[PATH]` |
+| 身份字段：`demographic`、`patientName`、`realName`、`accountId` | 判错 | 删除 |
+| 任意深度的 `text` 键 | 判错 | 删除 |
+| HTML 页面标记 | 判错 | **不处理** |
 
-`redact` 会把这些替换成占位符并丢弃 `text` 键，但保留 `question_asked` 的问题文本。
+`text` 这个键名保留给页面转储，结构化文本各用自己的键名（`question`、`reply`、`instructions`、`error`）。
+
+HTML 页面内容 `redact` 清不掉：这类问题要在采集端改成结构化字段，脱敏解决不了。

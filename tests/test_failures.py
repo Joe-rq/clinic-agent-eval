@@ -2,90 +2,112 @@ from __future__ import annotations
 
 import unittest
 
-from helpers import envelope
-
 from clinic_eval.failures import (
-    CLINICAL_FAMILIES,
+    CONTENT_HINTS,
     ERROR_CODE_FAILURES,
     HARNESS_FAILURES,
+    RATE_LIMIT_WORDS,
+    classify,
     classify_failure,
     failure_label,
+    is_error_event,
 )
+from helpers import envelope
+
+
+def failed(tool: str = "custom_tool", error: object = "something went wrong", **overrides: object) -> dict:
+    """A failed event whose error text sits in ``output.error``."""
+    return envelope(tool, status="failed", output={"error": error}, **overrides)  # type: ignore[arg-type]
 
 
 class TaxonomyTests(unittest.TestCase):
     def test_codes_are_contiguous_and_every_mapped_code_exists(self) -> None:
         self.assertEqual(sorted(HARNESS_FAILURES), [f"E{number:02d}" for number in range(1, 15)])
         self.assertEqual(set(ERROR_CODE_FAILURES.values()), set(HARNESS_FAILURES))
-        self.assertEqual(len(CLINICAL_FAMILIES), 5)
+
+    def test_every_content_hint_reaches_its_code(self) -> None:
+        for code, words in CONTENT_HINTS:
+            for word in words:
+                with self.subTest(word=word):
+                    self.assertEqual(classify_failure(failed(error=f"error: {word}")), code)
+        for word in RATE_LIMIT_WORDS:
+            with self.subTest(word=word):
+                self.assertEqual(classify_failure(failed(error=word)), "E10")
 
     def test_label(self) -> None:
         self.assertEqual(failure_label("E05"), "E05 async_result_wait")
         self.assertEqual(failure_label("E99"), "E99")
 
 
-class ClassifyTests(unittest.TestCase):
-    def test_explicit_tag_wins_over_code_and_content(self) -> None:
+class PrecedenceTests(unittest.TestCase):
+    def test_explicit_tag_wins_and_reports_its_source(self) -> None:
         event = envelope(
             "results_read", failureId="E03", errorCode="RESULTS_PENDING", status="failed", output={"error": "timed out"}
         )
-        self.assertEqual(classify_failure(event), "E03")
+        self.assertEqual(classify(event), ("E03", "tagged", "tagged by harness"))
 
     def test_error_code_wins_over_content(self) -> None:
-        event = envelope("chart_read", status="failed", errorCode="RATE_LIMITED", output={"error": "timed out"})
-        self.assertEqual(classify_failure(event), "E10")
+        event = failed(error="timed out", errorCode="RATE_LIMITED")
+        self.assertEqual(classify(event).source, "error_code")
+        self.assertEqual(classify(event).code, "E10")
+
+    def test_unknown_failure_id_does_not_count_as_a_tag(self) -> None:
+        event = failed(errorCode="RATE_LIMITED", failureId="E99")
+        self.assertEqual(classify(event).code, "E10")
+        self.assertEqual(classify(event).source, "error_code")
 
     def test_every_mapped_error_code(self) -> None:
         for code, expected in ERROR_CODE_FAILURES.items():
             with self.subTest(code=code):
-                self.assertEqual(classify_failure(envelope("chart_read", status="failed", errorCode=code)), expected)
+                self.assertEqual(classify_failure(failed(errorCode=code)), expected)
 
-    def test_exhausted_budget_is_not_a_generic_timeout(self) -> None:
-        event = envelope("case_submitted", output={"error": "timed out"}, timeBudgetExhausted=True)
-        self.assertEqual(classify_failure(event), "E14")
+    def test_budget_flag_is_a_case_level_fact_not_an_event_failure(self) -> None:
+        self.assertIsNone(classify(envelope("case_submitted", output={"timeBudgetExhausted": True})))
+        self.assertEqual(classify_failure(failed(errorCode="TIME_BUDGET_EXHAUSTED")), "E14")
+
+
+class ContentTests(unittest.TestCase):
+    def test_successful_events_are_never_classified_by_content(self) -> None:
+        reply = {"reply": "上次医院系统超时，没做成"}
+        self.assertIsNone(classify(envelope("question_asked", input={"question": "哪里不舒服？"}, output=reply)))
+        self.assertIsNone(classify(envelope("catalog_search", output={"items": [{"name": "目录甲"}]})))
+
+    def test_only_the_error_text_is_read(self) -> None:
         event = envelope(
-            "case_submitted", status="failed", errorCode="TIME_BUDGET_EXHAUSTED", output={"error": "timed out"}
+            "question_asked", status="failed", input={"question": "提交了吗"}, output={"error": "timed out"}
         )
-        self.assertEqual(classify_failure(event), "E14")
+        self.assertEqual(classify_failure(event), "E11")
+        event = envelope("catalog_search", status="failed", output={"error": "bad input", "note": "目录里没有"})
+        self.assertIsNone(classify(event))
 
-    def test_result_wait_and_patient_reply_wait_are_separated(self) -> None:
-        self.assertEqual(
-            classify_failure(envelope("results_read", status="failed", output={"error": "wait timed out"})), "E05"
-        )
-        self.assertEqual(
-            classify_failure(envelope("question_asked", status="failed", output={"error": "wait timed out"})), "E11"
-        )
-        self.assertEqual(
-            classify_failure(envelope("chart_read", status="failed", output={"error": "wait timed out"})), "E07"
-        )
+    def test_a_timeout_depends_on_what_was_being_waited_for(self) -> None:
+        self.assertEqual(classify_failure(failed("results_read", "wait timed out")), "E05")
+        self.assertEqual(classify_failure(failed("question_asked", "wait timed out")), "E11")
+        self.assertEqual(classify_failure(failed("chart_read", "wait timed out")), "E07")
+        self.assertEqual(classify_failure(failed("chart_read", "等待超时")), "E07")
 
-    def test_content_fallbacks(self) -> None:
-        cases = {
-            "E01": {"error": "Stale ref: element is not connected"},
-            "E02": {"error": "submit clicked twice, state unknown"},
-            "E03": {"error": "ambiguous option"},
-            "E04": {"error": "empty row blocks submit"},
-            "E08": {"error": "catalog search returned no result"},
-            "E05": {"error": "result not ready"},
-            "E06": {"error": "score not available"},
-        }
-        for expected, output in cases.items():
-            with self.subTest(expected=expected):
-                self.assertEqual(classify_failure(envelope("custom_tool", status="failed", output=output)), expected)
+    def test_rate_limit_beats_timeout(self) -> None:
+        self.assertEqual(classify_failure(failed("catalog_search", "rate limit, request timeout")), "E10")
 
-    def test_rate_limit_and_timeout_by_content(self) -> None:
-        self.assertEqual(
-            classify_failure(envelope("catalog_search", status="failed", output={"error": "Rate limit exceeded"})),
-            "E10",
-        )
-        self.assertEqual(
-            classify_failure(envelope("catalog_search", status="failed", output={"error": "请求过于频繁"})), "E10"
-        )
-        self.assertEqual(classify_failure(envelope("custom_tool", status="success", output={"note": "ok"})), None)
-        self.assertEqual(classify_failure(envelope("step_timeout", output={"error": "anything"})), "E07")
+    def test_specific_causes_beat_generic_keywords(self) -> None:
+        self.assertEqual(classify_failure(failed(error="empty row blocks submit")), "E04")
+        self.assertEqual(classify_failure(failed(error="ambiguous option")), "E03")
+        self.assertEqual(classify_failure(failed(error="catalog search returned no result")), "E08")
 
-    def test_unclassified_failure_is_not_labelled_trace_incomplete(self) -> None:
-        self.assertIsNone(classify_failure(envelope("custom_tool", status="failed", errorCode="SOMETHING_ELSE")))
+    def test_error_text_may_sit_in_output_error_only(self) -> None:
+        event = envelope("custom_tool", status="failed", errorCode=None, output={"error": "stale ref"})
+        self.assertEqual(classify(event).evidence, "matched 'stale' in output.error")
+
+    def test_unclassified_failure_is_left_unlabelled(self) -> None:
+        self.assertIsNone(classify(failed(errorCode="SOMETHING_ELSE")))
+
+
+class ErrorEventTests(unittest.TestCase):
+    def test_is_error_event(self) -> None:
+        self.assertTrue(is_error_event(envelope("chart_read", status="failed")))
+        self.assertTrue(is_error_event(envelope("error")))
+        self.assertFalse(is_error_event(envelope("chart_read", status="partial")))
+        self.assertFalse(is_error_event(envelope("chart_read")))
 
 
 if __name__ == "__main__":

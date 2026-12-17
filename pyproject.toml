@@ -22,3 +22,6 @@ target-version = "py310"
 select = ["E", "F", "W", "I", "B", "UP"]
 # UP017：datetime.UTC 是 3.11+ 才有的，要兼容 3.10 必须用 timezone.utc。
 ignore = ["UP017"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["clinic_eval", "helpers"]

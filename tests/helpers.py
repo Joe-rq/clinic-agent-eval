@@ -1,12 +1,16 @@
 """Builders for synthetic traces. Nothing here resembles a real patient.
 
-Strings that look like contact details are assembled at run time so that the
-test sources themselves stay clean under ``leak-scan``.
+Strings that look like contact details or credentials are assembled at run
+time so that the test sources themselves stay clean under ``leak-scan``.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 from typing import Any
+
+from clinic_eval.cli import main as cli_main
 
 EMAIL_LIKE = "person@" + "corp.example"
 PHONE_LIKE = "138" + "00138000"
@@ -15,6 +19,7 @@ PERSONAL_PATH_LIKE = "/" + "Users/" + "someone/out.png"
 WINDOWS_PATH_LIKE = "C:" + "\\Users\\" + "someone\\out.png"
 UNC_PATH_LIKE = "\\\\" + "server\\share\\out.png"
 FULL_PAGE_LIKE = "<" + "!doctype html><html><body>x</body></html>"
+PRIVATE_KEY_LIKE = "-----BEGIN " + "PRIVATE KEY-----" + "\n" + "ZmFrZQ==" * 3 + "\n" + "-----END " + "PRIVATE KEY-----"
 
 
 def ts(seconds: float = 0.0) -> str:
@@ -84,6 +89,13 @@ def chart(**overrides: Any) -> dict[str, Any]:
     return snapshot
 
 
+def complete(**overrides: Any) -> dict[str, Any]:
+    """A snapshot whose interview is complete, so no E12 audit fires."""
+    snapshot = chart(chiefComplaint="咳嗽两天", history="两天前开始咳嗽", allergy="否认药物过敏史")
+    snapshot.update(overrides)
+    return snapshot
+
+
 def valid_case(suffix: str = "a", snapshot: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """A minimal well-formed case: a question, a snapshot, a submission."""
     return [
@@ -99,3 +111,28 @@ def valid_case(suffix: str = "a", snapshot: dict[str, Any] | None = None) -> lis
 
 def valid_trace() -> list[dict[str, Any]]:
     return [envelope("run_started", case_id=None, action="run-0", input={"caseIds": ["case-1"]}), *valid_case()]
+
+
+def issued(*rows: dict[str, Any], accepted: tuple[int, ...] | None = None) -> dict[str, Any]:
+    """A ``prescriptions_issued`` event; ``accepted`` lists the input rows the clinic took (all by default)."""
+    accepted = tuple(range(len(rows))) if accepted is None else accepted
+    return envelope(
+        "prescriptions_issued",
+        action="rx-1",
+        input={"rows": list(rows)},
+        output={"accepted": [{"index": index, "row": rows[index]} for index in accepted], "rejected": []},
+    )
+
+
+def case_with(snapshot: dict[str, Any], *before: dict[str, Any]) -> list[dict[str, Any]]:
+    """A submitted case with one question, then ``before``, then snapshot and submission."""
+    question = envelope("question_asked", action="q-1", input={"question": "多久了？"})
+    return [question, *before, *valid_case(snapshot=snapshot)[1:]]
+
+
+def run_cli(*arguments: str) -> tuple[int, str]:
+    """Run the command line with stdout and stderr captured."""
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+        code = cli_main(list(arguments))
+    return code, buffer.getvalue()

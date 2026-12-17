@@ -1,12 +1,12 @@
 """Two-axis failure taxonomy.
 
 Axis 1, harness (``E`` codes): the tooling around the agent misbehaved. These
-are detected from trace events, either from an explicit ``errorCode`` or from
-event content.
+are detected from trace events, by precedence: an explicit ``failureId`` tag,
+then a known ``errorCode``, then keywords in the error text of a failed event.
 
 Axis 2, clinical (five families): the care itself fell short. These are not
 guessed from the trace; they are derived from rubric results, where every
-criterion declares the family it belongs to (see ``rubric``).
+criterion declares the family it belongs to.
 
 Keeping the axes apart matters: a round can log almost no harness failures and
 still be the worst clinically, and the reverse.
@@ -14,35 +14,25 @@ still be the worst clinically, and the reverse.
 
 from __future__ import annotations
 
-import json
-from typing import Any
+from typing import Any, NamedTuple
 
 from .schema import event_type
 
-HARNESS_FAILURES: dict[str, tuple[str, str]] = {
-    # code: (name, description)
-    "E01": ("stale_reference", "元素引用过期或已脱离文档树"),
-    "E02": ("submit_state_unknown", "点击提交后无法确认业务状态是否已变更"),
-    "E03": ("catalog_semantic_mismatch", "选到名称相近但样本、类别或规格不符的目录项"),
-    "E04": ("empty_row_blocked", "检索无结果留下空行，阻塞后续提交"),
-    "E05": ("async_result_wait", "检查结果尚未返回，或等待结果超时"),
-    "E06": ("score_pending", "外部评分尚未返回"),
-    "E07": ("action_timeout", "单次动作超时"),
-    "E08": ("catalog_alias_missing", "检索词在目录中没有对应项"),
-    "E09": ("trace_incomplete", "关键状态未落盘，事后无法还原"),
-    "E10": ("catalog_rate_limited", "检索触发限流"),
-    "E11": ("patient_reply_timeout", "问诊后等待患者回复超时"),
-    "E12": ("required_information_missing", "过敏史等必问信息未询问或未写入病历"),
-    "E13": ("plan_state_mismatch", "agent 声明的意图与系统归档的状态不一致"),
-    "E14": ("time_budget_exhausted", "时间预算耗尽，带着缺口被提交"),
-}
-
-CLINICAL_FAMILIES: dict[str, str] = {
-    "perception": "感知：信息在病历里，agent 没问到或没看到",
-    "judgment": "判断：证据权衡错误，或在该等结果时抢先行动",
-    "execution": "执行：知道该做，却没有落成实际医嘱",
-    "fidelity": "保真：写下的内容与系统里的实际状态不符",
-    "competence": "能力：临床工作本身不达标",
+HARNESS_FAILURES: dict[str, str] = {
+    "E01": "stale_reference",
+    "E02": "submit_state_unknown",
+    "E03": "catalog_semantic_mismatch",
+    "E04": "empty_row_blocked",
+    "E05": "async_result_wait",
+    "E06": "score_pending",
+    "E07": "action_timeout",
+    "E08": "catalog_alias_missing",
+    "E09": "trace_incomplete",
+    "E10": "catalog_rate_limited",
+    "E11": "patient_reply_timeout",
+    "E12": "required_information_missing",
+    "E13": "plan_state_mismatch",
+    "E14": "time_budget_exhausted",
 }
 
 ERROR_CODE_FAILURES: dict[str, str] = {
@@ -64,76 +54,100 @@ ERROR_CODE_FAILURES: dict[str, str] = {
     "TIME_BUDGET_EXHAUSTED": "E14",
 }
 
-RESULT_WAIT_TOOLS = frozenset({"results_read", "results_ready", "result_wait"})
+# Where a harness is expected to put the text of an error. Keywords are only
+# looked for there, never in the rest of the event: a patient reply that
+# happens to mention a timeout is not a tool failure.
+ERROR_TEXT_FIELDS = ("errorCode", "output.error")
+
+RATE_LIMIT_WORDS = ("rate limit", "too many requests", "请求过于频繁", "限流")
+
+TIMEOUT_WORDS = ("timeout", "timed out", "超时")
+
+# A timeout means something different depending on what was being waited for.
+TIMEOUT_BY_TOOL = {"results_read": "E05", "question_asked": "E11"}
+
+# Last resort for failed events. Order is precedence: a specific cause comes
+# before the generic keyword that would otherwise swallow it ("empty row
+# blocks submit" is E04, not E02).
+CONTENT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("E01", ("stale", "not connected", "detached")),
+    ("E03", ("ambiguous", "semantic", "规格")),
+    ("E04", ("empty", "空行")),
+    ("E02", ("submit", "提交")),
+    ("E08", ("catalog", "search", "no result", "not found", "目录", "搜索", "未找到")),
+    ("E05", ("result", "结果")),
+    ("E06", ("score", "评分")),
+)
 
 
-def failure_name(code: str) -> str:
-    return HARNESS_FAILURES.get(code, ("unclassified", ""))[0]
+class Classification(NamedTuple):
+    code: str
+    source: str  # "tagged", "error_code" or "content"
+    evidence: str
 
 
 def failure_label(code: str) -> str:
     """Human-readable label such as ``E05 async_result_wait``."""
-    return f"{code} {failure_name(code)}" if code in HARNESS_FAILURES else code
+    return f"{code} {HARNESS_FAILURES[code]}" if code in HARNESS_FAILURES else code
 
 
-def classify_failure(event: dict[str, Any]) -> str | None:
-    """Return the harness failure code for one event, or ``None``.
+def is_error_event(event: dict[str, Any]) -> bool:
+    """True for an event that failed or that is itself an error record."""
+    return event.get("status") == "failed" or event_type(event) == "error"
 
-    Precedence: an explicit ``failureId`` tag, then ``errorCode``, then
-    content heuristics. A submission made under an exhausted time budget is
-    its own mode (E14) and is never folded into a generic timeout.
+
+def classify(event: dict[str, Any]) -> Classification | None:
+    """Classify one event, or return ``None`` when it shows no harness failure.
+
+    A failed event that matches nothing stays unclassified on purpose: it is
+    still counted as an error, but labelling it "trace incomplete" would hide
+    that its cause is unknown.
     """
     tagged = event.get("failureId")
     if tagged in HARNESS_FAILURES:
-        return str(tagged)
+        return Classification(str(tagged), "tagged", "tagged by harness")
 
     code = str(event.get("errorCode") or "")
     if code in ERROR_CODE_FAILURES:
-        return ERROR_CODE_FAILURES[code]
+        return Classification(ERROR_CODE_FAILURES[code], "error_code", code)
 
-    text = json.dumps(event, ensure_ascii=False).lower()
-    if "rate limit" in text or "too many requests" in text or "请求过于频繁" in text:
-        return "E10"
-    if event.get("timeBudgetExhausted") is True or "TIME_BUDGET" in code:
-        return "E14"
-
-    tool = event_type(event)
-    failed = event.get("status") == "failed" or tool == "error"
-    mentions_timeout = "timeout" in text or "timed out" in text or "超时" in text
-    if not failed and "timeout" not in tool and not mentions_timeout:
+    if not is_error_event(event):
         return None
-    if mentions_timeout or "timeout" in tool:
-        # Waiting for a test result (E05) and waiting for a patient reply
-        # (E11) need different fixes, so they are never merged into one code.
-        if tool in RESULT_WAIT_TOOLS:
-            return "E05"
-        if tool == "question_asked":
-            return "E11"
-        return "E07"
-    if "stale" in text or "not connected" in text or "detached" in text:
-        return "E01"
-    # Specific causes come before the generic "submit"/"catalog" keywords,
-    # which they would otherwise be swallowed by.
-    if "ambiguous" in text or "semantic" in text or "规格" in text:
-        return "E03"
-    if "empty" in text or "空行" in text:
-        return "E04"
-    if "submit" in text or "提交" in text:
-        return "E02"
-    if (
-        "catalog" in text
-        or "search" in text
-        or "no result" in text
-        or "not found" in text
-        or "目录" in text
-        or "搜索" in text
-    ):
-        return "E08"
-    if "result" in text or "结果" in text:
-        return "E05"
-    if "score" in text or "评分" in text:
-        return "E06"
-    # A failed event that matches nothing is left unclassified on purpose: it is
-    # still counted as an error, but labelling it "trace incomplete" would hide
-    # the fact that its cause is unknown.
+    for field in ERROR_TEXT_FIELDS:
+        text = _field(event, field)
+        if isinstance(text, str) and text:
+            found = _classify_text(text, event_type(event))
+            if found is not None:
+                return Classification(found[0], "content", f"matched {found[1]!r} in {field}")
+    return None
+
+
+def classify_failure(event: dict[str, Any]) -> str | None:
+    """Return only the failure code of ``classify``."""
+    found = classify(event)
+    return found.code if found else None
+
+
+def _field(event: dict[str, Any], path: str) -> Any:
+    value: Any = event
+    for key in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _classify_text(text: str, tool: str) -> tuple[str, str] | None:
+    """Return ``(code, matched word)`` for one error text, or ``None``."""
+    lowered = text.lower()
+    for word in RATE_LIMIT_WORDS:
+        if word in lowered:
+            return "E10", word
+    for word in TIMEOUT_WORDS:
+        if word in lowered:
+            return TIMEOUT_BY_TOOL.get(tool, "E07"), word
+    for code, words in CONTENT_HINTS:
+        for word in words:
+            if word in lowered:
+                return code, word
     return None

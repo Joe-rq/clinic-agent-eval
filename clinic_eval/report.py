@@ -8,7 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .common import load_json
+from . import PROG
+from .common import load_json, write_text
 from .failures import failure_label
 
 
@@ -160,18 +161,13 @@ def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="clinic-eval report", description="Render a Markdown retrospective from a trace summary"
+        prog=f"{PROG} report", description="Render a Markdown retrospective from a trace summary"
     )
     parser.add_argument("summary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="Optional baseline summary.json for deltas")
     args = parser.parse_args(argv)
     baseline = load_json(args.baseline) if args.baseline else None
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(render(load_json(args.summary), baseline), encoding="utf-8")
+    write_text(args.output, render(load_json(args.summary), baseline))
     print(json.dumps({"output": str(args.output)}, ensure_ascii=False))
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

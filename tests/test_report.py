@@ -2,26 +2,9 @@ from __future__ import annotations
 
 import unittest
 
-from helpers import chart, envelope, prescription, ts, valid_case
-
 from clinic_eval.analyze import summarize
 from clinic_eval.report import delta, fmt, format_duration, render
-
-
-def complete(**overrides) -> dict:
-    snapshot = chart(chiefComplaint="咳嗽两天", history="两天前开始咳嗽", allergy="否认药物过敏史")
-    snapshot.update(overrides)
-    return snapshot
-
-
-def issued(frequency: str) -> dict:
-    row = prescription(frequency=frequency)
-    return envelope(
-        "prescriptions_issued",
-        action="rx-1",
-        input={"rows": [row]},
-        output={"accepted": [{"index": 0, "row": row}], "rejected": []},
-    )
+from helpers import complete, envelope, issued, prescription, ts, valid_case
 
 
 class FormatTests(unittest.TestCase):
@@ -67,7 +50,7 @@ class RenderTests(unittest.TestCase):
         events = [
             envelope("question_asked", action="q-1", input={"question": "多久了？"}),
             envelope("catalog_search", action="c-1", status="failed", errorCode="RATE_LIMITED"),
-            issued("每日3次"),
+            issued(prescription(frequency="每日3次")),
             envelope(
                 "chart_snapshot", action="s-1", output=complete(prescriptions=[prescription(frequency="每日2次")])
             ),
@@ -84,6 +67,12 @@ class RenderTests(unittest.TestCase):
             "| case-1 | 2026-01-01T00:00:00.000Z | E10 catalog_rate_limited | catalog_search | 推断 | RATE_LIMITED |",
             report,
         )
+
+    def test_exhausted_budget_shows_in_both_places(self) -> None:
+        events = valid_case(snapshot=complete(timeBudgetExhausted=True))
+        report = render(summarize(events))
+        self.assertIn("| 已提交 | 是 | 有 |", report)
+        self.assertIn("| E14 time_budget_exhausted | 1 |", report)
 
     def test_gaps_are_listed(self) -> None:
         events = [

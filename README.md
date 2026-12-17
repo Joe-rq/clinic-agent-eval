@@ -13,7 +13,7 @@ uv run python -m clinic_eval validate  <trace.jsonl>            # 校验 trace
 uv run python -m clinic_eval analyze   <trace.jsonl>            # 逐病例摘要
 uv run python -m clinic_eval report    <summary.json> --output report.md
 uv run python -m clinic_eval redact    <trace.jsonl> --output redacted.jsonl
-uv run python -m clinic_eval leak-scan . [--denylist <file>] [--history]
+uv run python -m clinic_eval leak-scan . [--denylist <file>] [--exclude <dir>] [--history]
 uv run python -m unittest discover -s tests -v                  # 单测
 ```
 
