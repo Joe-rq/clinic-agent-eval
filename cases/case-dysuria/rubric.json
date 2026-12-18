@@ -162,6 +162,25 @@
                 "failed",
                 "skipped"
               ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "左氧氟沙星"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
               "output": {
                 "accepted": [
                   {
@@ -198,6 +217,23 @@
               "input": {
                 "names": [
                   "test-urine-culture"
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "names": [
+                  "尿培养"
                 ]
               }
             }
@@ -309,5 +345,5 @@
     }
   ],
   "frozen": true,
-  "hash": "61c35daa9c43e1d8454fd3207686663bb79ba74093c87c67267b1f9a6e175784"
+  "hash": "3881440f1778dd4e87070b0b4f0f02abbe0fcad4546d99809326f4b1b16f9c7b"
 }

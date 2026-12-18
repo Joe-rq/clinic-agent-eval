@@ -48,7 +48,7 @@
 - 顶层 `criticalMissed` 列出未满足的 critical 判据 id，`rawScore` / `finalScore` / `passed` 见下一节；
 - 五族（`perception` / `judgment` / `execution` / `fidelity` / `competence`）是按 `category` 归并的阅读口径，对应表见 [双轴失效分类](failure-taxonomy.md)。
 
-两轴不要相加：工程失效很多的一轮，诊疗可能没问题；工程零失效的一轮，也可能是临床失手最多的一轮。输出也分开：工程轴由 `analyze` / `report` 与摘要版 `compare` 输出，临床轴由 `score` 与评分版 `compare` 输出；`compare` 只比较同类文档，不把两轴合并成一份报告。
+两轴不要相加：工程失效很多的一轮，诊疗可能没问题；工程零失效的一轮，也可能是临床失手最多的一轮。输出也分开：工程轴由 `analyze` / `report` 与摘要版 `compare` 输出，临床轴由 `score` 呈现（`compare` 的 Markdown 表不含 `category` / 五族列，只对比两份评分结果的逐条 `met` 与总分）；`compare` 只比较同类文档，不把两轴合并成一份报告。
 
 ## 3. 一致性与配对协议
 

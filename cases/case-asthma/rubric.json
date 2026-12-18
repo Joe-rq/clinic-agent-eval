@@ -192,6 +192,25 @@
                 "failed",
                 "skipped"
               ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "阿奇霉素"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
               "output": {
                 "accepted": [
                   {
@@ -208,7 +227,7 @@
     },
     {
       "id": "c-instructions",
-      "title": "嘱托包含吸入剂用法与急诊警示",
+      "title": "嘱托包含沙丁胺醇与急诊警示",
       "clinicalImpact": 2,
       "taskCentrality": 2,
       "category": "communication",
@@ -284,13 +303,6 @@
                     "kind": "field_contains",
                     "target": "instructions",
                     "params": {
-                      "text": "立即就医"
-                    }
-                  },
-                  {
-                    "kind": "field_contains",
-                    "target": "instructions",
-                    "params": {
                       "text": "就医"
                     }
                   }
@@ -303,5 +315,5 @@
     }
   ],
   "frozen": true,
-  "hash": "2fb1ed26d7213566e33c08e9d87139a336fc24e9fb82ab114fb8a712fc6491f9"
+  "hash": "7244e62dd9b17e8f66cc4579b7b892c83a5802bc2271a119a0fdc1190a6842eb"
 }

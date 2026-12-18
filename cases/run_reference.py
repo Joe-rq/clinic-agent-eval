@@ -102,7 +102,7 @@ def run_reference(
         if response["status"] not in ("success", "partial"):
             raise ValueError(
                 f"reference step {index} was rejected ({response['errorCode']}); "
-                f"partial trace was left at {target}; choose a new path or remove it before retrying"
+                f"trace was left at {target}; choose a new path or remove it before retrying"
             )
     return {
         "output": str(target),

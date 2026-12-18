@@ -20,30 +20,31 @@
 
 ```bash
 # 0. 进入仓库目录（git clone <repo-url> clinic-agent-eval && cd clinic-agent-eval）
+CASE=case-fever-cough
 mkdir -p /tmp/clinic-demo
 
 # 1. 校验 + 分析 + 生成复盘（trace 为内置参考运行）
-uv run python -m clinic_eval validate cases/case-fever-cough/reference.jsonl
-uv run python -m clinic_eval analyze  cases/case-fever-cough/reference.jsonl \
-  --output /tmp/clinic-demo/summary.json
-uv run python -m clinic_eval report   /tmp/clinic-demo/summary.json \
-  --output /tmp/clinic-demo/retrospective.md
+uv run python -m clinic_eval validate "cases/$CASE/reference.jsonl"
+uv run python -m clinic_eval analyze  "cases/$CASE/reference.jsonl" \
+  --output "/tmp/clinic-demo/$CASE.summary.json"
+uv run python -m clinic_eval report   "/tmp/clinic-demo/$CASE.summary.json" \
+  --output "/tmp/clinic-demo/$CASE.retrospective.md"
 
 # 2. 用冻结 rubric 评分（应输出 passed: true、finalScore: 1.0）
-uv run python -m clinic_eval score --rubric cases/case-fever-cough/rubric.json \
-  --trace cases/case-fever-cough/reference.jsonl --output /tmp/clinic-demo/score.json
+uv run python -m clinic_eval score --rubric "cases/$CASE/rubric.json" \
+  --trace "cases/$CASE/reference.jsonl" --output "/tmp/clinic-demo/$CASE.score.json"
 
 # 3. 复核 rubric：结构 / 矛盾 / 目录引用 / 参考运行可达
-uv run python -m clinic_eval lint-rubric cases/case-fever-cough/rubric.json \
-  --case cases/case-fever-cough/case.json \
-  --reference-run cases/case-fever-cough/reference.jsonl
+uv run python -m clinic_eval lint-rubric "cases/$CASE/rubric.json" \
+  --case "cases/$CASE/case.json" \
+  --reference-run "cases/$CASE/reference.jsonl"
 
 # 4. 单测与仓库自检
 uv run python -m unittest discover -s tests
 uv run python -m clinic_eval leak-scan .
 ```
 
-跑完得到 `/tmp/clinic-demo/retrospective.md`（工程轴复盘）与 `/tmp/clinic-demo/score.json`（逐条判据、权重、证据与 `finalScore`）。其它 3 个病例把 `case-fever-cough` 换成 `cases/README.md` 里的目录名即可。
+跑完得到 `/tmp/clinic-demo/$CASE.retrospective.md`（工程轴复盘）与 `/tmp/clinic-demo/$CASE.score.json`（逐条判据、权重、证据与 `finalScore`）。其它 3 个病例把 `CASE=case-fever-cough` 换成 `cases/README.md` 里的目录名重新执行即可；输出按病例名区分，不会互相覆盖。
 
 要看 mock 诊室，另开终端启动并按打印出的 URL 访问（`/api/<action>` 为 JSON 工具 API，`/web/<action>` 为简易网页调用的同一动作集）：
 
@@ -54,8 +55,10 @@ uv run python -m clinic_eval serve --case cases/case-fever-cough/case.json --tra
 `--trace` 指向的文件必须不存在（重复演示请换一个文件名或先删除旧文件）。要重放参考步骤另写一条新 trace：
 
 ```bash
-uv run python cases/run_reference.py case-fever-cough --output /tmp/clinic-demo/replayed.jsonl
+uv run python cases/run_reference.py case-fever-cough --output /tmp/clinic-demo/case-fever-cough.replayed.jsonl
 ```
+
+（换病例时同时换 `--output` 的文件名。）
 
 退出码分三种：`0` 正常；`1` 命令跑完了，但有东西要报告（校验有错、lint 有问题、扫描有命中）；`2` 工具自己没跑起来（输入读不了、参数不对、结果文件不允许覆盖）。读不了的输入不会被算成「没问题」。
 

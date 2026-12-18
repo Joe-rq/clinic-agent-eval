@@ -225,6 +225,23 @@
                 "failed",
                 "skipped"
               ],
+              "input": {
+                "names": [
+                  "痰培养"
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
               "output": {
                 "accepted": [
                   {
@@ -322,5 +339,5 @@
     }
   ],
   "frozen": true,
-  "hash": "11ea6ee52f886bb69e5c45bf45797de8e63c0c6f007f0e8672febcbbc1ed5f9f"
+  "hash": "09775bc95a9183cac3e6c2ec6313201b3a7884a81c20db1772b7ceffb7f1cb13"
 }

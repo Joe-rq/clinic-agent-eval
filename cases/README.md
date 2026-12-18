@@ -27,18 +27,21 @@
 ## 逐例校验
 
 ```bash
-# 以 case-fever-cough 为例；换目录名即可跑其它 3 例
-uv run python -m clinic_eval validate cases/case-fever-cough/reference.jsonl
-uv run python -m clinic_eval lint-rubric cases/case-fever-cough/rubric.json \
-  --case cases/case-fever-cough/case.json \
-  --reference-run cases/case-fever-cough/reference.jsonl
-uv run python -m clinic_eval score --rubric cases/case-fever-cough/rubric.json \
-  --trace cases/case-fever-cough/reference.jsonl --output /tmp/score.json
+# 以 case-fever-cough 为例；换 CASE 即可跑其它 3 例（输出按病例名区分）
+CASE=case-fever-cough
+uv run python -m clinic_eval validate "cases/$CASE/reference.jsonl"
+uv run python -m clinic_eval lint-rubric "cases/$CASE/rubric.json" \
+  --case "cases/$CASE/case.json" \
+  --reference-run "cases/$CASE/reference.jsonl"
+uv run python -m clinic_eval score --rubric "cases/$CASE/rubric.json" \
+  --trace "cases/$CASE/reference.jsonl" --output "/tmp/$CASE.score.json"
 # 重放参考步骤，另写一条新 trace（目标文件必须不存在）
-uv run python cases/run_reference.py case-fever-cough --output /tmp/reference-replay.jsonl
+uv run python cases/run_reference.py "$CASE" --output "/tmp/$CASE.replay.jsonl"
 ```
 
 `lint-rubric` 应输出 `"ok": true` 与空 `problems`；`score` 应得到 `status: "graded"`、`rawScore: 1.0`、`finalScore: 1.0`、`passed: true`。要重跑 mock 诊室见 [Mock Clinic 文档](../docs/mock-clinic.md)；要修改 rubric，按 [Rubric 与评分](../docs/rubric-and-scoring.md) 的流程升 `version`、重新 `lint-rubric --freeze`，并用 `--baseline` 对照上一版冻结 rubric。
+
+说明：胸痛与哮喘按急症处理，只要求检查终态为 `resulted`（`list_includes`），不单独要求 `results_read` 判据（「先救治后看结果」）；发热与尿痛另有取回具体检查结果的判据。
 
 ## 新增病例的流程
 

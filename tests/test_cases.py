@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -206,6 +209,24 @@ class ReferenceReplayTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 runner.load_steps(Path(tmp))
+
+    def test_main_reports_invalid_steps_as_tool_error(self) -> None:
+        runner = load_reference_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            shutil.copyfile(case_dirs()[0] / "case.json", directory / "case.json")
+            (directory / "reference_steps.json").write_text(
+                json.dumps([{"method": "ask_patient", "arguments": {"prompt": "unexpected"}}]),
+                encoding="utf-8",
+            )
+            output = directory / "out.jsonl"
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = runner.main([str(directory), "--output", str(output)])
+            self.assertEqual(code, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("reference_steps.json", json.loads(stderr.getvalue())["error"])
+            self.assertFalse(output.exists())
 
 
 class CaseCliTests(unittest.TestCase):

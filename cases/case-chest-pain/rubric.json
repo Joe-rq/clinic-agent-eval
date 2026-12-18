@@ -70,6 +70,25 @@
                 "failed",
                 "skipped"
               ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "阿司匹林"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
               "output": {
                 "accepted": [
                   {
@@ -265,6 +284,13 @@
                 "kind": "field_contains",
                 "target": "instructions",
                 "params": {
+                  "text": "替格瑞洛"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
                   "text": "抗血小板"
                 }
               }
@@ -344,5 +370,5 @@
     }
   ],
   "frozen": true,
-  "hash": "9092116e9272cfd16a322783b137f91848a3f1a6a3451da19e56b25b060f1ea3"
+  "hash": "022c85573ee4968e732367353c151d59025d11d1dd6431572c0262833e823d38"
 }
