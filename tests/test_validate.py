@@ -69,6 +69,24 @@ class ValidateEnvelopeTests(unittest.TestCase):
                 errors, _ = validate([envelope("chart_read", status=status)])
                 self.assertTrue(any("invalid status" in error for error in errors), errors)
 
+    def test_other_envelope_types_are_checked(self) -> None:
+        cases = {
+            "input-string": ({"input": "bad"}, "input must be an object"),
+            "output-list": ({"output": []}, "output must be an object"),
+            "errorCode-object": ({"errorCode": {}}, "errorCode must be null or a non-empty string"),
+            "failureId-blank": ({"failureId": ""}, "failureId must be a non-empty string"),
+            "type-empty": ({"type": ""}, "type must be a non-empty string"),
+        }
+        for name, (overrides, expected) in cases.items():
+            with self.subTest(case=name):
+                errors, _ = validate([envelope("chart_read") | overrides])
+                self.assertTrue(any(expected in error for error in errors), (expected, errors))
+
+    def test_tool_is_checked_even_when_a_type_names_the_event(self) -> None:
+        event = envelope("chart_read") | {"tool": ["chart_read"], "type": "question_asked"}
+        errors, _ = validate([event])
+        self.assertTrue(any("tool must be a non-empty string" in error for error in errors), errors)
+
     def test_null_run_id_is_allowed(self) -> None:
         errors, _ = validate([envelope("chart_read", runId=None)])
         self.assertEqual(errors, [])
@@ -82,7 +100,7 @@ class ValidateEnvelopeTests(unittest.TestCase):
         self.assertTrue(any("timestamp must include timezone" in error for error in errors), errors)
         errors, _ = validate([envelope("chart_read", ts="not a date")])
         self.assertTrue(any("invalid or missing ts" in error for error in errors), errors)
-        for good in ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.123456789Z", "2026-01-01T08:00:00+08:00"):
+        for good in ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.123456Z", "2026-01-01T08:00:00+08:00"):
             with self.subTest(ts=good):
                 self.assertEqual(validate([envelope("chart_read", ts=good)])[0], [])
 
@@ -131,6 +149,36 @@ class ValidateCaseStructureTests(unittest.TestCase):
         errors, _ = validate(events)
         self.assertTrue(any("2 chart_snapshot events" in error for error in errors), errors)
         self.assertTrue(any("case events after case_submitted (chart_snapshot)" in error for error in errors))
+
+    def test_no_case_events_between_snapshot_and_submission(self) -> None:
+        question, snapshot, submitted = valid_case()
+        write = envelope(
+            "instructions_saved", action="w-1", input={"instructions": "多饮水"}, output={"instructions": "多饮水"}
+        )
+        errors, _ = validate([question, snapshot, write, submitted])
+        self.assertTrue(
+            any("case events after chart_snapshot (instructions_saved)" in error for error in errors), errors
+        )
+
+    def test_an_unknown_tool_after_submission_is_an_error(self) -> None:
+        errors, _ = validate([*valid_case(), envelope("custom_write", action="a-4")])
+        self.assertTrue(any("case events after case_submitted (custom_write)" in error for error in errors), errors)
+
+    def test_accepted_rows_of_appending_tools_are_checked(self) -> None:
+        def order(output: dict) -> dict:
+            return envelope("tests_ordered", action="o-1", input={"names": ["test-alpha"]}, output=output)
+
+        cases = [
+            ({"accepted": "x"}, "accepted must be a list"),
+            ({"accepted": [{"index": "0"}]}, "accepted[0].index must be an integer"),
+            ({"accepted": [{"index": 3}]}, "accepted[0].index 3 is out of range"),
+            ({"accepted": [{"index": 0}, {"index": 0}]}, "accepted[1].index 0 is repeated"),
+        ]
+        for output, expected in cases:
+            with self.subTest(case=expected):
+                errors, _ = validate([order(output)])
+                self.assertTrue(any(expected in error for error in errors), (expected, errors))
+        self.assertEqual(validate([order({"accepted": [{"index": 0}], "rejected": []})])[0], [])
 
     def test_snapshot_must_succeed(self) -> None:
         errors, _ = validate([envelope("chart_snapshot", status="failed", output=chart())])
@@ -294,8 +342,28 @@ class ValidatePrivacyTests(unittest.TestCase):
     def test_object_keys_are_checked_too(self) -> None:
         event = envelope("chart_read", output={EMAIL_LIKE: "v", PERSONAL_PATH_LIKE: 1})
         errors, _ = validate([event])
-        self.assertTrue(any("email detected at output." + EMAIL_LIKE in error for error in errors), errors)
+        self.assertTrue(any("email detected at output.[EMAIL]" in error for error in errors), errors)
+        self.assertFalse(any(EMAIL_LIKE in error for error in errors), errors)
+        self.assertFalse(any(PERSONAL_PATH_LIKE in error for error in errors), errors)
         self.assertTrue(any("absolute personal path detected" in error for error in errors), errors)
+
+    def test_error_messages_do_not_echo_the_sensitive_value(self) -> None:
+        errors, _ = validate([envelope("chart_read", output={EMAIL_LIKE: "v"})])
+        self.assertTrue(errors)
+        self.assertFalse(any(EMAIL_LIKE in error for error in errors), errors)
+        errors, _ = validate([envelope("chart_read", status=EMAIL_LIKE)])
+        self.assertFalse(any(EMAIL_LIKE in error for error in errors), errors)
+        untrusted, warnings = validate([envelope(EMAIL_LIKE)])
+        self.assertFalse(any(EMAIL_LIKE in text for text in untrusted + warnings))
+        repeated = [envelope("chart_read", action=TOKEN_LIKE), envelope("chart_read", action=TOKEN_LIKE)]
+        errors, warnings = validate(repeated)
+        joined = " ".join(errors + warnings)
+        self.assertIn("duplicate actionId [TOKEN]", joined)
+        self.assertNotIn(TOKEN_LIKE, joined)
+
+    def test_a_phone_number_stored_as_a_json_number_is_detected(self) -> None:
+        errors, _ = validate([envelope("chart_read", output={"phone": int(PHONE_LIKE)})])
+        self.assertTrue(any("phone detected" in error for error in errors), errors)
 
     def test_unpaired_surrogate(self) -> None:
         self.assert_detected(

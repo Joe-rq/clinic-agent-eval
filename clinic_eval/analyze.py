@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from . import PROG
 from .common import dump_json, emit_json, ensure_distinct_output, in_time_order, load_json, load_jsonl, try_parse_ts
-from .failures import classify, is_error_event
+from .failures import AUDIT_CODES, classify, is_error_event
 from .schema import (
     LIST_ITEM_KEYS,
     REQUIRED_CHART_FIELDS,
@@ -52,6 +53,28 @@ def _dict_items(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
+def _decimal(value: Any) -> Decimal | None:
+    """A number as an exact decimal; ``None`` when ``value`` is not a finite number.
+
+    Integers stay exact (a float would round 2**53 + 1 onto 2**53) and floats
+    are read through their shortest text, as JSON wrote them.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, int):
+            return Decimal(value)
+        if isinstance(value, float):
+            number = Decimal(str(value))
+        elif isinstance(value, str):
+            number = Decimal(value.strip())
+        else:
+            return None
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
 def _same(expected: Any, actual: Any) -> bool:
     """Compare a planned value with an archived one; numbers match across str/int/float."""
     if expected is None or actual is None:
@@ -59,10 +82,8 @@ def _same(expected: Any, actual: Any) -> bool:
     if isinstance(expected, bool) or isinstance(actual, bool):
         return expected is actual
     if isinstance(expected, (int, float)) or isinstance(actual, (int, float)):
-        try:
-            return float(expected) == float(actual)
-        except (TypeError, ValueError, OverflowError):
-            return False
+        left, right = _decimal(expected), _decimal(actual)
+        return left is not None and right is not None and left == right
     return str(expected).strip() == str(actual).strip()
 
 
@@ -110,10 +131,11 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
     row, in the order the clinic accepted them; rejected rows never reached
     the chart. Only the fields the agent actually supplied are compared.
     Replacing tools (diagnosis, instructions) are compared against their last
-    successful write.
+    successful write; an empty write counts, because it clears the field.
     """
     mismatches: list[dict[str, Any]] = []
     archived_rows: Counter[str] = Counter()
+    archived_by_target = {target: _dict_items(snapshot.get(target)) for target in LIST_ITEM_KEYS}
     replacing: dict[str, dict[str, Any]] = {}
 
     for event in events:
@@ -125,10 +147,11 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
             continue
         source = _block(event, "input")
         if spec.mode == "replace":
-            replacing[tool] = event
+            if event.get("status") == "success":
+                replacing[tool] = event
             continue
         planned_items = _planned_items(source, tool)
-        archived = _dict_items(snapshot.get(spec.target))
+        archived = archived_by_target[spec.target]
         for accepted in _dict_items(_block(event, "output").get("accepted")):
             index = accepted.get("index")
             if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(planned_items):
@@ -147,15 +170,20 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
 
     for tool, event in replacing.items():
         spec = WRITE_TOOLS[tool]
-        planned = _block(event, "input").get(spec.input_key)
+        source = _block(event, "input")
+        if spec.input_key not in source:
+            continue
+        planned = source[spec.input_key]
         archived = snapshot.get(spec.target)
         if spec.target in LIST_ITEM_KEYS:
+            if not isinstance(planned, list):
+                continue
             key = compared_fields(spec.target)[0]
-            planned = [item.get(key) for item in _dict_items(planned)]
-            archived = [item.get(key) for item in _dict_items(archived)]
-            if planned and planned != archived:
-                _record(mismatches, event, tool, spec.target, planned, archived)
-        elif isinstance(planned, str) and planned.strip() and not _same(planned, archived):
+            planned_names = [item.get(key) if isinstance(item, dict) else None for item in planned]
+            archived_names = [item.get(key) for item in _dict_items(archived)]
+            if planned_names != archived_names:
+                _record(mismatches, event, tool, spec.target, planned_names, archived_names)
+        elif isinstance(planned, str) and not _same(planned, archived):
             _record(mismatches, event, tool, spec.target, planned, archived)
 
     return in_time_order(mismatches)
@@ -202,6 +230,10 @@ def _new_case() -> dict[str, Any]:
         "_first": None,
         "_last": None,
         "_snapshot": None,
+        "_snapshot_ts": None,
+        "_submit_ts": None,
+        "_submitted_remaining": None,
+        "_valid_questions": 0,
     }
 
 
@@ -210,6 +242,9 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
     events: list[dict[str, Any]] = record.pop("_events")
     reported: set[str] = record.pop("_event_codes")
     first, last = record.pop("_first"), record.pop("_last")
+    snapshot_ts = record.pop("_snapshot_ts")
+    submit_ts = record.pop("_submit_ts")
+    valid_questions = record.pop("_valid_questions")
     if first is not None and last is not None:
         record["firstTs"] = first.isoformat()
         record["lastTs"] = last[0].isoformat()
@@ -217,24 +252,25 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
     record["eventCount"] = len(events)
     record["questionCount"] = len(record["questions"])
     submitted, snapshot = record["submitted"], record.pop("_snapshot")
+    record["remainingSecondsAtSubmit"] = record.pop("_submitted_remaining")
 
-    def audit(code: str, tool: str, reason: str, ts: Any = None) -> None:
+    def audit(code: str, tool: str, reason: str, ts: Any) -> None:
         # An audit code is recorded at most once per case, and never when an
         # event of the case already reported it.
         if code in reported:
             return
         reported.add(code)
-        _add_failure(record, failure_counts, code, tool, "audit", reason, record["lastTs"] if ts is None else ts)
+        _add_failure(record, failure_counts, code, tool, "audit", reason, ts)
 
     if submitted and snapshot is None:
         # A submission without a snapshot means the final chart was never
         # captured: its true state cannot be reconstructed afterwards.
-        audit("E09", "case_submitted", "submitted without a chart_snapshot event")
+        audit("E09", "case_submitted", "submitted without a chart_snapshot event", submit_ts)
 
     exhausted = any(budget_exhausted(event) for event in events)
     record["timeBudgetExhausted"] = exhausted
     if submitted and exhausted:
-        audit("E14", "case_submitted", "submitted after the time budget ran out")
+        audit("E14", "case_submitted", "submitted after the time budget ran out", submit_ts)
 
     if snapshot is not None:
         record["hasSnapshot"] = True
@@ -246,14 +282,13 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
         record["prescriptionCount"] = len(_dict_items(snapshot.get("prescriptions")))
         record["treatmentCount"] = len(_dict_items(snapshot.get("treatments")))
         record["instructionsLength"] = len(str(snapshot.get("instructions") or ""))
-        record["remainingSecondsAtSubmit"] = snapshot.get("remainingSeconds")
 
         # Information audits apply to final records only: an unsubmitted case
         # may simply be a run that stopped halfway.
         if submitted:
-            missing = _missing_information(snapshot, record["questionCount"])
+            missing = _missing_information(snapshot, valid_questions)
             if missing:
-                audit("E12", "chart_snapshot", "; ".join(missing))
+                audit("E12", "chart_snapshot", "; ".join(missing), snapshot_ts)
 
         # Every mismatch is listed; together they count as one E13 for the case.
         mismatches = plan_state_mismatches(events, snapshot)
@@ -277,6 +312,7 @@ def _where(mismatch: dict[str, Any]) -> str:
 def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a JSON-serializable summary of a run."""
     cases: dict[str, dict[str, Any]] = {}
+    run_failures: list[dict[str, Any]] = []
     failure_counts: Counter[str] = Counter()
     event_types: Counter[str] = Counter()
     complete_events = 0
@@ -289,8 +325,21 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
         complete_events += REQUIRED_EVENT_KEYS <= event.keys()
         zero_duration_events += event.get("durationMs") == 0
         error_count += is_error_event(event)
+        found = classify(event)
         case = case_id(event)
         if case is None:
+            # A run-level failure belongs to no case but still counts.
+            if found is not None:
+                failure_counts[found.code] += 1
+                run_failures.append(
+                    {
+                        "ts": event.get("ts"),
+                        "failureId": found.code,
+                        "tool": tool,
+                        "source": found.source,
+                        "reason": _clip(found.evidence),
+                    }
+                )
             continue
         record = cases.get(case)
         if record is None:
@@ -321,15 +370,25 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
             record["questions"].append(
                 {"ts": event.get("ts"), "question": _clip(question) if isinstance(question, str) else question}
             )
-        if record["_snapshot"] is None:
-            record["_snapshot"] = snapshot_of(event)
+            if event.get("status") == "success" and isinstance(question, str) and question.strip():
+                record["_valid_questions"] += 1
+        # The snapshot is the evidence for the submission that follows it; one
+        # written after the submission cannot repair a submission that lacked it.
+        if record["_snapshot"] is None and not record["submitted"]:
+            snapshot = snapshot_of(event)
+            if snapshot is not None:
+                record["_snapshot"] = snapshot
+                record["_snapshot_ts"] = event.get("ts")
         if is_submission(event):
             record["submitted"] = True
+            record["_submit_ts"] = event.get("ts")
+            record["_submitted_remaining"] = _block(event, "output").get("remainingSeconds")
 
-        found = classify(event)
         if found is not None:
+            repeated = found.code in AUDIT_CODES and found.code in record["_event_codes"]
             record["_event_codes"].add(found.code)
-            _add_failure(record, failure_counts, found.code, tool, found.source, found.evidence, event.get("ts"))
+            if not repeated:
+                _add_failure(record, failure_counts, found.code, tool, found.source, found.evidence, event.get("ts"))
 
     for record in cases.values():
         _finalize_case(record, failure_counts)
@@ -347,6 +406,7 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
         "caseCount": len(cases),
         "cases": cases,
         "failureCounts": dict(sorted(failure_counts.items())),
+        "runFailures": in_time_order(run_failures),
         "errorCount": error_count,
     }
 
@@ -358,7 +418,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--metadata", type=Path, help="Optional run metadata.json to bind into the summary")
     args = parser.parse_args(argv)
     output = args.output or args.trace.with_suffix(".summary.json")
-    ensure_distinct_output(output, args.trace)
+    inputs = [args.trace] + ([args.metadata] if args.metadata is not None else [])
+    ensure_distinct_output(output, *inputs)
     metadata = load_json(args.metadata) if args.metadata else None
     result = summarize(load_jsonl(args.trace), metadata=metadata)
     dump_json(output, result)

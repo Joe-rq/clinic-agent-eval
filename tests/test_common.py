@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import stat
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from clinic_eval.common import (
     in_time_order,
     is_naive_ts,
     is_nonnegative_number,
+    is_number,
     load_jsonl,
     try_parse_ts,
     write_jsonl,
@@ -32,7 +34,7 @@ class TimestampTests(unittest.TestCase):
         self.assertEqual(try_parse_ts("2026-01-01T00:00:00Z"), datetime(2026, 1, 1, tzinfo=UTC))
         self.assertEqual(try_parse_ts("2026-01-01T00:00:00.000Z"), datetime(2026, 1, 1, tzinfo=UTC))
         self.assertEqual(try_parse_ts("2026-01-01T00:00:00.5Z"), datetime(2026, 1, 1, microsecond=500000, tzinfo=UTC))
-        self.assertEqual(try_parse_ts("2026-01-01T00:00:00.123456789Z").microsecond, 123456)
+        self.assertEqual(try_parse_ts("2026-01-01T00:00:00.123456Z").microsecond, 123456)
         self.assertEqual(try_parse_ts("2026-01-02T09:00:00+08:00"), datetime(2026, 1, 2, 1, tzinfo=UTC))
         self.assertEqual(try_parse_ts("2026-01-01T23:00:00-00:30").utcoffset(), timedelta(minutes=-30))
 
@@ -46,6 +48,7 @@ class TimestampTests(unittest.TestCase):
             "2026-01-01T00:00:00+08",
             "2026-01-01T00:00:00+25:00",
             "2026-01-01T00:00:00+08:60",
+            "2026-01-01T00:00:00.1234567Z",  # finer than a microsecond
             "2026-02-30T00:00:00Z",
             "2026-01-01T00:00:00ZZ",
             " 2026-01-01T00:00:00Z",
@@ -80,6 +83,10 @@ class NumberTests(unittest.TestCase):
         for bad in (-1, True, "10", None, float("nan"), float("inf"), float("-inf")):
             self.assertFalse(is_nonnegative_number(bad), bad)
 
+    def test_arbitrarily_large_integers_are_numbers(self) -> None:
+        self.assertTrue(is_nonnegative_number(10**400))
+        self.assertFalse(is_number(True))
+
 
 class JsonlTests(unittest.TestCase):
     def write(self, text: str) -> Path:
@@ -108,6 +115,16 @@ class JsonlTests(unittest.TestCase):
             load_jsonl(self.write(too_deep + "\n"))
         with self.assertRaisesRegex(ValueError, "line 1:"):
             load_jsonl(self.write('{"a":' * 100000 + "\n"))
+
+    def test_overflowing_numbers_and_duplicate_keys_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "line 1: invalid JSON"):
+            load_jsonl(self.write('{"durationMs": 1e999}\n'))
+        with self.assertRaisesRegex(ValueError, "line 1: invalid JSON: duplicate key 'a'"):
+            load_jsonl(self.write('{"a": 1, "a": 2}\n'))
+        with self.assertRaisesRegex(ValueError, "duplicate key 'b'"):
+            load_jsonl(self.write('{"a": {"b": 1, "b": 2}}\n'))
+        huge = "9" * 400
+        self.assertEqual(load_jsonl(self.write('{"n": ' + huge + "}\n"))[0]["n"], int(huge))
 
     def test_byte_order_mark_and_blank_lines(self) -> None:
         path = self.write("\ufeff" + '{"a": 1}\n\n  \n{"b": 2}\n')
@@ -139,10 +156,24 @@ class WriteTests(unittest.TestCase):
             fresh, existing = Path(tmp) / "fresh.txt", Path(tmp) / "existing.txt"
             existing.write_text("old", encoding="utf-8")
             existing.chmod(0o640)
-            write_text(fresh, "a")
-            write_text(existing, "b")
-            self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o644)
+            previous = os.umask(0o022)
+            try:
+                write_text(fresh, "a")
+                write_text(existing, "b")
+                fresh_mode = stat.S_IMODE(fresh.stat().st_mode)
+            finally:
+                os.umask(previous)
+            self.assertEqual(fresh_mode, 0o644)
             self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o640)
+
+    def test_a_new_file_honours_the_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.umask(0o077)
+            try:
+                mode = stat.S_IMODE(write_text(Path(tmp) / "fresh.txt", "a").stat().st_mode)
+            finally:
+                os.umask(previous)
+        self.assertEqual(mode, 0o600)
 
     def test_output_must_differ_from_the_input(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,6 +183,16 @@ class WriteTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "--output must differ"):
                 ensure_distinct_output(Path(tmp) / ".." / Path(tmp).name / "trace.jsonl", trace)
             ensure_distinct_output(Path(tmp) / "summary.json", trace)
+
+    def test_output_is_compared_by_file_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            trace.write_text("{}\n", encoding="utf-8")
+            link = Path(tmp) / "alias.jsonl"
+            os.symlink(trace, link)
+            with self.assertRaisesRegex(ValueError, "--output must differ"):
+                ensure_distinct_output(link, trace)
+            ensure_distinct_output(Path(tmp) / "other.jsonl", trace)
 
     def test_emit_json_survives_odd_characters(self) -> None:
         buffer = io.StringIO()

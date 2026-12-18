@@ -80,6 +80,10 @@ CONTENT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+# Audit codes: the analyzer records each at most once per case.
+AUDIT_CODES = frozenset({"E09", "E12", "E13", "E14"})
+
+
 class Classification(NamedTuple):
     code: str
     source: str  # "tagged", "error_code" or "content"
@@ -113,12 +117,11 @@ def classify(event: dict[str, Any]) -> Classification | None:
 
     if not is_error_event(event):
         return None
-    for field in ERROR_TEXT_FIELDS:
-        text = _field(event, field)
-        if isinstance(text, str) and text:
-            found = _classify_text(text, event_type(event))
-            if found is not None:
-                return Classification(found[0], "content", f"matched {found[1]!r} in {field}")
+    texts = [(field, text) for field in ERROR_TEXT_FIELDS if isinstance(text := _field(event, field), str) and text]
+    found = _classify_texts(texts, event_type(event))
+    if found is not None:
+        code, word, field = found
+        return Classification(code, "content", f"matched {word!r} in {field}")
     return None
 
 
@@ -137,17 +140,24 @@ def _field(event: dict[str, Any], path: str) -> Any:
     return value
 
 
-def _classify_text(text: str, tool: str) -> tuple[str, str] | None:
-    """Return ``(code, matched word)`` for one error text, or ``None``."""
-    lowered = text.lower()
+def _classify_texts(texts: list[tuple[str, str]], tool: str) -> tuple[str, str, str] | None:
+    """Return ``(code, matched word, field)`` over all error texts, or ``None``.
+
+    The word precedence is the same across fields: a rate-limit phrase in
+    ``output.error`` beats a catalog word in ``errorCode``.
+    """
+    lowered = [(field, text.lower()) for field, text in texts]
     for word in RATE_LIMIT_WORDS:
-        if word in lowered:
-            return "E10", word
+        for field, text in lowered:
+            if word in text:
+                return "E10", word, field
     for word in TIMEOUT_WORDS:
-        if word in lowered:
-            return TIMEOUT_BY_TOOL.get(tool, "E07"), word
+        for field, text in lowered:
+            if word in text:
+                return TIMEOUT_BY_TOOL.get(tool, "E07"), word, field
     for code, words in CONTENT_HINTS:
         for word in words:
-            if word in lowered:
-                return code, word
+            for field, text in lowered:
+                if word in text:
+                    return code, word, field
     return None

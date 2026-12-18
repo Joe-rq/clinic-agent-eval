@@ -157,6 +157,68 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(summary["failureCounts"], {"E09": 1})
         self.assertFalse(case["hasSnapshot"])
 
+    def test_a_snapshot_written_after_the_submission_does_not_count(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", input={"question": "多久了？"}),
+            envelope("case_submitted", action="p-1"),
+            envelope("chart_snapshot", action="s-1", output=complete()),
+        ]
+        summary = summarize(events)
+        self.assertFalse(summary["cases"]["case-1"]["hasSnapshot"])
+        self.assertEqual(summary["failureCounts"], {"E09": 1})
+
+    def test_a_run_level_failure_is_counted_and_listed(self) -> None:
+        summary = summarize([envelope("error", case_id=None, errorCode="RATE_LIMITED")])
+        self.assertEqual(summary["failureCounts"], {"E10": 1})
+        self.assertEqual([failure["failureId"] for failure in summary["runFailures"]], ["E10"])
+        self.assertEqual(summary["caseCount"], 0)
+
+    def test_two_events_reporting_the_same_audit_code_count_once(self) -> None:
+        events = [
+            envelope("chart_read", action="r-1", failureId="E13"),
+            envelope("chart_read", action="r-2", errorCode="PLAN_STATE_MISMATCH"),
+        ]
+        self.assertEqual(summarize(events)["failureCounts"], {"E13": 1})
+
+    def test_a_failed_attempts_budget_flag_does_not_carry_over(self) -> None:
+        question, snapshot, submitted = valid_case(snapshot=complete())
+        failed = envelope(
+            "case_submitted",
+            action="p-0",
+            status="failed",
+            errorCode="SUBMIT_STATE_UNKNOWN",
+            output={"timeBudgetExhausted": True},
+        )
+        summary = summarize([question, snapshot, failed, submitted])
+        self.assertFalse(summary["cases"]["case-1"]["timeBudgetExhausted"])
+        self.assertEqual(summary["failureCounts"], {"E02": 1})
+
+    def test_a_skipped_question_is_not_an_interview(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", status="skipped", input={"question": "多久了？"}),
+            envelope("chart_snapshot", action="s-1", output=chart()),
+            envelope("case_submitted", action="p-1"),
+        ]
+        case = summarize(events)["cases"]["case-1"]
+        self.assertEqual(case["failures"][0]["failureId"], "E12")
+        self.assertIn("no interview questions", case["failures"][0]["reason"])
+
+    def test_remaining_seconds_come_from_the_submission(self) -> None:
+        question, snapshot, submitted = valid_case(snapshot=complete(remainingSeconds=100))
+        submitted = {**submitted, "output": {"timeBudgetExhausted": False, "remainingSeconds": 7}}
+        self.assertEqual(summarize([question, snapshot, submitted])["cases"]["case-1"]["remainingSecondsAtSubmit"], 7)
+        self.assertIsNone(summarize([question, snapshot])["cases"]["case-1"]["remainingSecondsAtSubmit"])
+
+    def test_audit_timestamps_point_at_their_evidence(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", ts=ts(0), input={"question": "多久了？"}),
+            envelope("chart_snapshot", action="s-1", ts=ts(1), output=chart()),
+            envelope("case_submitted", action="p-1", ts=ts(2)),
+            envelope("handoff", action="h-1", ts=ts(72)),
+        ]
+        failures = summarize(events)["cases"]["case-1"]["failures"]
+        self.assertEqual([(failure["failureId"], failure["ts"]) for failure in failures], [("E12", ts(1))])
+
     def test_a_snapshot_without_a_chart_is_not_a_snapshot(self) -> None:
         for output in (None, {}, [], "chart"):
             with self.subTest(output=output):
@@ -338,6 +400,29 @@ class PlanStateMismatchTests(unittest.TestCase):
         snapshot = complete(instructions="初稿", diagnosis=[{"name": "dx-old", "certainty": "confirmed"}])
         fields = sorted(mismatch["field"] for mismatch in plan_state_mismatches(events, snapshot))
         self.assertEqual(fields, ["diagnosis", "instructions"])
+
+    def test_large_integers_are_compared_exactly(self) -> None:
+        two = 2**53
+        events = case_with(complete(prescriptions=[prescription(dose=two + 1)]), issued(prescription(dose=two)))
+        self.assertEqual(summarize(events)["failureCounts"], {"E13": 1})
+
+    def test_skipped_replacement_does_not_override_the_last_successful_write(self) -> None:
+        saved = envelope(
+            "instructions_saved", action="i-1", input={"instructions": "多饮水"}, output={"instructions": "多饮水"}
+        )
+        skipped = envelope("instructions_saved", action="i-2", status="skipped", input={"instructions": "别的"})
+        events = case_with(complete(instructions="多饮水"), saved, skipped)
+        self.assertEqual(summarize(events)["failureCounts"], {})
+
+    def test_an_empty_replacement_is_compared(self) -> None:
+        cleared = envelope("instructions_saved", action="i-1", input={"instructions": ""}, output={"instructions": ""})
+        events = case_with(complete(instructions="多饮水"), cleared)
+        self.assertEqual(summarize(events)["failureCounts"], {"E13": 1})
+
+    def test_an_empty_diagnosis_list_is_compared(self) -> None:
+        cleared = envelope("diagnosis_saved", action="d-1", input={"items": []}, output={"diagnosis": []})
+        events = case_with(complete(diagnosis=[{"name": "dx-alpha", "certainty": "confirmed"}]), cleared)
+        self.assertEqual(summarize(events)["failureCounts"], {"E13": 1})
 
     def test_failed_writes_are_ignored(self) -> None:
         event = envelope(

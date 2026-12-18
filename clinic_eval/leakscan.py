@@ -10,13 +10,13 @@ A project-specific denylist names exactly what must stay private, so it
 belongs outside the published tree: committing it would publish the very
 terms it is meant to catch.
 
-The result is clean only when every file was read as text. Anything else --
+The result is clean only when everything was read as text. Anything else --
 a binary file, a file in another encoding, a file over the size limit, an
-unreadable path, a nested repository, a binary diff -- is listed under
-``notScanned`` with a reason. Binary files and diffs are listed rather than
-read: whether an image or a PDF carries something private is for a person to
-judge. Matches are masked in the excerpts, so the output never repeats what
-it found.
+unreadable path, a nested repository, a binary diff, an undecodable line of
+history -- is listed under ``notScanned`` with a reason. Binary files and
+diffs are listed rather than read: whether an image or a PDF carries
+something private is for a person to judge. Matches are masked in every
+excerpt and path in the output, so the report never repeats what it found.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from typing import Any, NamedTuple
 
 from . import PROG
 from .common import emit_json
-from .privacy import EMAIL, PHONE, PRIVATE_KEY_HEADER, SOURCE_HOME_PATH, TOKEN
+from .privacy import EMAIL, PHONE, PRIVATE_KEY_LINE, SOURCE_HOME_PATH, TOKEN
 
 
 class Rule(NamedTuple):
@@ -47,7 +47,7 @@ BUILTIN_RULES = (
     Rule("phone", PHONE),
     Rule("personal_path", SOURCE_HOME_PATH),
     Rule("token", TOKEN),
-    Rule("private_key", PRIVATE_KEY_HEADER),
+    Rule("private_key", PRIVATE_KEY_LINE),
 )
 
 SKIP_DIRS = frozenset(
@@ -84,7 +84,9 @@ _GIT_LOCATION_KEYS = frozenset(
 )
 _GIT_OFFLINE = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 
-_COMMIT_LINE = re.compile(r"commit ([0-9a-f]{40,64})\Z")
+# Each commit header starts with a control character that no message line
+# begins with, so a message that quotes a patch can never look like a header.
+_COMMIT_LINE = re.compile("\x01([0-9a-f]{40,64})\\Z")
 _HUNK_LINE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BINARY_LINE = re.compile(r"Binary files (.*) and (.*) differ\Z")
 
@@ -112,10 +114,41 @@ def _counted(rule: Rule, match: re.Match[str]) -> bool:
     return not rule.allow or not match.group(0).lower().endswith(rule.allow)
 
 
+def _mask_spans(text: str, all_rules: list[Rule]) -> tuple[str, int | None]:
+    """Replace every match of every rule by ``[rule]``; also return where the first one starts.
+
+    Matches are found on the original text and only then merged, so a rule
+    whose match depends on what comes before it (a lookbehind, say) is never
+    defeated by an earlier replacement.
+    """
+    matches = sorted(
+        ((match.start(), match.end(), rule.name) for rule in all_rules for match in rule.pattern.finditer(text)),
+        key=lambda item: (item[0], -item[1]),
+    )
+    merged: list[tuple[int, int, str]] = []
+    for start, end, name in matches:
+        if merged and start < merged[-1][1]:
+            last_start, last_end, last_name = merged[-1]
+            merged[-1] = (last_start, max(last_end, end), name if end - start > last_end - last_start else last_name)
+        else:
+            merged.append((start, end, name))
+    if not merged:
+        return text, None
+    parts: list[str] = []
+    position = 0
+    first: int | None = None
+    for start, end, name in merged:
+        if first is None:
+            first = start
+        parts.append(text[position:start])
+        parts.append(f"[{name}]")
+        position = end
+    parts.append(text[position:])
+    return "".join(parts), first
+
+
 def _mask(text: str, all_rules: list[Rule]) -> str:
-    for rule in all_rules:
-        text = rule.pattern.sub(f"[{rule.name}]", text)
-    return text
+    return _mask_spans(text, all_rules)[0]
 
 
 def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
@@ -125,20 +158,13 @@ def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, 
     the output never repeats what it found, including on CI logs. A match far
     to the right of a long line would not show in the head of the line.
     """
-    names: list[str] = []
-    starts: list[int] = []
-    for rule in all_rules:
-        counted = [match for match in rule.pattern.finditer(text) if _counted(rule, match)]
-        if counted:
-            names.append(rule.name)
-            starts += [match.start() for match in counted]
+    names = [rule.name for rule in all_rules if any(_counted(rule, match) for match in rule.pattern.finditer(text))]
     if not names:
         return []
-    first = min(starts)
-    # No match starts before ``first``, so masking the two halves separately
-    # never cuts one in half.
-    excerpt = _mask(text[:first], all_rules)[-EXCERPT_CHARS // 2 :] + _mask(text[first:], all_rules)
-    return [{**origin, "rule": name, "excerpt": excerpt.strip()[:EXCERPT_CHARS]} for name in names]
+    masked, first = _mask_spans(text, all_rules)
+    start = max(0, (first or 0) - EXCERPT_CHARS // 2)
+    excerpt = masked[start:][:EXCERPT_CHARS].strip()
+    return [{**origin, "rule": name, "excerpt": excerpt} for name in names]
 
 
 def scan_text(text: str, rules: list[Rule] | None = None, **origin: object) -> list[dict[str, object]]:
@@ -161,7 +187,8 @@ def iter_files(
     a large ``.venv`` or ``node_modules`` costs nothing to skip. Two things are
     recorded in ``problems`` as ``(reason, path)`` instead of being passed over
     in silence: a directory that cannot be listed, and a nested repository,
-    whose history the outer repository does not hold.
+    whose history the outer repository does not hold. A link to a directory is
+    returned as a file: git stores the link's target text, not its content.
     """
 
     def note(reason: str, path: Path | str) -> None:
@@ -176,9 +203,14 @@ def iter_files(
     for directory, subdirs, filenames in os.walk(root, onerror=unreadable):
         kept: list[str] = []
         for name in subdirs:
+            path = Path(directory, name)
             if name == ".git" and Path(directory) != root:
-                note("nested repository", Path(directory, name))
-            elif name not in skipped:
+                note("nested repository", path)
+            elif name in skipped:
+                continue
+            elif path.is_symlink():
+                found.append(path)
+            else:
                 kept.append(name)
         subdirs[:] = kept
         for name in filenames:
@@ -197,7 +229,7 @@ def _relative(path: str, base: Path) -> str:
 
 
 def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterable[str] = ()) -> dict[str, Any]:
-    """Scan every file under ``root``.
+    """Scan every file under ``root``: its path, its content, a link's target.
 
     Returns ``hits`` and the files ``notScanned``, each with a reason: those
     were not read, so they are clean only once the list is empty.
@@ -205,11 +237,14 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
     base = Path(root)
     if not base.is_dir():
         raise ValueError(f"not a directory: {base}")
+    all_rules = [*BUILTIN_RULES, *(rules or [])]
     problems: list[tuple[str, str]] = []
     hits: list[dict[str, object]] = []
     not_scanned: list[dict[str, str]] = []
     for path in iter_files(base, exclude, problems):
         relative = str(path.relative_to(base))
+        # The names in a path are as public as its content once committed.
+        hits += _hits(relative, all_rules, path=relative, line=None)
         try:
             # lstat does not follow links: a FIFO or a device is never opened,
             # however it is named.
@@ -227,7 +262,7 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
             continue
         if len(data) > MAX_FILE_BYTES:
             not_scanned.append({"path": relative, "reason": "too_large"})
-        elif path.suffix.lower() in BINARY_SUFFIXES or b"\0" in data[:8192]:
+        elif path.suffix.lower() in BINARY_SUFFIXES or b"\0" in data:
             not_scanned.append({"path": relative, "reason": "binary"})
         else:
             try:
@@ -237,6 +272,10 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
             else:
                 hits += scan_text(text, rules, path=relative)
     not_scanned += [{"path": _relative(path, base), "reason": reason} for reason, path in problems]
+    for hit in hits:
+        hit["path"] = _mask(str(hit["path"]), all_rules)
+    for entry in not_scanned:
+        entry["path"] = _mask(str(entry["path"]), all_rules)
     return {"hits": hits, "notScanned": not_scanned}
 
 
@@ -247,16 +286,8 @@ def _side(line: str) -> str | None:
     return None if name == "/dev/null" else name[2:]
 
 
-def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str, Any]:
-    """Scan the message and the diff of every commit reachable from any ref.
-
-    The ``git log`` output is streamed line by line: it grows with every
-    change ever made, including to files that no longer exist and to lines
-    later deleted. A hit names the commit, the file as it stood there
-    (``null`` outside file content) and the line inside that file. Binary
-    diffs cannot be read as text; they are listed under ``notScanned``.
-    """
-    command = [
+def _git_command(root: Path | str, *arguments: str) -> list[str]:
+    return [
         "git",
         "-C",
         str(root),
@@ -264,6 +295,81 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         "core.quotePath=false",  # a non-ASCII file name stays readable
         "-c",
         "i18n.logOutputEncoding=utf-8",  # a repository may be configured to log in another encoding
+        *arguments,
+    ]
+
+
+def _git_lines(command: list[str], environment: dict[str, str], root: Path | str) -> Iterator[bytes]:
+    """Yield the raw lines of a git command's stdout; raise ``ValueError`` when it fails.
+
+    stderr goes to a file: reading it only after stdout would deadlock as
+    soon as git writes more than a pipe buffer of warnings.
+    """
+    with (
+        tempfile.TemporaryFile() as errors,
+        subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, env=environment) as process,
+    ):
+        assert process.stdout is not None
+        yield from process.stdout
+        errors.seek(0)
+        message = errors.read().decode("utf-8", "replace").strip()
+        if process.wait() != 0:
+            raise ValueError(f"git log failed in {root}: {message}")
+
+
+def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str, Any]:
+    """Scan the message and the diff of every commit reachable from any ref.
+
+    Messages and diffs are read in two separate passes, so a message that
+    quotes a patch cannot be mistaken for the patch itself. The output is
+    streamed line by line: it grows with every change ever made, including to
+    files that no longer exist and to lines later deleted. A hit names the
+    commit, the file as it stood there (``null`` outside file content) and the
+    line inside that file. Binary diffs and lines that cannot be decoded are
+    listed under ``notScanned``.
+    """
+    environment = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_KEYS}
+    environment.update(_GIT_OFFLINE)
+    probe = subprocess.run(
+        _git_command(root, "rev-parse", "--is-shallow-repository"),
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    if probe.returncode == 0 and probe.stdout.strip() == "true":
+        raise ValueError(f"shallow clone: history of {root} is incomplete; fetch the full history first")
+    all_rules = [*BUILTIN_RULES, *(rules or [])]
+    hits: list[dict[str, object]] = []
+    not_scanned: list[dict[str, object]] = []
+    undecodable: set[str] = set()
+    commit = ""
+
+    def decode(raw: bytes) -> str:
+        raw = raw.rstrip(b"\n")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            if commit not in undecodable:
+                undecodable.add(commit)
+                not_scanned.append({"commit": commit, "path": None, "reason": "undecodable"})
+            return raw.decode("utf-8", "replace")
+
+    # Pass 1: every line of every commit message.
+    messages = _git_command(root, "log", "--all", "--no-color", "--format=\x01%H%n%B")
+    message_line = 0
+    for raw in _git_lines(messages, environment, root):
+        line = decode(raw)
+        header = _COMMIT_LINE.fullmatch(line)
+        if header is not None:
+            commit = header.group(1)[:12]
+            message_line = 0
+            continue
+        message_line += 1
+        hits += _hits(line, all_rules, commit=commit, path=None, line=message_line)
+
+    # Pass 2: every diff line of every commit (a merge against each parent).
+    diffs = _git_command(
+        root,
         "log",
         "--all",
         "-p",
@@ -273,95 +379,77 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         "--no-textconv",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        "--format=commit %H%n%B",
-    ]
-    environment = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_KEYS}
-    environment.update(_GIT_OFFLINE)
-    all_rules = [*BUILTIN_RULES, *(rules or [])]
-    hits: list[dict[str, object]] = []
-    not_scanned: list[dict[str, object]] = []
-    commit = ""
-    message_line = 0  # line inside the commit message; 0 once its diff has begun
+        "--format=\x01%H",
+    )
     in_diff = False
     removed: tuple[str | None, int] = (None, 0)  # (file, line) of the next removed line
     added: tuple[str | None, int] = (None, 0)  # (file, line) of the next added line
     left = (0, 0)  # lines the current hunk still has to show on each side
-    # stderr goes to a file: reading it only after stdout would deadlock as
-    # soon as git writes more than a pipe buffer of warnings. stdout is split
-    # on "\n" alone, as git and an editor count lines.
-    with (
-        tempfile.TemporaryFile() as errors,
-        subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, env=environment) as process,
-    ):
-        for raw in process.stdout:
-            line = raw.decode("utf-8", "replace").rstrip("\n")
-            header = _COMMIT_LINE.fullmatch(line)
-            if header is not None:
-                commit = header.group(1)[:12]
-                message_line, in_diff, left = 0, False, (0, 0)
-                removed = added = (None, 0)
+    for raw in _git_lines(diffs, environment, root):
+        line = decode(raw)
+        header = _COMMIT_LINE.fullmatch(line)
+        if header is not None:
+            commit = header.group(1)[:12]
+            in_diff, left = False, (0, 0)
+            removed = added = (None, 0)
+            continue
+        if left != (0, 0):
+            old_left, new_left = left
+            if line.startswith("\\"):  # "\ No newline at end of file"
                 continue
-            if left != (0, 0):
-                old_left, new_left = left
-                if line.startswith("\\"):  # "\ No newline at end of file"
-                    continue
-                if line.startswith("+") and new_left:
-                    left = (old_left, new_left - 1)
-                    hits += _hits(line[1:], all_rules, commit=commit, path=added[0], line=added[1])
-                    added = (added[0], added[1] + 1)
-                elif line.startswith("-") and old_left:
-                    left = (old_left - 1, new_left)
-                    hits += _hits(line[1:], all_rules, commit=commit, path=removed[0], line=removed[1])
-                    removed = (removed[0], removed[1] + 1)
-                else:  # a context line, which some git versions print empty
-                    left = (max(old_left - 1, 0), max(new_left - 1, 0))
-                    where = added if added[0] is not None else removed
-                    hits += _hits(line[1:], all_rules, commit=commit, path=where[0], line=where[1])
-                    removed = (removed[0], removed[1] + 1)
-                    added = (added[0], added[1] + 1)
-                continue
-            hunk = _HUNK_LINE.match(line)
-            binary = _BINARY_LINE.fullmatch(line)
-            if not in_diff:
-                if line.startswith("diff --git "):
-                    in_diff = True
-                    removed = added = (None, 0)
-                else:
-                    message_line += 1
-                    hits += _hits(line, all_rules, commit=commit, path=None, line=message_line)
-                    continue
-            elif line.startswith("--- "):
-                removed = (_side(line), removed[1])
-                continue
-            elif line.startswith("+++ "):
-                added = (_side(line), added[1])
-                continue
-            elif hunk is not None:
-                removed = (removed[0], int(hunk.group(1)))
-                added = (added[0], int(hunk.group(3)))
-                left = (int(hunk.group(2) or 1), int(hunk.group(4) or 1))
-                # What follows "@@" is a line of the file: the one git names the hunk by.
-                hits += _hits(line[hunk.end() :], all_rules, commit=commit, path=added[0], line=None)
-                continue
-            elif binary is not None:
-                # A binary file has no ``---`` or ``+++`` header: its name is on this line.
-                old, new = binary.group(1), binary.group(2)
-                not_scanned.append(
-                    {
-                        "commit": commit,
-                        "path": (new if new != "/dev/null" else old)[2:],
-                        "reason": "binary diff",
-                        "excerpt": _mask(line, all_rules),
-                    }
-                )
-            elif line.startswith("diff --git "):
-                removed = added = (None, 0)
-            # Everything else around a hunk still carries file names, so it is scanned too.
-            hits += _hits(line, all_rules, commit=commit, path=None, line=None)
-        errors.seek(0)
-        message = errors.read().decode("utf-8", "replace").strip()
-        if process.wait() != 0:
-            raise ValueError(f"git log failed in {root}: {message}")
+            if line.startswith("+") and new_left:
+                left = (old_left, new_left - 1)
+                hits += _hits(line[1:], all_rules, commit=commit, path=added[0], line=added[1])
+                added = (added[0], added[1] + 1)
+            elif line.startswith("-") and old_left:
+                left = (old_left - 1, new_left)
+                hits += _hits(line[1:], all_rules, commit=commit, path=removed[0], line=removed[1])
+                removed = (removed[0], removed[1] + 1)
+            else:  # a context line, which some git versions print empty
+                left = (max(old_left - 1, 0), max(new_left - 1, 0))
+                where = added if added[0] is not None else removed
+                hits += _hits(line[1:], all_rules, commit=commit, path=where[0], line=where[1])
+                removed = (removed[0], removed[1] + 1)
+                added = (added[0], added[1] + 1)
+            continue
+        hunk = _HUNK_LINE.match(line)
+        binary = _BINARY_LINE.fullmatch(line)
+        if line.startswith("diff --git "):
+            in_diff = True
+            removed = added = (None, 0)
+        elif in_diff and line.startswith("--- "):
+            removed = (_side(line), removed[1])
+            continue
+        elif in_diff and line.startswith("+++ "):
+            added = (_side(line), added[1])
+            continue
+        elif in_diff and hunk is not None:
+            removed = (removed[0], int(hunk.group(1)))
+            added = (added[0], int(hunk.group(3)))
+            left = (int(hunk.group(2) or 1), int(hunk.group(4) or 1))
+            # What follows "@@" is a line of the file: the one git names the hunk by.
+            hits += _hits(line[hunk.end() :], all_rules, commit=commit, path=added[0], line=None)
+            continue
+        elif binary is not None:
+            # A binary file has no ``---`` or ``+++`` header: its name is on this line.
+            old, new = binary.group(1), binary.group(2)
+            not_scanned.append(
+                {
+                    "commit": commit,
+                    "path": (new if new != "/dev/null" else old)[2:],
+                    "reason": "binary diff",
+                    "excerpt": _mask(line, all_rules),
+                }
+            )
+        # Everything else around a hunk still carries file names, so it is scanned too.
+        hits += _hits(line, all_rules, commit=commit, path=None, line=None)
+
+    for hit in hits:
+        if hit["path"] is not None:
+            hit["path"] = _mask(str(hit["path"]), all_rules)
+    for entry in not_scanned:
+        if entry["path"] is not None:
+            entry["path"] = _mask(str(entry["path"]), all_rules)
     return {"hits": hits, "notScanned": not_scanned}
 
 
@@ -377,10 +465,11 @@ def main(argv: list[str] | None = None) -> int:
     rules: list[Rule] = []
     for denylist in args.denylist:
         rules += parse_denylist(denylist)
+    all_rules = [*BUILTIN_RULES, *rules]
     tree = scan_tree(args.root, rules, args.exclude)
     history = scan_history(args.root, rules) if args.history else {"hits": [], "notScanned": []}
     result = {
-        "root": str(args.root),
+        "root": _mask(str(args.root), all_rules),
         "hits": tree["hits"],
         "historyHits": history["hits"],
         "notScanned": [*tree["notScanned"], *history["notScanned"]],

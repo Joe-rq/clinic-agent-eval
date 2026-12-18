@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -8,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from clinic_eval.leakscan import parse_denylist, scan_history, scan_text, scan_tree
-from helpers import EMAIL_LIKE, PERSONAL_PATH_LIKE, PHONE_LIKE, run_cli
+from clinic_eval.leakscan import Rule, parse_denylist, scan_history, scan_text, scan_tree
+from helpers import EMAIL_LIKE, PERSONAL_PATH_LIKE, PHONE_LIKE, PRIVATE_KEY_LIKE, run_cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DENYLIST = "# a comment\n\nsecret-word\nre:ticket-\\d{3}\n"
@@ -65,6 +67,17 @@ class RuleTests(unittest.TestCase):
 
 
 class BuiltinRuleTests(unittest.TestCase):
+    def test_masking_works_when_a_rule_depends_on_earlier_text(self) -> None:
+        rule = Rule("deny.txt:1", re.compile(r"(?<=id=)DEMO[0-9]+"))
+        hits = scan_text("x id=DEMO123 y", [rule])
+        self.assertEqual([(hit["rule"], hit["excerpt"]) for hit in hits], [("deny.txt:1", "x id=[deny.txt:1] y")])
+
+    def test_a_key_serialized_on_one_line_is_masked_whole(self) -> None:
+        hits = scan_text(json.dumps({"key": PRIVATE_KEY_LIKE}))
+        self.assertEqual([hit["rule"] for hit in hits], ["private_key"])
+        self.assertIn("[private_key]", hits[0]["excerpt"])
+        self.assertNotIn("ZmFrZQ==", hits[0]["excerpt"])
+
     def test_contact_details_credentials_and_home_paths(self) -> None:
         text = f"mail {EMAIL_LIKE}\nphone {PHONE_LIKE}\n" + "sk-" + "b" * 20 + "\n" + PERSONAL_PATH_LIKE + "\n"
         text += "-----BEGIN " + "PRIVATE KEY-----" + "\n"
@@ -123,6 +136,46 @@ class TreeTests(unittest.TestCase):
             (root / ".venv" / "lib" / "x.txt").write_text(SECRET + "\n", encoding="utf-8")
             result = scan_tree(root, rules_in(Path(tmp)))
         self.assertEqual(self.paths(result), ["a.txt", "runs/out.txt", "sub/deep/c.txt"])
+
+    def test_a_link_to_a_directory_is_scanned_as_its_target_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            target = Path(tmp) / ("dir-" + EMAIL_LIKE)
+            target.mkdir()
+            os.symlink(target, root / "alias")
+            (root / "a.txt").write_text("plain\n", encoding="utf-8")
+            result = scan_tree(root, rules_in(Path(tmp)))
+        self.assertEqual([(hit["path"], hit["rule"]) for hit in result["hits"]], [("alias", "email")])
+        self.assertEqual(result["notScanned"], [])
+
+    def test_file_names_are_scanned_and_masked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            (root / ("mail " + EMAIL_LIKE + ".txt")).write_text("plain\n", encoding="utf-8")
+            result = scan_tree(root, rules_in(Path(tmp)))
+        self.assertEqual(
+            [(hit["path"], hit["rule"], hit["line"]) for hit in result["hits"]], [("mail [email]", "email", None)]
+        )
+        self.assertNotIn(EMAIL_LIKE, json.dumps(result))
+
+    def test_paths_in_the_result_are_masked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            (root / (EMAIL_LIKE + ".png")).write_bytes(b"\x89PNG\0")
+            result = scan_tree(root, rules_in(Path(tmp)))
+        self.assertEqual(result["notScanned"], [{"path": "[email]", "reason": "binary"}])
+        self.assertNotIn(EMAIL_LIKE, json.dumps(result))
+
+    def test_a_nul_byte_anywhere_makes_a_file_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            (root / "pad.txt").write_bytes(b"a" * 8192 + b"\0")
+            result = scan_tree(root, rules_in(Path(tmp)))
+        self.assertEqual(result["notScanned"], [{"path": "pad.txt", "reason": "binary"}])
 
     def test_text_that_cannot_be_read_is_reported_not_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -232,12 +285,12 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(history["hits"]), 3)
         self.assertTrue(all(hit["rule"] == "deny.txt:3" for hit in history["hits"]))
         self.assertTrue(all(SECRET not in str(hit["excerpt"]) for hit in history["hits"]))
-        # newest commit first: the line as removed, the message, the line as added
+        # messages first (each commit's own line), then diffs newest first
         self.assertEqual(
             [(hit["path"], hit["line"], hit["excerpt"]) for hit in history["hits"]],
             [
-                ("notes.txt", 1, "first version [deny.txt:3]"),
                 (None, 1, "add [deny.txt:3]"),
+                ("notes.txt", 1, "first version [deny.txt:3]"),
                 ("notes.txt", 1, "first version [deny.txt:3]"),
             ],
         )
@@ -272,8 +325,62 @@ class HistoryTests(unittest.TestCase):
             history = scan_history(root, rules)
         self.assertEqual(
             [(hit["line"], hit["excerpt"]) for hit in history["hits"]],
-            [(None, "+ see [deny.txt:3]"), (None, "and [deny.txt:3] again")],
+            [(7, "+ see [deny.txt:3]"), (9, "and [deny.txt:3] again")],
         )
+
+    def test_a_message_line_that_looks_like_a_file_header_is_still_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp))
+            root = Path(tmp) / "repo"
+            init_repo(root)
+            git(
+                root,
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "quoted patch",
+                "-m",
+                "diff --git a/x b/x",
+                "-m",
+                "--- " + SECRET,
+            )
+            history = scan_history(root, rules)
+        self.assertEqual(
+            [(hit["path"], hit["line"], hit["excerpt"]) for hit in history["hits"]], [(None, 5, "--- [deny.txt:3]")]
+        )
+
+    def test_lines_that_cannot_be_decoded_are_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp))
+            root = Path(tmp) / "repo"
+            init_repo(root)
+            (root / "latin.txt").write_bytes(b"caf\xe9 " + SECRET.encode() + b"\n")
+            git(root, "add", ".")
+            git(root, "commit", "-q", "-m", "latin notes")
+            head = git(root, "rev-parse", "--short=12", "HEAD")
+            history = scan_history(root, rules)
+        self.assertEqual(
+            [(entry["reason"], entry["commit"]) for entry in history["notScanned"]], [("undecodable", head)]
+        )
+        self.assertEqual(
+            [(hit["path"], hit["line"], hit["rule"]) for hit in history["hits"]], [("latin.txt", 1, "deny.txt:3")]
+        )
+
+    def test_a_shallow_clone_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp))
+            origin = Path(tmp) / "origin"
+            init_repo(origin)
+            (origin / "notes.txt").write_text(SECRET + "\n", encoding="utf-8")
+            git(origin, "commit", "-q", "-am", "second")
+            shallow = Path(tmp) / "shallow"
+            clone = subprocess.run(
+                ["git", "clone", "-q", "--depth", "1", origin.as_uri(), str(shallow)], capture_output=True, text=True
+            )
+            self.assertEqual(clone.returncode, 0, clone.stderr)
+            with self.assertRaisesRegex(ValueError, "shallow clone"):
+                scan_history(shallow, rules)
 
     def test_changes_brought_by_a_merge_are_scanned(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

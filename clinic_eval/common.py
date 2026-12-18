@@ -19,16 +19,18 @@ from typing import Any
 MAX_DEPTH = 64
 
 # RFC 3339, pinned. ``datetime.fromisoformat`` accepts more from Python 3.11
-# on, and whether a trace is valid must not depend on the interpreter.
-_TIMESTAMP = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?\Z")
+# on, and whether a trace is valid must not depend on the interpreter. At most
+# six fractional digits: the parser keeps microseconds, and a timestamp finer
+# than that would be silently rounded into the wrong order.
+_TIMESTAMP = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})?\Z")
 _THE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 
 def try_parse_ts(value: Any) -> datetime | None:
     """Parse an RFC 3339 timestamp such as ``2026-01-01T00:00:00.123Z``.
 
-    A timezone is required; fractional seconds beyond microseconds are cut.
-    Returns ``None`` for anything else.
+    A timezone is required. Returns ``None`` for anything else, including more
+    than six fractional digits.
     """
     if not isinstance(value, str):
         return None
@@ -36,7 +38,7 @@ def try_parse_ts(value: Any) -> datetime | None:
     if match is None or match.group(8) is None:
         return None
     year, month, day, hour, minute, second, fraction, zone = match.groups()
-    microsecond = int(fraction.ljust(6, "0")[:6]) if fraction else 0
+    microsecond = int(fraction.ljust(6, "0")) if fraction else 0
     try:
         stamp = datetime(int(year), int(month), int(day), int(hour), int(minute), int(second), microsecond)
     except ValueError:
@@ -71,8 +73,16 @@ def in_time_order(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def is_number(value: Any) -> bool:
-    """True for a finite int or float; booleans do not count."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    """True for a finite int or float; booleans do not count.
+
+    Integers are finite whatever their size; only floats are checked with
+    ``isfinite``, which would overflow on a huge integer.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def is_nonnegative_number(value: Any) -> bool:
@@ -81,7 +91,7 @@ def is_nonnegative_number(value: Any) -> bool:
 
 def emit_json(data: Any, stream: Any = None, indent: int | None = None) -> None:
     """Print JSON that is valid UTF-8 even when the data holds odd characters."""
-    text = json.dumps(data, ensure_ascii=False, indent=indent, default=str)
+    text = json.dumps(data, ensure_ascii=False, indent=indent, default=str, allow_nan=False)
     print(text.encode("utf-8", "backslashreplace").decode("utf-8"), file=stream or sys.stdout)
 
 
@@ -101,11 +111,12 @@ def write_text(path: Path | str, text: str) -> Path:
     try:
         with handle:
             handle.write(data)
-        # NamedTemporaryFile creates 0600; keep the permissions a normal write would have.
+        # NamedTemporaryFile creates 0600; keep the permissions a normal write would have:
+        # the old file's mode, or for a new file the process umask applied to 0666.
         if target.exists():
             shutil.copymode(target, temporary)
         else:
-            temporary.chmod(0o644)
+            temporary.chmod(_new_file_mode())
         os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -113,17 +124,43 @@ def write_text(path: Path | str, text: str) -> Path:
     return target
 
 
-def ensure_distinct_output(output: Path | str, source: Path | str) -> None:
-    """Refuse an ``--output`` that is the input file: it would overwrite it."""
-    if os.path.abspath(output) == os.path.abspath(source):
-        raise ValueError(f"--output must differ from the input file ({source})")
+def _new_file_mode() -> int:
+    """The mode a plain open() would give a new file: 0666 without the umask bits."""
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
+def ensure_distinct_output(output: Path | str, *sources: Path | str) -> None:
+    """Refuse an ``--output`` that names any input file: it would overwrite it.
+
+    Files are compared by identity when both exist (which also catches case
+    differences on a case-insensitive file system and symlinks) and by their
+    resolved path otherwise.
+    """
+    for source in sources:
+        if _same_file(Path(output), Path(source)):
+            raise ValueError(f"--output must differ from the input file ({source})")
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    if left.exists() and right.exists():
+        try:
+            return os.path.samefile(left, right)
+        except OSError:
+            pass
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return False
 
 
 def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
     """Load a JSONL file as a list of objects.
 
-    Malformed JSON, the non-standard constants ``NaN`` / ``Infinity`` and
-    nesting deeper than ``MAX_DEPTH`` all raise ``ValueError`` naming the line.
+    Malformed JSON, the non-standard constants ``NaN`` / ``Infinity``, numbers
+    that overflow to infinity, duplicate keys and nesting deeper than
+    ``MAX_DEPTH`` all raise ``ValueError`` naming the line.
     """
     events: list[dict[str, Any]] = []
     with Path(path).open("r", encoding="utf-8-sig") as handle:
@@ -131,7 +168,7 @@ def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
             if not line.strip():
                 continue
             try:
-                event = json.loads(line, parse_constant=_reject_constant)
+                event = _strict_loads(line)
             except (ValueError, RecursionError) as error:
                 raise ValueError(f"line {line_no}: invalid JSON: {error}") from error
             if not isinstance(event, dict):
@@ -142,8 +179,30 @@ def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
     return events
 
 
+def _strict_loads(text: str) -> Any:
+    return json.loads(
+        text, parse_constant=_reject_constant, parse_float=_finite_float, object_pairs_hook=_no_duplicate_keys
+    )
+
+
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not valid JSON")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is out of range for a float")
+    return value
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    mapping: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in mapping:
+            raise ValueError(f"duplicate key {key!r}")
+        mapping[key] = value
+    return mapping
 
 
 def _depth(value: Any) -> int:
@@ -161,14 +220,17 @@ def _depth(value: Any) -> int:
 
 def write_jsonl(path: Path | str, events: Iterable[dict[str, Any]]) -> int:
     """Write events as JSONL and return the number of lines written."""
-    rows = [json.dumps(event, ensure_ascii=False) for event in events]
+    rows = [json.dumps(event, ensure_ascii=False, allow_nan=False) for event in events]
     write_text(path, "\n".join(rows) + ("\n" if rows else ""))
     return len(rows)
 
 
 def load_json(path: Path | str) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    try:
+        return _strict_loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"invalid JSON in {path}: {error}") from error
 
 
 def dump_json(path: Path | str, data: Any) -> Path:
-    return write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return write_text(path, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")

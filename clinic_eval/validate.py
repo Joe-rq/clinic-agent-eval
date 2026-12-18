@@ -16,13 +16,16 @@ from typing import Any
 from . import PROG
 from .common import emit_json, is_naive_ts, is_nonnegative_number, load_jsonl, try_parse_ts
 from .failures import HARNESS_FAILURES
-from .privacy import privacy_problems
+from .privacy import mask_text, privacy_problems
 from .schema import (
+    ANYWHERE_TOOLS,
     CASE_TOOLS,
     KNOWN_TOOLS,
     REQUIRED_EVENT_KEYS,
     RUN_TOOLS,
     VALID_STATUS,
+    WRITE_TOOLS,
+    WriteTool,
     event_type,
     is_submission,
     validate_chart,
@@ -39,6 +42,40 @@ PRIVACY_MESSAGES = {
     "invalid_unicode": ("unpaired surrogate character", "run the redact command"),
     "full_page": ("full-page text detected", "capture structured fields instead"),
 }
+
+
+def _shown(value: Any) -> str:
+    """A value for an error message: sensitive parts masked, absurd length cut."""
+    text = mask_text(value) if isinstance(value, str) else mask_text(repr(value))
+    return text if len(text) <= 60 else text[:60] + "…"
+
+
+def _accepted_problems(event: dict[str, Any], spec: WriteTool) -> list[str]:
+    """Problems with ``output.accepted`` of an appending write tool.
+
+    The analyzer aligns planned rows with archived rows through these
+    indices; a malformed list would silently switch the E13 audit off.
+    """
+    source = event.get("input")
+    rows = source.get(spec.input_key) if isinstance(source, dict) else None
+    count = len(rows) if isinstance(rows, list) else 0
+    output = event.get("output")
+    accepted = output.get("accepted") if isinstance(output, dict) else None
+    if not isinstance(accepted, list):
+        return ["accepted must be a list"]
+    problems: list[str] = []
+    seen: set[int] = set()
+    for position, item in enumerate(accepted):
+        index = item.get("index") if isinstance(item, dict) else None
+        if isinstance(index, bool) or not isinstance(index, int):
+            problems.append(f"accepted[{position}].index must be an integer")
+        elif not 0 <= index < count:
+            problems.append(f"accepted[{position}].index {index} is out of range")
+        elif index in seen:
+            problems.append(f"accepted[{position}].index {index} is repeated")
+        else:
+            seen.add(index)
+    return problems
 
 
 def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
@@ -62,15 +99,21 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
             errors.append(f"{prefix}: durationMs must be a nonnegative number")
 
         tool = event_type(event)
-        raw_tool = event.get("type") or event.get("tool")
+        raw_tool = event.get("tool")
         if not isinstance(raw_tool, str) or not raw_tool.strip():
             errors.append(f"{prefix}: tool must be a non-empty string")
+        explicit_type = event.get("type")
+        if explicit_type is not None and (not isinstance(explicit_type, str) or not explicit_type.strip()):
+            errors.append(f"{prefix}: type must be a non-empty string")
+        for field in ("input", "output"):
+            if field in event and not isinstance(event[field], dict):
+                errors.append(f"{prefix}: {field} must be an object")
 
         action_id = event.get("actionId")
         if not isinstance(action_id, str) or not action_id.strip():
             errors.append(f"{prefix}: actionId must be a non-empty string")
         elif action_id in seen_action_ids:
-            errors.append(f"{prefix}: duplicate actionId {action_id}")
+            errors.append(f"{prefix}: duplicate actionId {_shown(action_id)}")
         else:
             seen_action_ids.add(action_id)
 
@@ -91,26 +134,31 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
 
         status = event.get("status")
         if not isinstance(status, str) or status not in VALID_STATUS:
-            errors.append(f"{prefix}: invalid status {status!r}")
+            errors.append(f"{prefix}: invalid status {_shown(status)}")
         elif status == "failed" and not event.get("errorCode"):
             warnings.append(f"{prefix}: failed event missing errorCode")
+        error_code = event.get("errorCode")
+        if error_code is not None and (not isinstance(error_code, str) or not error_code.strip()):
+            errors.append(f"{prefix}: errorCode must be null or a non-empty string")
 
         if tool not in KNOWN_TOOLS:
-            warnings.append(f"{prefix}: unknown tool {tool!r}")
+            warnings.append(f"{prefix}: unknown tool {_shown(tool)!r}")
         tagged = event.get("failureId")
         if tagged is not None and not isinstance(tagged, str):
             errors.append(f"{prefix}: failureId must be a string")
+        elif isinstance(tagged, str) and not tagged.strip():
+            errors.append(f"{prefix}: failureId must be a non-empty string")
         elif isinstance(tagged, str) and tagged not in HARNESS_FAILURES:
-            warnings.append(f"{prefix}: unknown failureId {tagged!r}")
+            warnings.append(f"{prefix}: unknown failureId {_shown(tagged)!r}")
 
         raw_case = event.get("caseId")
         case = raw_case if isinstance(raw_case, str) and raw_case.strip() else None
         if raw_case is not None and case is None:
             errors.append(f"{prefix}: caseId must be null or a non-empty string")
         if tool in RUN_TOOLS and case is not None:
-            errors.append(f"{prefix}: run-level tool {tool!r} must have caseId null")
+            errors.append(f"{prefix}: run-level tool {_shown(tool)!r} must have caseId null")
         if tool in CASE_TOOLS and raw_case is None:
-            errors.append(f"{prefix}: case tool {tool!r} requires caseId")
+            errors.append(f"{prefix}: case tool {_shown(tool)!r} requires caseId")
 
         for kind, path in privacy_problems(event):
             found, advice = PRIVACY_MESSAGES[kind]
@@ -122,26 +170,41 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
                 if status != "success":
                     errors.append(f"{prefix}: chart_snapshot must have status success")
                 for problem in validate_chart(event.get("output")):
-                    errors.append(f"{prefix}: invalid chart_snapshot: {problem}")
+                    errors.append(f"{prefix}: invalid chart_snapshot: {mask_text(problem)}")
+        spec = WRITE_TOOLS.get(tool)
+        if spec is not None and spec.mode == "append" and status == "success":
+            for problem in _accepted_problems(event, spec):
+                errors.append(f"{prefix}: {problem}")
 
     if len(run_ids) > 1:
         errors.append("mixed runId values in one trace")
     for case, items in case_tools.items():
+        name = _shown(case)
         snapshots = [index for index, tool in items if tool == "chart_snapshot"]
         submits = [index for index, tool in items if tool == "case_submitted" and is_submission(events[index - 1])]
         if len(snapshots) > 1:
-            errors.append(f"case {case}: {len(snapshots)} chart_snapshot events; expected exactly one")
+            errors.append(f"case {name}: {len(snapshots)} chart_snapshot events; expected exactly one")
         if len(submits) > 1:
-            errors.append(f"case {case}: submitted {len(submits)} times")
+            errors.append(f"case {name}: submitted {len(submits)} times")
+        if snapshots:
+            frozen = sorted(
+                {
+                    tool
+                    for index, tool in items
+                    if index > snapshots[0] and tool in CASE_TOOLS and tool not in ("chart_snapshot", "case_submitted")
+                }
+            )
+            if frozen:
+                errors.append(f"case {name}: case events after chart_snapshot ({', '.join(frozen)})")
         if not submits:
             continue
         if not snapshots:
-            errors.append(f"case {case}: submitted without a chart_snapshot event")
+            errors.append(f"case {name}: submitted without a chart_snapshot event")
         elif snapshots[0] > submits[0]:
-            errors.append(f"case {case}: chart_snapshot is written after case_submitted")
-        trailing = sorted({tool for index, tool in items if index > submits[0] and tool in CASE_TOOLS})
+            errors.append(f"case {name}: chart_snapshot is written after case_submitted")
+        trailing = sorted({tool for index, tool in items if index > submits[0] and tool not in ANYWHERE_TOOLS})
         if trailing:
-            errors.append(f"case {case}: case events after case_submitted ({', '.join(trailing)})")
+            errors.append(f"case {name}: case events after case_submitted ({', '.join(trailing)})")
     return errors, warnings
 
 

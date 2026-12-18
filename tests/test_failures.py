@@ -67,6 +67,12 @@ class PrecedenceTests(unittest.TestCase):
 
 
 class ContentTests(unittest.TestCase):
+    def test_the_word_precedence_holds_across_error_fields(self) -> None:
+        event = envelope(
+            "catalog_search", status="failed", errorCode="CATALOG_ERROR", output={"error": "rate limit exceeded"}
+        )
+        self.assertEqual(classify(event), ("E10", "content", "matched 'rate limit' in output.error"))
+
     def test_successful_events_are_never_classified_by_content(self) -> None:
         reply = {"reply": "上次医院系统超时，没做成"}
         self.assertIsNone(classify(envelope("question_asked", input={"question": "哪里不舒服？"}, output=reply)))

@@ -140,10 +140,17 @@ def is_submission(event: dict[str, Any]) -> bool:
 
 
 def budget_exhausted(event: dict[str, Any]) -> bool:
-    """True when a snapshot or a submission records that the time budget ran out."""
-    if event_type(event) not in ("chart_snapshot", "case_submitted"):
-        return False
-    output = event.get("output")
+    """True when a successful snapshot or submission records that the time budget ran out.
+
+    A failed attempt's flag says nothing about the submission that counts.
+    """
+    kind = event_type(event)
+    if kind == "chart_snapshot":
+        output = snapshot_of(event)
+    elif kind == "case_submitted":
+        output = event.get("output") if is_submission(event) else None
+    else:
+        output = None
     return isinstance(output, dict) and output.get("timeBudgetExhausted") is True
 
 

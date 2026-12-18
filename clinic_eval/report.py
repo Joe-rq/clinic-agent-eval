@@ -35,17 +35,28 @@ def format_duration(seconds: Any) -> str:
 def delta(current: Any, baseline: Any) -> str:
     if not is_number(current) or not is_number(baseline):
         return "—"
-    return f"{current - baseline:+.4f}".rstrip("0").rstrip(".")
+    try:
+        return f"{current - baseline:+.4f}".rstrip("0").rstrip(".")
+    except OverflowError:  # an integer too large for a float
+        return "—"
 
 
 def _percent(value: Any) -> str:
-    return "—" if not is_number(value) else f"{value * 100:.2f}%"
+    if not is_number(value):
+        return "—"
+    try:
+        return f"{value * 100:.2f}%"
+    except OverflowError:
+        return "—"
 
 
 def _points(current: Any, baseline: Any) -> str:
     if not is_number(current) or not is_number(baseline):
         return "—"
-    return f"{(current - baseline) * 100:+.2f}pp"
+    try:
+        return f"{(current - baseline) * 100:+.2f}pp"
+    except OverflowError:
+        return "—"
 
 
 def _metrics(summary: dict[str, Any]) -> list[tuple[str, Any, Callable[[Any], str], Callable[[Any, Any], str] | None]]:
@@ -77,9 +88,55 @@ def _overview(summary: dict[str, Any], baseline: dict[str, Any] | None) -> list[
     return lines
 
 
+def _mismatch_field(mismatch: dict[str, Any]) -> str:
+    """``field`` with its archived row, so two rows with the same field can be told apart."""
+    field = str(mismatch.get("field"))
+    return f"{field} (row {mismatch['row']})" if "row" in mismatch else field
+
+
+def _check_summary(summary: Any, what: str) -> None:
+    """Raise ``ValueError`` unless ``summary`` has the shape ``analyze`` writes.
+
+    A report built from a wrong document (an empty config, say) would look
+    like a real run of zeros; better to say what is missing.
+    """
+    if not isinstance(summary, dict):
+        raise ValueError(f"{what}: expected an object")
+    for key in ("eventCount", "caseCount", "errorCount"):
+        if not is_number(summary.get(key)):
+            raise ValueError(f"{what}: {key} must be a number")
+    cases = summary.get("cases")
+    if not isinstance(cases, dict):
+        raise ValueError(f"{what}: cases must be an object")
+    for case_id, case in cases.items():
+        where = f"{what}: cases[{case_id!r}]"
+        if not isinstance(case, dict):
+            raise ValueError(f"{where} must be an object")
+        for key in ("failures", "planStateMismatches", "gapsGe60s"):
+            items = case.get(key, [])
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise ValueError(f"{where}.{key} must be a list of objects")
+        for failure in case.get("failures", []):
+            if not isinstance(failure.get("source", ""), str):
+                raise ValueError(f"{where}.failures: source must be a string")
+    if not isinstance(summary.get("failureCounts"), dict):
+        raise ValueError(f"{what}: failureCounts must be an object")
+    completeness = summary.get("schemaCompleteness")
+    if completeness is not None and not isinstance(completeness, dict):
+        raise ValueError(f"{what}: schemaCompleteness must be an object")
+    run_failures = summary.get("runFailures")
+    if run_failures is not None and (
+        not isinstance(run_failures, list) or not all(isinstance(item, dict) for item in run_failures)
+    ):
+        raise ValueError(f"{what}: runFailures must be a list of objects")
+
+
 def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
     """Return the Markdown report for one summary, optionally against a baseline summary."""
-    cases: dict[str, Any] = summary.get("cases") or {}
+    _check_summary(summary, "summary")
+    if baseline is not None:
+        _check_summary(baseline, "baseline")
+    cases: dict[str, Any] = summary["cases"]
     lines: list[str] = [
         "# 临床问诊 Agent 评测复盘",
         "",
@@ -110,17 +167,22 @@ def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
         lines.append("| 未记录到工程失效 | 0 |")
 
     failure_rows = [
-        f"| {case_id} | {fmt(failure.get('ts'))} | {failure_label(str(failure.get('failureId')))} | "
+        f"| {fmt(case_id)} | {fmt(failure.get('ts'))} | {failure_label(str(failure.get('failureId')))} | "
         f"{fmt(failure.get('tool'))} | {SOURCE_LABELS.get(failure.get('source'), '—')} | {fmt(failure.get('reason'))} |"
         for case_id, case in cases.items()
         for failure in case.get("failures", [])
+    ]
+    failure_rows += [
+        f"| — | {fmt(failure.get('ts'))} | {failure_label(str(failure.get('failureId')))} | "
+        f"{fmt(failure.get('tool'))} | {SOURCE_LABELS.get(failure.get('source'), '—')} | {fmt(failure.get('reason'))} |"
+        for failure in summary.get("runFailures") or []
     ]
     if failure_rows:
         lines += ["", "| 病例 | 时间 | 失效 | 事件 | 来源 | 原因 |", "|---|---|---|---|---|---|", *failure_rows]
 
     mismatch_rows = [
-        f"| {case_id} | {fmt(mismatch.get('ts'))} | {fmt(mismatch.get('tool'))} | {fmt(mismatch.get('field'))} | "
-        f"{fmt(mismatch.get('expected'))} | {fmt(mismatch.get('actual'))} |"
+        f"| {fmt(case_id)} | {fmt(mismatch.get('ts'))} | {fmt(mismatch.get('tool'))} | "
+        f"{fmt(_mismatch_field(mismatch))} | {fmt(mismatch.get('expected'))} | {fmt(mismatch.get('actual'))} |"
         for case_id, case in cases.items()
         for mismatch in case.get("planStateMismatches", [])
     ]
@@ -170,7 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="Optional baseline summary.json for deltas")
     args = parser.parse_args(argv)
-    ensure_distinct_output(args.output, args.summary)
+    inputs = [args.summary] + ([args.baseline] if args.baseline is not None else [])
+    ensure_distinct_output(args.output, *inputs)
     baseline = load_json(args.baseline) if args.baseline else None
     write_text(args.output, render(load_json(args.summary), baseline))
     emit_json({"output": str(args.output)})

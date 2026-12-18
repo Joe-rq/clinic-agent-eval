@@ -89,6 +89,34 @@ class CliErrorTests(unittest.TestCase):
             code, output = run_cli("report", str(summary), "--output", str(summary))
             self.assertEqual((code, "--output must differ" in output), (2, True))
 
+    def test_output_must_differ_from_metadata_and_baseline_too(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            write_jsonl(trace, valid_trace())
+            metadata = Path(tmp) / "run.json"
+            metadata.write_text('{"agent": "demo"}', encoding="utf-8")
+            code, output = run_cli("analyze", str(trace), "--metadata", str(metadata), "--output", str(metadata))
+            self.assertEqual((code, "--output must differ" in output), (2, True))
+            self.assertEqual(metadata.read_text(encoding="utf-8"), '{"agent": "demo"}')
+            summary = Path(tmp) / "summary.json"
+            code, _ = run_cli("analyze", str(trace), "--output", str(summary))
+            self.assertEqual(code, 0)
+            code, output = run_cli("report", str(summary), "--baseline", str(summary), "--output", str(summary))
+            self.assertEqual((code, "--output must differ" in output), (2, True))
+
+    def test_a_malformed_baseline_is_a_tool_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            write_jsonl(trace, valid_trace())
+            summary = Path(tmp) / "summary.json"
+            run_cli("analyze", str(trace), "--output", str(summary))
+            baseline = Path(tmp) / "baseline.json"
+            baseline.write_text('{"cases": []}', encoding="utf-8")
+            report = Path(tmp) / "report.md"
+            code, output = run_cli("report", str(summary), "--baseline", str(baseline), "--output", str(report))
+            self.assertEqual((code, "ValueError" in output), (2, True))
+            self.assertFalse(report.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from clinic_eval.common import load_jsonl, write_jsonl
-from clinic_eval.redact import clean_event, redact_text
+from clinic_eval.redact import clean_event, clean_events, redact_text
 from clinic_eval.validate import validate
 from helpers import (
     EMAIL_LIKE,
@@ -58,7 +58,7 @@ class RedactTests(unittest.TestCase):
         event = envelope(
             "chart_read", output={EMAIL_LIKE: "first", "other@" + "corp.example": "second", "[EMAIL]": "third"}
         )
-        self.assertEqual(clean_event(event)["output"], {"[EMAIL]": "first", "[EMAIL]_": "second", "[EMAIL]__": "third"})
+        self.assertEqual(clean_event(event)["output"], {"[EMAIL]": "first", "[EMAIL]_2": "second", "[EMAIL]_": "third"})
 
     def test_identity_keys_are_removed_recursively(self) -> None:
         event = envelope(
@@ -76,6 +76,29 @@ class RedactTests(unittest.TestCase):
     def test_unpaired_surrogates_are_replaced(self) -> None:
         cleaned = clean_event(envelope("chart_read", output={"note": "bad " + LONE_SURROGATE, LONE_SURROGATE: "key"}))
         self.assertEqual(cleaned["output"], {"note": "bad " + REPLACEMENT, REPLACEMENT: "key"})
+
+    def test_overlapping_rules_mask_the_whole_credential(self) -> None:
+        self.assertEqual(redact_text("Bearer " + PHONE_LIKE + ".opaqueXYZ"), "[TOKEN]")
+        self.assertEqual(redact_text("Cookie: " + "session=" + "abc; key=" + PRIVATE_KEY_LIKE), "[TOKEN]")
+        self.assertEqual(redact_text("sk-" + "proj-" + "a" * 24), "[TOKEN]")
+
+    def test_a_number_that_is_a_phone_is_masked(self) -> None:
+        event = envelope("chart_read", output={"phone": int(PHONE_LIKE)})
+        self.assertTrue(validate([event])[0])
+        cleaned = clean_event(event)
+        self.assertEqual(cleaned["output"]["phone"], "[PHONE]")
+        self.assertEqual(validate([cleaned])[0], [])
+
+    def test_different_values_get_different_placeholders_across_a_trace(self) -> None:
+        first = envelope("chart_read", case_id=EMAIL_LIKE, action="a-1")
+        second = envelope("chart_read", case_id="other@" + "corp.example", action="a-2")
+        cleaned = clean_events([first, second])
+        self.assertEqual([event["caseId"] for event in cleaned], ["[EMAIL]", "[EMAIL]_2"])
+        self.assertEqual(clean_events([first])[0]["caseId"], "[EMAIL]")
+
+    def test_the_same_value_keeps_the_same_placeholder(self) -> None:
+        event = envelope("chart_read", output={"a": EMAIL_LIKE, EMAIL_LIKE: EMAIL_LIKE})
+        self.assertEqual(clean_event(event)["output"], {"a": "[EMAIL]", "[EMAIL]": "[EMAIL]"})
 
     def test_question_and_reply_survive(self) -> None:
         event = envelope("question_asked", input={"question": "哪里不舒服？"}, output={"reply": "咳嗽"})

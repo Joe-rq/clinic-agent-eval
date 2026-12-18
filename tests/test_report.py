@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from clinic_eval.analyze import summarize
-from clinic_eval.report import delta, fmt, format_duration, render
+from clinic_eval.report import _percent, _points, delta, fmt, format_duration, render
 from helpers import complete, envelope, issued, prescription, ts, valid_case
 
 
@@ -64,7 +64,8 @@ class RenderTests(unittest.TestCase):
         self.assertIn("| E13 plan_state_mismatch | 1 |", report)
         self.assertIn("## 4. 计划与实际不一致（E13）", report)
         self.assertIn(
-            "| case-1 | 2026-01-01T00:00:00.000Z | prescriptions_issued | frequency | 每日3次 | 每日2次 |", report
+            "| case-1 | 2026-01-01T00:00:00.000Z | prescriptions_issued | frequency (row 0) | 每日3次 | 每日2次 |",
+            report,
         )
         self.assertIn(
             "| case-1 | 2026-01-01T00:00:00.000Z | E10 catalog_rate_limited | catalog_search | 错误码 | RATE_LIMITED |",
@@ -114,6 +115,44 @@ class RenderTests(unittest.TestCase):
         self.assertIn("| 病例数 | 0 | 1 | +1 |", report)
         self.assertIn("| 字段完整率 | 100.00% | 100.00% | +0.00pp |", report)
         self.assertIn("| agent | — | — | — |", report)
+
+    def test_a_malformed_summary_is_rejected(self) -> None:
+        good = summarize(valid_case(snapshot=complete()))
+        bad_documents = [
+            [],
+            {},
+            {"cases": {"a": None}},
+            {**good, "schemaCompleteness": True},
+            {**good, "cases": {"case-1": {"failures": [{"source": ["x"]}]}}},
+            {**good, "cases": []},
+        ]
+        for document in bad_documents:
+            with self.subTest(document=str(document)[:40]), self.assertRaises(ValueError):
+                render(document)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            render(good, baseline={})
+
+    def test_case_ids_are_escaped_in_every_table(self) -> None:
+        events = [
+            *valid_case(snapshot=complete()),
+            envelope("question_asked", action="x-1", status="failed", errorCode="RATE_LIMITED"),
+        ]
+        for event in events:
+            event["caseId"] = "a|b\n# header"
+        report = render(summarize(events))
+        self.assertIn("a\\|b<br># header", report)
+        self.assertNotIn("\n# header", report)
+
+    def test_run_level_failures_are_listed(self) -> None:
+        report = render(summarize([envelope("error", case_id=None, errorCode="RATE_LIMITED")]))
+        self.assertIn(
+            "| — | 2026-01-01T00:00:00.000Z | E10 catalog_rate_limited | error | 错误码 | RATE_LIMITED |", report
+        )
+
+    def test_huge_numbers_do_not_crash_the_overview(self) -> None:
+        self.assertEqual(delta(10**400, 1), "—")
+        self.assertEqual(_percent(10**400), "—")
+        self.assertEqual(_points(10**400, 1), "—")
 
     def test_without_baseline_has_no_baseline_columns(self) -> None:
         report = render(summarize(valid_case(snapshot=complete())))
