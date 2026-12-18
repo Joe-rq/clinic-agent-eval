@@ -1,0 +1,220 @@
+"""What must not appear in a trace, defined once.
+
+``validate`` rejects what these rules find and ``redact`` masks or removes it.
+They share this module so that "validate rejects it" always means "redact can
+clean it". ``leak-scan`` applies the contact and credential rules to source
+trees, with a narrower path rule of its own.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# The lookbehind keeps this linear: the local part is only tried where it
+# starts, so a long run of characters without "@" is scanned once.
+EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Mainland mobile numbers, written together or in the usual 3-4-4 groups.
+PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?!\d)")
+# A cookie must look like one (``name=value``): a sentence such as
+# "I ate a Cookie: two of them" is not a credential.
+TOKEN = re.compile(
+    r"(?:(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"
+    r"|(?<![\w-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"""|(?<![\w-])["']?(?:set-)?cookie["']?\s*:\s*(?:"(?=[^"\n]*=[^"\n"]+)[^"\n]*"|[A-Za-z0-9_.\-]+=[^\n]*))""",
+    re.IGNORECASE,
+)
+# A parsed header object carries the same secret under one of these key names.
+SECRET_FIELD_KEYS = frozenset({"cookie", "set-cookie"})
+
+_PEM_BEGIN = r"-----BEGIN (?:[A-Z ]*PRIVATE KEY(?: BLOCK)?)-----"
+_PEM_END = r"-----END (?:[A-Z ]*PRIVATE KEY(?: BLOCK)?)-----"
+# The whole block, so that redaction removes the key material and not just its header.
+PRIVATE_KEY_BLOCK = re.compile(rf"{_PEM_BEGIN}.*?(?:{_PEM_END}|\Z)", re.DOTALL)
+# Line-level form for scanners that work one line at a time: the header and the
+# rest of its line, so a key serialized into one line (JSON escapes its
+# newlines) is masked whole.
+PRIVATE_KEY_LINE = re.compile(rf"{_PEM_BEGIN}.*")
+# Where a multi-line key block ends, for scanners that go line by line.
+PRIVATE_KEY_END = re.compile(_PEM_END)
+
+_HOME_DIRS = "Users|home"
+_MACHINE_DIRS = f"{_HOME_DIRS}|root|tmp|var|etc|opt|srv|mnt|media|private"
+# A machine path has to start a path of its own: not after an ASCII word
+# character, a slash, a dot or a dash, so that URLs and relative paths are
+# left alone. A colon or a non-ASCII character before the slash is allowed
+# (a PATH list, a label, Chinese text right before the path).
+_NOT_A_PATH_START = r"(?<![A-Za-z0-9_/\\.\-])"
+# A path component runs up to the next separator, quote or newline; it may
+# hold spaces (a user directory whose name has one). A path with such a
+# component is taken to its end of line or closing quote.
+# A single quote ends a path when it closes a quoted one inside a sentence, but
+# a name like O'Neil keeps it: inside a path only a quote before a letter stays.
+_SEG = r"(?:[^/\\\n\"']|'(?=[A-Za-z]))"
+_TAIL = r"(?:[^\n\"']|'(?=[A-Za-z]))"
+_PATH_TAIL = rf"(?:{_SEG}+/{_TAIL}*|(?:[^\s\"']|'(?=[A-Za-z]))+)"
+# A Windows path may arrive JSON-escaped, where each backslash is doubled.
+# ``C:\`` alone is not a path: a component must start with a non-space.
+_WINDOWS_PATH = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_SEG}+[\\/]+)*[^\s/\\\n\"]{_SEG}*"
+# A UNC path needs a server and a share; a double backslash followed by text
+# is not one. The share and what follows may hold spaces.
+_UNC_PATH = rf"\\\\[^\\/\s\"'\n]+\\{_TAIL}*"
+_HOME_ROOTED = rf"(?<!\\)\\(?:{_HOME_DIRS})\\{_TAIL}*"
+_FILE_PREFIX = r"file://(?:localhost)?/"
+# A home path runs to the end of its line or closing quote: the user name
+# itself can hold spaces.
+_HOME_POSIX = rf"{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/{_TAIL}+"
+_HOME_WINDOWS = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+{_TAIL}+"
+_FILE_HOME = rf"{_FILE_PREFIX}(?:{_HOME_DIRS})/{_TAIL}+"
+_MACHINE_POSIX = rf"{_NOT_A_PATH_START}/(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
+_FILE_MACHINE = rf"{_FILE_PREFIX}(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
+# Trace rule: any drive path, UNC path or home directory. A trace must stay
+# portable and anonymous. The home forms come first, so a user name with a
+# space is matched to its end rather than up to the first space.
+PERSONAL_PATH = re.compile(
+    "|".join([_WINDOWS_PATH, _UNC_PATH, _HOME_ROOTED, _HOME_POSIX, _FILE_HOME, _FILE_MACHINE, _MACHINE_POSIX]),
+    re.IGNORECASE,
+)
+# Source-tree rule is narrower: only home directories, so that documentation
+# mentioning system directories such as ``/etc`` is left alone. The whole path
+# is matched, user name included.
+SOURCE_HOME_PATH = re.compile("|".join([_HOME_WINDOWS, _HOME_POSIX, _HOME_ROOTED, _FILE_HOME]), re.IGNORECASE)
+
+IDENTITY_KEYS = frozenset({"demographic", "patientName", "realName", "accountId"})
+
+# Free text under a key named ``text`` is reserved for raw page dumps.
+RAW_TEXT_KEY = "text"
+FULL_PAGE_MARKERS = ("!doctype html", "<html")
+
+# (kind, pattern, placeholder): what ``validate`` rejects and ``redact`` masks.
+REDACTIONS = (
+    ("email", EMAIL, "[EMAIL]"),
+    ("phone", PHONE, "[PHONE]"),
+    ("token", TOKEN, "[TOKEN]"),
+    ("token", PRIVATE_KEY_BLOCK, "[TOKEN]"),
+    ("personal_path", PERSONAL_PATH, "[PATH]"),
+)
+PLACEHOLDERS = {kind: placeholder for kind, _, placeholder in REDACTIONS}
+# When matches overlap, the replacement takes the name of the longest match;
+# a tie goes to the more sensitive kind.
+_KIND_PRIORITY = {"token": 3, "personal_path": 2, "email": 1, "phone": 0}
+
+# Every kind ``privacy_problems`` can report. ``validate`` has a message for each.
+PROBLEM_KINDS = (
+    "email",
+    "phone",
+    "token",
+    "personal_path",
+    "identity",
+    "raw_text",
+    "full_page",
+    "invalid_unicode",
+)
+
+
+def masked_segments(text: str) -> list[tuple[int, int, str]]:
+    """``(start, end, kind)`` for every sensitive match in ``text``, overlaps merged.
+
+    Matches are found on the original text and only then merged, so one rule
+    replacing text can never hide a match of another rule.
+    """
+    matches = sorted(
+        (match.start(), match.end(), kind) for kind, pattern, _ in REDACTIONS for match in pattern.finditer(text)
+    )
+    merged: list[tuple[int, int, str]] = []
+    for start, end, kind in matches:
+        if merged and start < merged[-1][1]:
+            last_start, last_end, last_kind = merged[-1]
+            longest = (end - start, _KIND_PRIORITY[kind]) > (last_end - last_start, _KIND_PRIORITY[last_kind])
+            merged[-1] = (last_start, max(last_end, end), kind if longest else last_kind)
+        else:
+            merged.append((start, end, kind))
+    return merged
+
+
+# How many masking passes are tried before giving up. One pass can create a
+# new match next to its replacement (an email glued to a path, say).
+MAX_MASK_PASSES = 8
+
+
+def mask_text(text: str) -> str:
+    """Replace every sensitive match with its fixed placeholder, until none is left."""
+    for _ in range(MAX_MASK_PASSES):
+        segments = masked_segments(text)
+        if not segments:
+            return text
+        parts: list[str] = []
+        position = 0
+        for start, end, kind in segments:
+            parts += [text[position:start], PLACEHOLDERS[kind]]
+            position = end
+        parts.append(text[position:])
+        text = "".join(parts)
+    raise ValueError("text could not be fully masked")
+
+
+# An unpaired surrogate can come out of json.loads for an escape such as "\ud800";
+# it is not a character and cannot be written as UTF-8.
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def has_lone_surrogate(text: str) -> bool:
+    """True for text that cannot be encoded as UTF-8 (an unpaired surrogate)."""
+    return _SURROGATES.search(text) is not None
+
+
+def sanitize(text: str) -> str:
+    """Replace unpaired surrogates with U+FFFD so the text can be written."""
+    return _SURROGATES.sub("\ufffd", text)
+
+
+def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
+    """Every kind of privacy problem in ``event``, as ``(kind, path)``.
+
+    At most one entry per kind, pointing at its first occurrence. Both the
+    values and the keys of objects are checked.
+    """
+    found: dict[str, str] = {}
+
+    def note(kind: str, path: str) -> None:
+        found.setdefault(kind, path)
+
+    def scan(text: str, path: str) -> None:
+        for kind, pattern, _ in REDACTIONS:
+            if pattern.search(text):
+                note(kind, path)
+        lowered = text.lower()
+        if any(marker in lowered for marker in FULL_PAGE_MARKERS):
+            note("full_page", path)
+        if has_lone_surrogate(text):
+            note("invalid_unicode", path)
+
+    def walk(value: Any, path: str) -> None:
+        if isinstance(value, dict):
+            prefix = f"{path}." if path else ""
+            if RAW_TEXT_KEY in value:
+                note("raw_text", prefix + RAW_TEXT_KEY)
+            for key, item in value.items():
+                # A key can itself be sensitive: every path below names it masked,
+                # shortened and made printable, never raw.
+                name = sanitize(mask_text(str(key)))
+                location = prefix + (name if len(name) <= 60 else name[:60] + "…")
+                if key in IDENTITY_KEYS:
+                    note("identity", location)
+                if str(key).lower() in SECRET_FIELD_KEYS:
+                    parts = item if isinstance(item, list) else [item]
+                    if any(isinstance(part, str) and "=" in part for part in parts):
+                        note("token", location)
+                scan(str(key), location)
+                walk(item, location)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, f"{path}[{index}]")
+        elif isinstance(value, str):
+            scan(value, path)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            # A phone number can arrive as a JSON number.
+            scan(str(value), path)
+
+    walk(event, "")
+    return list(found.items())

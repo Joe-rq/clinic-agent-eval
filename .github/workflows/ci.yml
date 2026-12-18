@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Lint
+        run: uvx ruff@0.17.7 check . && uvx ruff@0.17.7 format --check .
+      - name: Unit tests
+        run: uv run python -m unittest discover -s tests -v
+
+  # 仓库自检单独跑一次：树扫描在单测里已有，这里补上对全部提交历史的扫描。
+  self-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Repo self-scan
+        run: uv run python -m clinic_eval leak-scan . --history
