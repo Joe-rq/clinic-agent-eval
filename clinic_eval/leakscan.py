@@ -33,7 +33,7 @@ from typing import Any, NamedTuple
 
 from . import PROG
 from .common import emit_json
-from .privacy import EMAIL, PHONE, PRIVATE_KEY_LINE, SOURCE_HOME_PATH, TOKEN
+from .privacy import EMAIL, MAX_MASK_PASSES, PHONE, PRIVATE_KEY_LINE, SOURCE_HOME_PATH, TOKEN
 
 
 class Rule(NamedTuple):
@@ -83,6 +83,20 @@ _GIT_LOCATION_KEYS = frozenset(
     {"GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE"}
 )
 _GIT_OFFLINE = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+# Configuration passed through the environment could change what ``git log``
+# shows (``log.showRoot=false`` hides the root commit, say).
+_GIT_CONFIG_ENV = frozenset({"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"})
+
+
+def _clean_environment() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _GIT_LOCATION_KEYS
+        and key not in _GIT_CONFIG_ENV
+        and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+
 
 # Each commit header starts with a control character that no message line
 # begins with, so a message that quotes a patch can never look like a header.
@@ -92,20 +106,29 @@ _BINARY_LINE = re.compile(r"Binary files (.*) and (.*) differ\Z")
 
 
 def parse_denylist(path: Path | str) -> list[Rule]:
-    """Load a denylist file into rules."""
+    """Load a denylist file into rules.
+
+    A rule is named by its line number only, never after the file: a denylist
+    is named after what it hunts, and a rule's name is printed with every hit.
+    """
     rules: list[Rule] = []
     for line_no, raw in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), start=1):
         rule = raw.strip()
         if not rule or rule.startswith("#"):
             continue
-        name = f"{Path(path).name}:{line_no}"
-        try:
-            pattern = (
-                re.compile(rule[3:].strip()) if rule.startswith("re:") else re.compile(re.escape(rule), re.IGNORECASE)
-            )
-        except re.error as error:
-            raise ValueError(f"{path}:{line_no}: invalid regex: {error}") from error
-        rules.append(Rule(name, pattern))
+        if rule.startswith("re:"):
+            expression = rule[3:].strip()
+            if not expression:
+                raise ValueError(f"line {line_no}: empty regex")
+            try:
+                pattern = re.compile(expression)
+            except (re.error, OverflowError) as error:
+                raise ValueError(f"line {line_no}: invalid regex: {error}") from error
+            if pattern.match("") is not None:
+                raise ValueError(f"line {line_no}: regex matches the empty string")
+        else:
+            pattern = re.compile(re.escape(rule), re.IGNORECASE)
+        rules.append(Rule(f"rule-{line_no}", pattern))
     return rules
 
 
@@ -115,36 +138,48 @@ def _counted(rule: Rule, match: re.Match[str]) -> bool:
 
 
 def _mask_spans(text: str, all_rules: list[Rule]) -> tuple[str, int | None]:
-    """Replace every match of every rule by ``[rule]``; also return where the first one starts.
+    """Replace every match of every rule by ``[rule]``, until none is left.
 
-    Matches are found on the original text and only then merged, so a rule
-    whose match depends on what comes before it (a lookbehind, say) is never
-    defeated by an earlier replacement.
+    Matches are found on the whole text and only then merged, so a rule whose
+    match depends on what comes before it (a lookbehind, say) is never
+    defeated by an earlier replacement; a replacement that creates a new match
+    is masked in the next pass. Also returns where the first match started.
     """
-    matches = sorted(
-        ((match.start(), match.end(), rule.name) for rule in all_rules for match in rule.pattern.finditer(text)),
-        key=lambda item: (item[0], -item[1]),
-    )
-    merged: list[tuple[int, int, str]] = []
-    for start, end, name in matches:
-        if merged and start < merged[-1][1]:
-            last_start, last_end, last_name = merged[-1]
-            merged[-1] = (last_start, max(last_end, end), name if end - start > last_end - last_start else last_name)
-        else:
-            merged.append((start, end, name))
-    if not merged:
-        return text, None
-    parts: list[str] = []
-    position = 0
     first: int | None = None
-    for start, end, name in merged:
+    for _ in range(MAX_MASK_PASSES):
+        matches = sorted(
+            (
+                (match.start(), match.end(), rule.name)
+                for rule in all_rules
+                for match in rule.pattern.finditer(text)
+                if match.end() > match.start()
+            ),
+            key=lambda item: (item[0], -item[1]),
+        )
+        if not matches:
+            return text, first
+        merged: list[tuple[int, int, str]] = []
+        for start, end, name in matches:
+            if merged and start < merged[-1][1]:
+                last_start, last_end, last_name = merged[-1]
+                merged[-1] = (
+                    last_start,
+                    max(last_end, end),
+                    name if end - start > last_end - last_start else last_name,
+                )
+            else:
+                merged.append((start, end, name))
         if first is None:
-            first = start
-        parts.append(text[position:start])
-        parts.append(f"[{name}]")
-        position = end
-    parts.append(text[position:])
-    return "".join(parts), first
+            first = merged[0][0]
+        parts: list[str] = []
+        position = 0
+        for start, end, name in merged:
+            parts.append(text[position:start])
+            parts.append(f"[{name}]")
+            position = end
+        parts.append(text[position:])
+        text = "".join(parts)
+    raise ValueError("line could not be fully masked")
 
 
 def _mask(text: str, all_rules: list[Rule]) -> str:
@@ -158,7 +193,11 @@ def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, 
     the output never repeats what it found, including on CI logs. A match far
     to the right of a long line would not show in the head of the line.
     """
-    names = [rule.name for rule in all_rules if any(_counted(rule, match) for match in rule.pattern.finditer(text))]
+    names = [
+        rule.name
+        for rule in all_rules
+        if any(match.end() > match.start() and _counted(rule, match) for match in rule.pattern.finditer(text))
+    ]
     if not names:
         return []
     masked, first = _mask_spans(text, all_rules)
@@ -206,11 +245,15 @@ def iter_files(
             path = Path(directory, name)
             if name == ".git" and Path(directory) != root:
                 note("nested repository", path)
+            elif path.is_symlink():
+                # Checked before the skip list: a link is scanned by its name
+                # and its target text wherever it sits.
+                found.append(path)
             elif name in skipped:
                 continue
-            elif path.is_symlink():
-                found.append(path)
             else:
+                # A directory's name is as public as a file's once committed.
+                found.append(path)
                 kept.append(name)
         subdirs[:] = kept
         for name in filenames:
@@ -236,7 +279,7 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
     """
     base = Path(root)
     if not base.is_dir():
-        raise ValueError(f"not a directory: {base}")
+        raise ValueError("not a directory")
     all_rules = [*BUILTIN_RULES, *(rules or [])]
     problems: list[tuple[str, str]] = []
     hits: list[dict[str, object]] = []
@@ -299,11 +342,12 @@ def _git_command(root: Path | str, *arguments: str) -> list[str]:
     ]
 
 
-def _git_lines(command: list[str], environment: dict[str, str], root: Path | str) -> Iterator[bytes]:
+def _git_lines(command: list[str], environment: dict[str, str], all_rules: list[Rule]) -> Iterator[bytes]:
     """Yield the raw lines of a git command's stdout; raise ``ValueError`` when it fails.
 
     stderr goes to a file: reading it only after stdout would deadlock as
-    soon as git writes more than a pipe buffer of warnings.
+    soon as git writes more than a pipe buffer of warnings. The failure
+    message is masked, since git's own text can name files or paths.
     """
     with (
         tempfile.TemporaryFile() as errors,
@@ -314,7 +358,7 @@ def _git_lines(command: list[str], environment: dict[str, str], root: Path | str
         errors.seek(0)
         message = errors.read().decode("utf-8", "replace").strip()
         if process.wait() != 0:
-            raise ValueError(f"git log failed in {root}: {message}")
+            raise ValueError(f"git log failed: {_mask(message, all_rules)}")
 
 
 def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str, Any]:
@@ -328,8 +372,9 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     line inside that file. Binary diffs and lines that cannot be decoded are
     listed under ``notScanned``.
     """
-    environment = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_KEYS}
+    environment = _clean_environment()
     environment.update(_GIT_OFFLINE)
+    all_rules = [*BUILTIN_RULES, *(rules or [])]
     probe = subprocess.run(
         _git_command(root, "rev-parse", "--is-shallow-repository"),
         capture_output=True,
@@ -337,8 +382,7 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         env=environment,
     )
     if probe.returncode == 0 and probe.stdout.strip() == "true":
-        raise ValueError(f"shallow clone: history of {root} is incomplete; fetch the full history first")
-    all_rules = [*BUILTIN_RULES, *(rules or [])]
+        raise ValueError("shallow clone: the history is incomplete; fetch the full history first")
     hits: list[dict[str, object]] = []
     not_scanned: list[dict[str, object]] = []
     undecodable: set[str] = set()
@@ -347,17 +391,17 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     def decode(raw: bytes) -> str:
         raw = raw.rstrip(b"\n")
         try:
-            return raw.decode("utf-8")
+            return raw.decode("utf-8").rstrip("\r")
         except UnicodeDecodeError:
             if commit not in undecodable:
                 undecodable.add(commit)
                 not_scanned.append({"commit": commit, "path": None, "reason": "undecodable"})
-            return raw.decode("utf-8", "replace")
+            return raw.decode("utf-8", "replace").rstrip("\r")
 
     # Pass 1: every line of every commit message.
-    messages = _git_command(root, "log", "--all", "--no-color", "--format=\x01%H%n%B")
+    messages = _git_command(root, "log", "--all", "--no-color", "--no-show-signature", "--format=\x01%H%n%B")
     message_line = 0
-    for raw in _git_lines(messages, environment, root):
+    for raw in _git_lines(messages, environment, all_rules):
         line = decode(raw)
         header = _COMMIT_LINE.fullmatch(line)
         if header is not None:
@@ -372,9 +416,11 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         root,
         "log",
         "--all",
+        "--root",
         "-p",
         "-m",
         "--no-color",
+        "--no-show-signature",
         "--no-ext-diff",
         "--no-textconv",
         "--src-prefix=a/",
@@ -385,7 +431,7 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     removed: tuple[str | None, int] = (None, 0)  # (file, line) of the next removed line
     added: tuple[str | None, int] = (None, 0)  # (file, line) of the next added line
     left = (0, 0)  # lines the current hunk still has to show on each side
-    for raw in _git_lines(diffs, environment, root):
+    for raw in _git_lines(diffs, environment, all_rules):
         line = decode(raw)
         header = _COMMIT_LINE.fullmatch(line)
         if header is not None:
@@ -422,6 +468,10 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
             continue
         elif in_diff and line.startswith("+++ "):
             added = (_side(line), added[1])
+            # The bare file name, as scan_tree sees it, without git's prefixes.
+            name = added[0] if added[0] is not None else removed[0]
+            if name is not None:
+                hits += _hits(name, all_rules, commit=commit, path=name, line=None)
             continue
         elif in_diff and hunk is not None:
             removed = (removed[0], int(hunk.group(1)))

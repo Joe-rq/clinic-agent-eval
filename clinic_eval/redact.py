@@ -13,22 +13,30 @@ from typing import Any
 
 from . import PROG
 from .common import emit_json, load_jsonl, write_jsonl
-from .privacy import IDENTITY_KEYS, PLACEHOLDERS, RAW_TEXT_KEY, masked_segments, sanitize
+from .privacy import IDENTITY_KEYS, MAX_MASK_PASSES, PLACEHOLDERS, RAW_TEXT_KEY, mask_text, masked_segments, sanitize
 
 
 def redact_text(text: str) -> str:
     """Mask every sensitive match; each match becomes its fixed placeholder."""
-    text = sanitize(text)
-    segments = masked_segments(text)
-    if not segments:
-        return text
-    parts: list[str] = []
-    position = 0
-    for start, end, kind in segments:
-        parts += [text[position:start], PLACEHOLDERS[kind]]
-        position = end
-    parts.append(text[position:])
-    return "".join(parts)
+    return mask_text(sanitize(text))
+
+
+def _literal_strings(value: Any) -> set[str]:
+    """The strings already in a document (keys and values), so placeholders can avoid them."""
+    found: set[str] = set()
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            found.add(item)
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str):
+                    found.add(key)
+                stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
 
 
 class Redactor:
@@ -37,31 +45,39 @@ class Redactor:
     Two different values of the same kind get different placeholders
     (``[EMAIL]``, ``[EMAIL]_2``, ...), in a single text or across events, so
     that two cases that were kept apart by their ids stay apart. The same
-    value always gets the same placeholder.
+    value always gets the same placeholder, and a placeholder never equals a
+    string that was already in the document.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, reserved: set[str] | None = None) -> None:
         self._names: dict[str, dict[str, str]] = {}
+        self._taken: set[str] = set(reserved or ())
 
     def _placeholder(self, kind: str, original: str) -> str:
         names = self._names.setdefault(kind, {})
         if original not in names:
             base = PLACEHOLDERS[kind]
-            names[original] = base if not names else f"{base}_{len(names) + 1}"
+            candidate, number = base, 2
+            while candidate in self._taken:
+                candidate, number = f"{base}_{number}", number + 1
+            names[original] = candidate
+            self._taken.add(candidate)
         return names[original]
 
     def text(self, text: str) -> str:
         text = sanitize(text)
-        segments = masked_segments(text)
-        if not segments:
-            return text
-        parts: list[str] = []
-        position = 0
-        for start, end, kind in segments:
-            parts += [text[position:start], self._placeholder(kind, text[start:end])]
-            position = end
-        parts.append(text[position:])
-        return "".join(parts)
+        for _ in range(MAX_MASK_PASSES):
+            segments = masked_segments(text)
+            if not segments:
+                return text
+            parts: list[str] = []
+            position = 0
+            for start, end, kind in segments:
+                parts += [text[position:start], self._placeholder(kind, text[start:end])]
+                position = end
+            parts.append(text[position:])
+            text = "".join(parts)
+        raise ValueError("text could not be fully masked")
 
     def value(self, value: Any) -> Any:
         if isinstance(value, str):
@@ -88,7 +104,7 @@ class Redactor:
 
 
 def clean_value(value: Any) -> Any:
-    return Redactor().value(value)
+    return Redactor(_literal_strings(value)).value(value)
 
 
 def clean_event(event: dict[str, Any]) -> dict[str, Any]:
@@ -97,7 +113,7 @@ def clean_event(event: dict[str, Any]) -> dict[str, Any]:
 
 def clean_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Mask a whole trace with one numbering, so ids link across events."""
-    redactor = Redactor()
+    redactor = Redactor(_literal_strings(events))
     return [redactor.value(event) for event in events]
 
 

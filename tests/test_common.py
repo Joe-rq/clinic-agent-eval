@@ -49,6 +49,7 @@ class TimestampTests(unittest.TestCase):
             "2026-01-01T00:00:00+25:00",
             "2026-01-01T00:00:00+08:60",
             "2026-01-01T00:00:00.1234567Z",  # finer than a microsecond
+            "２０２６-０１-０１T００:００:００Z",  # full-width digits
             "2026-02-30T00:00:00Z",
             "2026-01-01T00:00:00ZZ",
             " 2026-01-01T00:00:00Z",
@@ -119,12 +120,26 @@ class JsonlTests(unittest.TestCase):
     def test_overflowing_numbers_and_duplicate_keys_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "line 1: invalid JSON"):
             load_jsonl(self.write('{"durationMs": 1e999}\n'))
-        with self.assertRaisesRegex(ValueError, "line 1: invalid JSON: duplicate key 'a'"):
+        with self.assertRaisesRegex(ValueError, r"line 1: invalid JSON: duplicate key\Z") as raised:
             load_jsonl(self.write('{"a": 1, "a": 2}\n'))
-        with self.assertRaisesRegex(ValueError, "duplicate key 'b'"):
+        self.assertNotIn("'a'", str(raised.exception))
+        with self.assertRaisesRegex(ValueError, "duplicate key"):
             load_jsonl(self.write('{"a": {"b": 1, "b": 2}}\n'))
         huge = "9" * 400
         self.assertEqual(load_jsonl(self.write('{"n": ' + huge + "}\n"))[0]["n"], int(huge))
+
+    def test_float_literals_must_round_trip(self) -> None:
+        self.assertEqual(load_jsonl(self.write('{"x": 0.1, "y": 1e-5}\n'))[0], {"x": 0.1, "y": 1e-5})
+        for bad in ("9007199254740993.0", "1e-999", "0.10000000000000000555"):
+            with self.subTest(literal=bad), self.assertRaisesRegex(ValueError, "cannot be represented exactly"):
+                load_jsonl(self.write('{"x": ' + bad + "}\n"))
+
+    def test_invalid_utf8_is_reported_with_its_line(self) -> None:
+        path = Path(tempfile.mkdtemp()) / "bad.jsonl"
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        path.write_bytes(b"{}\n{}\n\xff\n")
+        with self.assertRaisesRegex(ValueError, "line 3: invalid UTF-8"):
+            load_jsonl(path)
 
     def test_byte_order_mark_and_blank_lines(self) -> None:
         path = self.write("\ufeff" + '{"a": 1}\n\n  \n{"b": 2}\n')
@@ -165,6 +180,24 @@ class WriteTests(unittest.TestCase):
                 os.umask(previous)
             self.assertEqual(fresh_mode, 0o644)
             self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o640)
+
+    def test_a_symlink_is_written_through(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original, alias = Path(tmp) / "original.txt", Path(tmp) / "alias.txt"
+            original.write_text("old", encoding="utf-8")
+            os.symlink(original, alias)
+            write_text(alias, "new")
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(original.read_text(encoding="utf-8"), "new")
+
+    def test_a_file_with_more_than_one_hard_link_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            original, twin = Path(tmp) / "original.txt", Path(tmp) / "twin.txt"
+            original.write_text("old", encoding="utf-8")
+            os.link(original, twin)
+            with self.assertRaisesRegex(ValueError, "hard link"):
+                write_text(original, "new")
+            self.assertEqual(twin.read_text(encoding="utf-8"), "old")
 
     def test_a_new_file_honours_the_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -9,17 +9,17 @@ trees, with a narrower path rule of its own.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
 from typing import Any
 
 # The lookbehind keeps this linear: the local part is only tried where it
 # starts, so a long run of characters without "@" is scanned once.
 EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
+# Mainland mobile numbers, written together or in the usual 3-4-4 groups.
+PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?!\d)")
 # A cookie must look like one (``name=value``): a sentence such as
 # "I ate a Cookie: two of them" is not a credential.
 TOKEN = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{16,}|(?<![\w-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?<![\w-])Cookie\s*:\s*[^\s=]+=[^\n]+)",
+    r"(?:sk-[A-Za-z0-9_-]{16,}|(?<![\w-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?<![\w-])(?:set-)?cookie\s*:\s*[^\s=]+=[^\n]+)",
     re.IGNORECASE,
 )
 
@@ -41,12 +41,17 @@ _NOT_A_PATH_START = r"(?<![\w:/\\.\-])"
 # must stay portable and anonymous.
 # A Windows path may arrive JSON-escaped, where each backslash is doubled.
 PERSONAL_PATH = re.compile(
-    rf"(?<![A-Za-z])[A-Za-z]:[\\/]+[^\s\"']+|\\\\[^\s\"']+|{_NOT_A_PATH_START}/(?:{_MACHINE_DIRS})/[^\s\"']+|file:///(?:{_MACHINE_DIRS})/[^\s\"']+"
+    rf"(?<![A-Za-z])[A-Za-z]:[\\/]+[^\s\"']+|\\\\[^\s\"']+|{_NOT_A_PATH_START}/(?:{_MACHINE_DIRS})/[^\s\"']+|file:///(?:{_MACHINE_DIRS})/[^\s\"']+",
+    re.IGNORECASE,
 )
-# Source-tree rule is narrower: documentation legitimately mentions system
-# directories such as ``/etc``.
+# Source-tree rule is narrower: only home directories, so that documentation
+# mentioning system directories such as ``/etc`` is left alone. The whole path
+# is matched, user name included.
 SOURCE_HOME_PATH = re.compile(
-    rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]|{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/[A-Za-z0-9._-]+|file:///(?:{_HOME_DIRS})/[A-Za-z0-9._-]+"
+    rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+[^\s\"']*"
+    rf"|{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/[^\s\"']+"
+    rf"|file:///(?:{_HOME_DIRS})/[^\s\"']+",
+    re.IGNORECASE,
 )
 
 IDENTITY_KEYS = frozenset({"demographic", "patientName", "realName", "accountId"})
@@ -101,47 +106,25 @@ def masked_segments(text: str) -> list[tuple[int, int, str]]:
     return merged
 
 
+# How many masking passes are tried before giving up. One pass can create a
+# new match next to its replacement (an email glued to a path, say).
+MAX_MASK_PASSES = 8
+
+
 def mask_text(text: str) -> str:
-    """Replace every sensitive match with its fixed placeholder."""
-    segments = masked_segments(text)
-    if not segments:
-        return text
-    parts: list[str] = []
-    position = 0
-    for start, end, kind in segments:
-        parts += [text[position:start], PLACEHOLDERS[kind]]
-        position = end
-    parts.append(text[position:])
-    return "".join(parts)
-
-
-def iter_leaves(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
-    """Yield ``(path, text)`` for every string leaf under ``value``.
-
-    Numbers are yielded as their text too: a phone number can arrive as a
-    JSON number. Booleans are not numbers here.
-    """
-    if isinstance(value, str):
-        yield path, value
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        yield path, str(value)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            yield from iter_leaves(item, f"{path}.{key}" if path else str(key))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from iter_leaves(item, f"{path}[{index}]")
-
-
-def iter_dicts(value: Any, path: str = "") -> Iterator[tuple[str, dict[str, Any]]]:
-    """Yield ``(path, mapping)`` for every object under ``value``, depth first."""
-    if isinstance(value, dict):
-        yield path, value
-        for key, item in value.items():
-            yield from iter_dicts(item, f"{path}.{key}" if path else str(key))
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from iter_dicts(item, f"{path}[{index}]")
+    """Replace every sensitive match with its fixed placeholder, until none is left."""
+    for _ in range(MAX_MASK_PASSES):
+        segments = masked_segments(text)
+        if not segments:
+            return text
+        parts: list[str] = []
+        position = 0
+        for start, end, kind in segments:
+            parts += [text[position:start], PLACEHOLDERS[kind]]
+            position = end
+        parts.append(text[position:])
+        text = "".join(parts)
+    raise ValueError("text could not be fully masked")
 
 
 # An unpaired surrogate can come out of json.loads for an escape such as "\ud800";
@@ -180,16 +163,26 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
         if has_lone_surrogate(text):
             note("invalid_unicode", path)
 
-    for path, mapping in iter_dicts(event):
-        prefix = f"{path}." if path else ""
-        if RAW_TEXT_KEY in mapping:
-            note("raw_text", prefix + RAW_TEXT_KEY)
-        for key in mapping:
-            # A key can itself be sensitive: the message names it masked, never raw.
-            location = prefix + mask_text(str(key))
-            if key in IDENTITY_KEYS:
-                note("identity", location)
-            scan(str(key), location)
-    for path, text in iter_leaves(event):
-        scan(text, path)
+    def walk(value: Any, path: str) -> None:
+        if isinstance(value, dict):
+            prefix = f"{path}." if path else ""
+            if RAW_TEXT_KEY in value:
+                note("raw_text", prefix + RAW_TEXT_KEY)
+            for key, item in value.items():
+                # A key can itself be sensitive: every path below names it masked, never raw.
+                location = prefix + mask_text(str(key))
+                if key in IDENTITY_KEYS:
+                    note("identity", location)
+                scan(str(key), location)
+                walk(item, location)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, f"{path}[{index}]")
+        elif isinstance(value, str):
+            scan(value, path)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            # A phone number can arrive as a JSON number.
+            scan(str(value), path)
+
+    walk(event, "")
     return list(found.items())

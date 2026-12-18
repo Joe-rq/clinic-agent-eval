@@ -44,6 +44,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return COMMANDS[args.command](args.args)
-    except (OSError, ValueError, RuntimeError, RecursionError) as error:
+    except (OSError, ValueError, RuntimeError, RecursionError, OverflowError) as error:
         emit_json({"error": f"{type(error).__name__}: {error}"}, stream=sys.stderr)
         return 2

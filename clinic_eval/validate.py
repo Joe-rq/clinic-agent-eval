@@ -26,6 +26,7 @@ from .schema import (
     VALID_STATUS,
     WRITE_TOOLS,
     WriteTool,
+    budget_problems,
     event_type,
     is_submission,
     validate_chart,
@@ -45,8 +46,16 @@ PRIVACY_MESSAGES = {
 
 
 def _shown(value: Any) -> str:
-    """A value for an error message: sensitive parts masked, absurd length cut."""
-    text = mask_text(value) if isinstance(value, str) else mask_text(repr(value))
+    """A value for an error message: sensitive parts masked, absurd length cut.
+
+    A container is named by its type only: its content can hold anything.
+    """
+    if isinstance(value, str):
+        text = mask_text(value)
+    elif value is None or isinstance(value, (bool, int, float)):
+        text = mask_text(repr(value))
+    else:
+        return f"<{type(value).__name__}>"
     return text if len(text) <= 60 else text[:60] + "…"
 
 
@@ -170,11 +179,19 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
                 if status != "success":
                     errors.append(f"{prefix}: chart_snapshot must have status success")
                 for problem in validate_chart(event.get("output")):
-                    errors.append(f"{prefix}: invalid chart_snapshot: {mask_text(problem)}")
+                    errors.append(f"{prefix}: invalid chart_snapshot: {_shown(problem)}")
+            if tool == "case_submitted":
+                for problem in budget_problems(event.get("output")):
+                    errors.append(f"{prefix}: {_shown(problem)}")
         spec = WRITE_TOOLS.get(tool)
-        if spec is not None and spec.mode == "append" and status == "success":
-            for problem in _accepted_problems(event, spec):
-                errors.append(f"{prefix}: {problem}")
+        if spec is not None and spec.mode == "append":
+            output = event.get("output") if isinstance(event.get("output"), dict) else {}
+            accepted = output.get("accepted")
+            if status in ("success", "partial"):
+                for problem in _accepted_problems(event, spec):
+                    errors.append(f"{prefix}: {_shown(problem)}")
+            elif isinstance(accepted, list) and accepted:
+                errors.append(f"{prefix}: accepted rows on a {status} event")
 
     if len(run_ids) > 1:
         errors.append("mixed runId values in one trace")
@@ -187,11 +204,15 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
         if len(submits) > 1:
             errors.append(f"case {name}: submitted {len(submits)} times")
         if snapshots:
+            # After the snapshot the chart is frozen: only the submission, an
+            # error or a handoff may still mention the case, no other tool.
             frozen = sorted(
                 {
-                    tool
+                    _shown(tool)
                     for index, tool in items
-                    if index > snapshots[0] and tool in CASE_TOOLS and tool not in ("chart_snapshot", "case_submitted")
+                    if index > snapshots[0]
+                    and tool not in ("chart_snapshot", "case_submitted")
+                    and tool not in ANYWHERE_TOOLS
                 }
             )
             if frozen:
@@ -202,7 +223,7 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
             errors.append(f"case {name}: submitted without a chart_snapshot event")
         elif snapshots[0] > submits[0]:
             errors.append(f"case {name}: chart_snapshot is written after case_submitted")
-        trailing = sorted({tool for index, tool in items if index > submits[0] and tool not in ANYWHERE_TOOLS})
+        trailing = sorted({_shown(tool) for index, tool in items if index > submits[0] and tool not in ANYWHERE_TOOLS})
         if trailing:
             errors.append(f"case {name}: case events after case_submitted ({', '.join(trailing)})")
     return errors, warnings

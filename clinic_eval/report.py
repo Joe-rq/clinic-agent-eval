@@ -17,12 +17,18 @@ SOURCE_LABELS = {"tagged": "显式标签", "error_code": "错误码", "content":
 
 
 def fmt(value: Any) -> str:
-    """Format a cell; lists and objects are shown as JSON, table-breaking characters are escaped."""
+    """Format a cell; lists and objects are shown as JSON.
+
+    Table-breaking characters are escaped, HTML is neutralised, and no image
+    or link markup can take shape: a cell is text, never markup.
+    """
     if value in (None, ""):
         return "—"
     if isinstance(value, (list, dict)):
         value = json.dumps(value, ensure_ascii=False)
-    return str(value).replace("|", "\\|").replace("\n", "<br>").replace("\r", "")
+    text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
+    return text.replace("](", "]\\(")
 
 
 def format_duration(seconds: Any) -> str:
@@ -94,6 +100,27 @@ def _mismatch_field(mismatch: dict[str, Any]) -> str:
     return f"{field} (row {mismatch['row']})" if "row" in mismatch else field
 
 
+_CASE_NUMBERS = (
+    "eventCount",
+    "questionCount",
+    "testsOrdered",
+    "testsResulted",
+    "prescriptionCount",
+    "treatmentCount",
+    "instructionsLength",
+)
+_CASE_BOOLS = ("submitted", "timeBudgetExhausted", "hasSnapshot")
+
+
+def _check_records(items: Any, where: str) -> None:
+    """A list of objects whose optional ``source`` (when present) is a string."""
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ValueError(f"{where} must be a list of objects")
+    for record in items:
+        if not isinstance(record.get("source", ""), str):
+            raise ValueError(f"{where}: source must be a string")
+
+
 def _check_summary(summary: Any, what: str) -> None:
     """Raise ``ValueError`` unless ``summary`` has the shape ``analyze`` writes.
 
@@ -103,32 +130,41 @@ def _check_summary(summary: Any, what: str) -> None:
     if not isinstance(summary, dict):
         raise ValueError(f"{what}: expected an object")
     for key in ("eventCount", "caseCount", "errorCount"):
-        if not is_number(summary.get(key)):
-            raise ValueError(f"{what}: {key} must be a number")
+        value = summary.get(key)
+        if not is_number(value) or value < 0:
+            raise ValueError(f"{what}: {key} must be a nonnegative number")
     cases = summary.get("cases")
     if not isinstance(cases, dict):
         raise ValueError(f"{what}: cases must be an object")
+    if summary["caseCount"] != len(cases):
+        raise ValueError(f"{what}: caseCount does not match the number of cases")
     for case_id, case in cases.items():
         where = f"{what}: cases[{case_id!r}]"
         if not isinstance(case, dict):
             raise ValueError(f"{where} must be an object")
+        for key in _CASE_NUMBERS:
+            value = case.get(key)
+            if not is_number(value) or value < 0:
+                raise ValueError(f"{where}.{key} must be a nonnegative number")
+        for key in _CASE_BOOLS:
+            if not isinstance(case.get(key), bool):
+                raise ValueError(f"{where}.{key} must be a boolean")
+        if case.get("spanSeconds") is not None and not is_number(case.get("spanSeconds")):
+            raise ValueError(f"{where}.spanSeconds must be a number or null")
+        if not isinstance(case.get("diagnosis"), list):
+            raise ValueError(f"{where}.diagnosis must be a list")
         for key in ("failures", "planStateMismatches", "gapsGe60s"):
-            items = case.get(key, [])
-            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-                raise ValueError(f"{where}.{key} must be a list of objects")
-        for failure in case.get("failures", []):
-            if not isinstance(failure.get("source", ""), str):
-                raise ValueError(f"{where}.failures: source must be a string")
-    if not isinstance(summary.get("failureCounts"), dict):
-        raise ValueError(f"{what}: failureCounts must be an object")
+            _check_records(case.get(key), f"{where}.{key}")
+    failure_counts = summary.get("failureCounts")
+    if not isinstance(failure_counts, dict) or not all(
+        isinstance(key, str) and is_number(count) and count >= 0 for key, count in failure_counts.items()
+    ):
+        raise ValueError(f"{what}: failureCounts must map codes to nonnegative numbers")
     completeness = summary.get("schemaCompleteness")
     if completeness is not None and not isinstance(completeness, dict):
         raise ValueError(f"{what}: schemaCompleteness must be an object")
-    run_failures = summary.get("runFailures")
-    if run_failures is not None and (
-        not isinstance(run_failures, list) or not all(isinstance(item, dict) for item in run_failures)
-    ):
-        raise ValueError(f"{what}: runFailures must be a list of objects")
+    if "runFailures" in summary:
+        _check_records(summary["runFailures"], f"{what}: runFailures")
 
 
 def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
@@ -162,18 +198,18 @@ def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
 
     lines += ["", "## 3. 失效分类（工程轴）", "", "| 失效 | 次数 |", "|---|---:|"]
     failure_counts: dict[str, Any] = summary.get("failureCounts") or {}
-    lines += [f"| {failure_label(code)} | {count} |" for code, count in failure_counts.items()]
+    lines += [f"| {fmt(failure_label(code))} | {count} |" for code, count in failure_counts.items()]
     if not failure_counts:
         lines.append("| 未记录到工程失效 | 0 |")
 
     failure_rows = [
-        f"| {fmt(case_id)} | {fmt(failure.get('ts'))} | {failure_label(str(failure.get('failureId')))} | "
+        f"| {fmt(case_id)} | {fmt(failure.get('ts'))} | {fmt(failure_label(str(failure.get('failureId'))))} | "
         f"{fmt(failure.get('tool'))} | {SOURCE_LABELS.get(failure.get('source'), '—')} | {fmt(failure.get('reason'))} |"
         for case_id, case in cases.items()
         for failure in case.get("failures", [])
     ]
     failure_rows += [
-        f"| — | {fmt(failure.get('ts'))} | {failure_label(str(failure.get('failureId')))} | "
+        f"| — | {fmt(failure.get('ts'))} | {fmt(failure_label(str(failure.get('failureId'))))} | "
         f"{fmt(failure.get('tool'))} | {SOURCE_LABELS.get(failure.get('source'), '—')} | {fmt(failure.get('reason'))} |"
         for failure in summary.get("runFailures") or []
     ]
@@ -204,7 +240,7 @@ def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
         for gap in case.get("gapsGe60s", []):
             gap_found = True
             lines.append(
-                f"| {fmt(case_id)} | {fmt(gap.get('from'))} | {fmt(gap.get('to'))} | {gap.get('seconds')} | "
+                f"| {fmt(case_id)} | {fmt(gap.get('from'))} | {fmt(gap.get('to'))} | {fmt(gap.get('seconds'))} | "
                 f"{fmt(gap.get('fromTool'))} | {fmt(gap.get('toTool'))} |"
             )
     if not gap_found:
@@ -234,7 +270,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     inputs = [args.summary] + ([args.baseline] if args.baseline is not None else [])
     ensure_distinct_output(args.output, *inputs)
-    baseline = load_json(args.baseline) if args.baseline else None
+    baseline = load_json(args.baseline) if args.baseline is not None else None
+    if args.baseline is not None and baseline is None:
+        raise ValueError("baseline must be a summary object, not null")
     write_text(args.output, render(load_json(args.summary), baseline))
     emit_json({"output": str(args.output)})
     return 0

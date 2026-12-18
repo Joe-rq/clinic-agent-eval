@@ -11,6 +11,7 @@ import sys
 import tempfile
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,9 @@ MAX_DEPTH = 64
 # on, and whether a trace is valid must not depend on the interpreter. At most
 # six fractional digits: the parser keeps microseconds, and a timestamp finer
 # than that would be silently rounded into the wrong order.
-_TIMESTAMP = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})?\Z")
+_TIMESTAMP = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})?\Z", re.ASCII
+)
 _THE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 
@@ -102,9 +105,18 @@ def write_text(path: Path | str, text: str) -> Path:
     target; the target is replaced only once the new content is complete, so
     a failure never truncates a file that already exists. Lone surrogates,
     which cannot be encoded, are written as escape sequences.
+
+    A symbolic link is written through, as a shell redirection would: the
+    file it points at is replaced and the link stays a link. A file with
+    more than one hard link is refused, because replacing one name would
+    leave the old content under the others.
     """
     target = Path(path)
+    if target.is_symlink() and target.resolve().exists():
+        target = target.resolve()
     data = text.encode("utf-8", errors="backslashreplace")
+    if target.exists() and target.stat().st_nlink > 1:
+        raise ValueError(f"refusing to replace {target.name}: the file has more than one hard link")
     target.parent.mkdir(parents=True, exist_ok=True)
     handle = tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False)
     temporary = Path(handle.name)
@@ -163,8 +175,16 @@ def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
     ``MAX_DEPTH`` all raise ``ValueError`` naming the line.
     """
     events: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8-sig") as handle:
-        for line_no, line in enumerate(handle, start=1):
+    # Read bytes and decode line by line: a text wrapper may decode in
+    # blocks, and then a bad byte cannot be pinned to a line.
+    with Path(path).open("rb") as handle:
+        for line_no, raw in enumerate(handle, start=1):
+            if line_no == 1 and raw.startswith(b"\xef\xbb\xbf"):
+                raw = raw[3:]
+            try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError(f"line {line_no}: invalid UTF-8: {error}") from error
             if not line.strip():
                 continue
             try:
@@ -193,6 +213,10 @@ def _finite_float(text: str) -> float:
     value = float(text)
     if not math.isfinite(value):
         raise ValueError(f"{text} is out of range for a float")
+    # A float keeps about 15-17 significant digits. A literal that does not
+    # survive the round trip would be silently changed by any rewrite.
+    if Decimal(text) != Decimal(repr(value)):
+        raise ValueError(f"{text} cannot be represented exactly as a float")
     return value
 
 
@@ -200,7 +224,9 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     mapping: dict[str, Any] = {}
     for key, value in pairs:
         if key in mapping:
-            raise ValueError(f"duplicate key {key!r}")
+            # The key itself is not repeated: it can be anything, a contact
+            # address included.
+            raise ValueError("duplicate key")
         mapping[key] = value
     return mapping
 

@@ -58,7 +58,10 @@ class RedactTests(unittest.TestCase):
         event = envelope(
             "chart_read", output={EMAIL_LIKE: "first", "other@" + "corp.example": "second", "[EMAIL]": "third"}
         )
-        self.assertEqual(clean_event(event)["output"], {"[EMAIL]": "first", "[EMAIL]_2": "second", "[EMAIL]_": "third"})
+        # the literal [EMAIL] key is taken, so the masked keys step around it
+        self.assertEqual(
+            clean_event(event)["output"], {"[EMAIL]_2": "first", "[EMAIL]_3": "second", "[EMAIL]": "third"}
+        )
 
     def test_identity_keys_are_removed_recursively(self) -> None:
         event = envelope(
@@ -99,6 +102,21 @@ class RedactTests(unittest.TestCase):
     def test_the_same_value_keeps_the_same_placeholder(self) -> None:
         event = envelope("chart_read", output={"a": EMAIL_LIKE, EMAIL_LIKE: EMAIL_LIKE})
         self.assertEqual(clean_event(event)["output"], {"a": "[EMAIL]", "[EMAIL]": "[EMAIL]"})
+
+    def test_a_replacement_that_exposes_a_new_match_is_cleared_too(self) -> None:
+        text = EMAIL_LIKE + "/" + "Users/" + "mockuser/case"
+        self.assertEqual(redact_text(text), "[EMAIL][PATH]")
+        event = envelope("chart_read", output={"x": text})
+        self.assertTrue(validate([event])[0])
+        self.assertEqual(validate([clean_event(event)])[0], [])
+
+    def test_a_placeholder_never_collides_with_an_existing_id(self) -> None:
+        events = [
+            envelope("chart_read", case_id=EMAIL_LIKE, action="a"),
+            envelope("chart_read", case_id="[EMAIL]", action="b"),
+        ]
+        cleaned = clean_events(events)
+        self.assertEqual(len({event["caseId"] for event in cleaned}), 2)
 
     def test_question_and_reply_survive(self) -> None:
         event = envelope("question_asked", input={"question": "哪里不舒服？"}, output={"reply": "咳嗽"})

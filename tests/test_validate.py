@@ -6,6 +6,7 @@ from pathlib import Path
 
 from clinic_eval.common import write_jsonl
 from clinic_eval.privacy import PROBLEM_KINDS
+from clinic_eval.redact import clean_event
 from clinic_eval.validate import PRIVACY_MESSAGES, validate, validate_file
 from helpers import (
     EMAIL_LIKE,
@@ -159,6 +160,30 @@ class ValidateCaseStructureTests(unittest.TestCase):
         self.assertTrue(
             any("case events after chart_snapshot (instructions_saved)" in error for error in errors), errors
         )
+
+    def test_unknown_tools_cannot_write_between_snapshot_and_submission(self) -> None:
+        question, snapshot, submitted = valid_case()
+        errors, _ = validate([question, snapshot, envelope("custom_write", action="z-1"), submitted])
+        self.assertTrue(any("case events after chart_snapshot (custom_write)" in error for error in errors), errors)
+
+    def test_a_partial_append_is_checked_and_a_skipped_one_cannot_accept_rows(self) -> None:
+        partial = envelope(
+            "tests_ordered", action="o-1", status="partial", input={"names": ["x"]}, output={"accepted": [{"index": 5}]}
+        )
+        errors, _ = validate([partial])
+        self.assertTrue(any("out of range" in error for error in errors), errors)
+        skipped = envelope(
+            "tests_ordered", action="o-2", status="skipped", input={"names": ["x"]}, output={"accepted": [{"index": 0}]}
+        )
+        errors, _ = validate([skipped])
+        self.assertTrue(any("accepted rows on a skipped event" in error for error in errors), errors)
+
+    def test_submission_budget_fields_are_checked(self) -> None:
+        question, snapshot, submitted = valid_case()
+        bad = {**submitted, "output": {"timeBudgetExhausted": "true", "remainingSeconds": -1}}
+        errors, _ = validate([question, snapshot, bad])
+        self.assertTrue(any("timeBudgetExhausted must be a boolean" in error for error in errors), errors)
+        self.assertTrue(any("remainingSeconds must be a nonnegative number" in error for error in errors), errors)
 
     def test_an_unknown_tool_after_submission_is_an_error(self) -> None:
         errors, _ = validate([*valid_case(), envelope("custom_write", action="a-4")])
@@ -364,6 +389,43 @@ class ValidatePrivacyTests(unittest.TestCase):
     def test_a_phone_number_stored_as_a_json_number_is_detected(self) -> None:
         errors, _ = validate([envelope("chart_read", output={"phone": int(PHONE_LIKE)})])
         self.assertTrue(any("phone detected" in error for error in errors), errors)
+
+    def test_a_sensitive_key_does_not_leak_through_paths_below_it(self) -> None:
+        event = envelope("chart_read", output={EMAIL_LIKE: {"text": "dump", "v": PHONE_LIKE}})
+        errors, _ = validate([event])
+        joined = "\n".join(errors)
+        self.assertNotIn(EMAIL_LIKE, joined)
+        self.assertNotIn(PHONE_LIKE, joined)
+        self.assertIn("raw page dump under a text key at output.[EMAIL].text", joined)
+        self.assertIn("phone detected at output.[EMAIL].v", joined)
+
+    def test_new_credential_and_phone_forms(self) -> None:
+        header = "Set-Cookie: " + "session=" + "abc; HttpOnly"
+        for text in (header, "138" + " 0013 8000", "138" + "-0013-8000"):
+            with self.subTest(text=text):
+                event = envelope("chart_read", output={"x": text})
+                self.assertTrue(validate([event])[0])
+                self.assertEqual(validate([clean_event(event)])[0], [])
+
+    def test_path_forms_are_recognised(self) -> None:
+        for path in ("c:" + "\\users\\someone\\secret.txt", "/Users/" + "李明/abc"):
+            with self.subTest(path=path):
+                self.assertTrue(validate([envelope("chart_read", output={"x": path})])[0])
+
+    def test_other_error_messages_are_masked_and_bounded(self) -> None:
+        errors, _ = validate([*valid_case(), envelope(TOKEN_LIKE, action="z-1")])
+        joined = " ".join(errors)
+        self.assertNotIn(TOKEN_LIKE, joined)
+        self.assertIn("[TOKEN]", joined)
+        order = envelope("tests_ordered", input={"names": ["x"]}, output={"accepted": [{"index": int(PHONE_LIKE)}]})
+        errors, _ = validate([order])
+        self.assertFalse(any(PHONE_LIKE in error for error in errors), errors)
+        self.assertTrue(any("[PHONE]" in error for error in errors), errors)
+        errors, _ = validate([envelope("chart_read", status={"patientName": "fake-patient"})])
+        self.assertFalse(any("fake-patient" in error for error in errors))
+        snapshot = chart(tests=[{"name": "t", "status": "x" * 5000, "result": None}])
+        errors, _ = validate([envelope("chart_snapshot", output=snapshot)])
+        self.assertTrue(all(len(error) < 160 for error in errors), [len(error) for error in errors])
 
     def test_unpaired_surrogate(self) -> None:
         self.assert_detected(

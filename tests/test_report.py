@@ -154,6 +154,36 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(_percent(10**400), "—")
         self.assertEqual(_points(10**400, 1), "—")
 
+    def test_incomplete_or_inconsistent_summaries_are_rejected(self) -> None:
+        incomplete = {
+            "eventCount": 1,
+            "caseCount": 1,
+            "errorCount": 0,
+            "cases": {"x": {"submitted": "false"}},
+            "failureCounts": {},
+        }
+        with self.assertRaises(ValueError):
+            render(incomplete)
+        good = summarize(valid_case(snapshot=complete()))
+        with self.assertRaises(ValueError):
+            render({**good, "caseCount": 3})
+        bad = summarize([])
+        bad["runFailures"] = [{"source": []}]
+        with self.assertRaises(ValueError):
+            render(bad)
+        injected = summarize(valid_case(snapshot=complete()))
+        injected["failureCounts"] = {"foo": "1\n## injected"}
+        with self.assertRaises(ValueError):
+            render(injected)
+
+    def test_cells_cannot_inject_markup(self) -> None:
+        report = render(summarize([envelope("chart_read", case_id="![x](https://example.org/pixel)")]))
+        self.assertNotIn("](https://", report)
+        self.assertIn("![x]\\(https://example.org/pixel)", report)
+        report = render(summarize([envelope("chart_read", case_id="<img src=https://example.org/pixel>")]))
+        self.assertNotIn("<img", report)
+        self.assertIn("&lt;img", report)
+
     def test_without_baseline_has_no_baseline_columns(self) -> None:
         report = render(summarize(valid_case(snapshot=complete())))
         self.assertIn("| 指标 | 数值 |", report)

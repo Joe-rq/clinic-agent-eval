@@ -180,10 +180,19 @@ def validate_chart(chart: Any) -> list[str]:
                 problems.append(f"{field}[{position}] is missing keys {absent}")
     problems += _invalid_enums(chart, "tests", "status", TEST_STATUSES)
     problems += _invalid_enums(chart, "diagnosis", "certainty", CERTAINTY_VALUES)
-    if "remainingSeconds" in chart and chart["remainingSeconds"] is not None:
-        if not is_nonnegative_number(chart["remainingSeconds"]):
+    problems += budget_problems(chart)
+    return problems
+
+
+def budget_problems(output: Any) -> list[str]:
+    """Problems with the time-budget fields of a snapshot or a submission."""
+    if not isinstance(output, dict):
+        return []
+    problems: list[str] = []
+    if "remainingSeconds" in output and output["remainingSeconds"] is not None:
+        if not is_nonnegative_number(output["remainingSeconds"]):
             problems.append("remainingSeconds must be a nonnegative number or null")
-    if "timeBudgetExhausted" in chart and not isinstance(chart["timeBudgetExhausted"], bool):
+    if "timeBudgetExhausted" in output and not isinstance(output["timeBudgetExhausted"], bool):
         problems.append("timeBudgetExhausted must be a boolean")
     return problems
 

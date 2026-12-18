@@ -219,6 +219,18 @@ class AuditTests(unittest.TestCase):
         failures = summarize(events)["cases"]["case-1"]["failures"]
         self.assertEqual([(failure["failureId"], failure["ts"]) for failure in failures], [("E12", ts(1))])
 
+    def test_events_after_the_submission_do_not_change_the_audit(self) -> None:
+        question, snapshot, submitted = valid_case(snapshot=complete())
+        late_question = envelope("question_asked", action="q-9", input={"question": "还疼吗？"})
+        late_write = envelope(
+            "instructions_saved", action="i-9", input={"instructions": "别的"}, output={"instructions": "别的"}
+        )
+        late_budget = envelope("chart_snapshot", action="s-9", output=complete(timeBudgetExhausted=True))
+        self.assertEqual(summarize([snapshot, submitted, late_question])["failureCounts"], {"E12": 1})
+        self.assertEqual(summarize([question, snapshot, submitted, late_write])["failureCounts"], {})
+        self.assertEqual(summarize([question, snapshot, submitted, late_budget])["failureCounts"], {})
+        self.assertEqual(summarize([snapshot, submitted, late_budget])["failureCounts"], {"E12": 1})
+
     def test_a_snapshot_without_a_chart_is_not_a_snapshot(self) -> None:
         for output in (None, {}, [], "chart"):
             with self.subTest(output=output):
@@ -373,14 +385,22 @@ class PlanStateMismatchTests(unittest.TestCase):
             ("medication", "med-gamma", "med-delta", 1),
         )
 
-    def test_out_of_range_and_non_object_rows_are_skipped(self) -> None:
+    def test_an_accepted_empty_row_keeps_its_place_and_out_of_range_rows_are_skipped(self) -> None:
         event = envelope(
             "prescriptions_issued",
             action="rx-1",
             input={"rows": ["garbage"]},
             output={"accepted": [{"index": 0, "row": {}}, {"index": 3, "row": {}}], "rejected": []},
         )
-        self.assertEqual(plan_state_mismatches([event], complete(prescriptions=[])), [])
+        mismatches = plan_state_mismatches([event], complete(prescriptions=[]))
+        self.assertEqual(
+            [(m["field"], m["expected"], m["actual"]) for m in mismatches],
+            [("prescriptions[0]", "archived", "absent")],
+        )
+
+    def test_an_empty_row_does_not_shift_the_rows_after_it(self) -> None:
+        rows = complete(prescriptions=[prescription(dose=1), prescription(dose=2)])
+        self.assertEqual(plan_state_mismatches([issued({}, {"dose": 2})], rows), [])
 
     def test_missing_archived_row(self) -> None:
         mismatch = plan_state_mismatches([issued(prescription())], complete(prescriptions=[]))[0]
@@ -423,6 +443,33 @@ class PlanStateMismatchTests(unittest.TestCase):
         cleared = envelope("diagnosis_saved", action="d-1", input={"items": []}, output={"diagnosis": []})
         events = case_with(complete(diagnosis=[{"name": "dx-alpha", "certainty": "confirmed"}]), cleared)
         self.assertEqual(summarize(events)["failureCounts"], {"E13": 1})
+
+    def test_partial_append_is_audited_and_a_skipped_append_is_not(self) -> None:
+        partial = tests_ordered("X")
+        partial.update(status="partial", output={"accepted": [{"index": 0}]})
+        self.assertEqual(summarize(case_with(complete(), partial))["failureCounts"], {"E13": 1})
+        skipped = tests_ordered("X")
+        skipped.update(status="skipped", output={"accepted": [{"index": 0}]})
+        self.assertEqual(summarize(case_with(complete(), skipped))["failureCounts"], {})
+
+    def test_mismatches_at_the_same_time_keep_event_order(self) -> None:
+        events = case_with(
+            complete(),
+            envelope("instructions_saved", action="i-1", input={"instructions": "first"}),
+            tests_ordered("later"),
+        )
+        mismatches = summarize(events)["cases"]["case-1"]["planStateMismatches"]
+        self.assertEqual([mismatch["tool"] for mismatch in mismatches], ["instructions_saved", "tests_ordered"])
+
+    def test_underscored_numbers_are_not_numbers(self) -> None:
+        events = case_with(complete(prescriptions=[prescription(dose=12)]), issued(prescription(dose="1__2")))
+        self.assertEqual(summarize(events)["failureCounts"], {"E13": 1})
+
+    def test_derived_diagnosis_names_are_clipped(self) -> None:
+        events = valid_case(snapshot=complete(diagnosis=[{"name": "a" * 1000, "certainty": "possible"}]))
+        case = summarize(events)["cases"]["case-1"]
+        self.assertEqual(len(case["diagnosis"][0]), 201)
+        self.assertEqual(len(case["finalState"]["diagnosis"][0]["name"]), 1000)
 
     def test_failed_writes_are_ignored(self) -> None:
         event = envelope(

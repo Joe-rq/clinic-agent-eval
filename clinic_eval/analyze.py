@@ -8,6 +8,7 @@ Where the two disagree, the summary reports a plan/state mismatch (E13).
 from __future__ import annotations
 
 import argparse
+import re
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -53,6 +54,11 @@ def _dict_items(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
+# A plain decimal literal, as JSON writes numbers. ``Decimal`` itself would
+# also accept underscores (``1__2``), which no dose should be read as.
+_DECIMAL_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
+
+
 def _decimal(value: Any) -> Decimal | None:
     """A number as an exact decimal; ``None`` when ``value`` is not a finite number.
 
@@ -67,7 +73,10 @@ def _decimal(value: Any) -> Decimal | None:
         if isinstance(value, float):
             number = Decimal(str(value))
         elif isinstance(value, str):
-            number = Decimal(value.strip())
+            text = value.strip()
+            if _DECIMAL_TEXT.fullmatch(text) is None:
+                return None
+            number = Decimal(text)
         else:
             return None
     except InvalidOperation:
@@ -129,17 +138,23 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
 
     Appending tools (orders, prescriptions, treatments) are compared row by
     row, in the order the clinic accepted them; rejected rows never reached
-    the chart. Only the fields the agent actually supplied are compared.
+    the chart. Only the fields the agent actually supplied are compared; an
+    accepted row still takes its place even if it carries no field. A
+    succeeded or partly succeeded append counts; a failed or skipped one does not.
     Replacing tools (diagnosis, instructions) are compared against their last
     successful write; an empty write counts, because it clears the field.
     """
     mismatches: list[dict[str, Any]] = []
     archived_rows: Counter[str] = Counter()
     archived_by_target = {target: _dict_items(snapshot.get(target)) for target in LIST_ITEM_KEYS}
-    replacing: dict[str, dict[str, Any]] = {}
+    last_replace: dict[str, int] = {}
+    for position, event in enumerate(events):
+        spec = WRITE_TOOLS.get(event_type(event))
+        if spec is not None and spec.mode == "replace" and event.get("status") == "success":
+            last_replace[event_type(event)] = position
 
-    for event in events:
-        if event.get("status") == "failed":
+    for position, event in enumerate(events):
+        if event.get("status") not in ("success", "partial"):
             continue
         tool = event_type(event)
         spec = WRITE_TOOLS.get(tool)
@@ -147,8 +162,20 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
             continue
         source = _block(event, "input")
         if spec.mode == "replace":
-            if event.get("status") == "success":
-                replacing[tool] = event
+            if last_replace.get(tool) != position:
+                continue
+            planned = source.get(spec.input_key)
+            archived = snapshot.get(spec.target)
+            if spec.target in LIST_ITEM_KEYS:
+                if not isinstance(planned, list):
+                    continue
+                key = compared_fields(spec.target)[0]
+                planned_names = [item.get(key) if isinstance(item, dict) else None for item in planned]
+                archived_names = [item.get(key) for item in _dict_items(archived)]
+                if planned_names != archived_names:
+                    _record(mismatches, event, tool, spec.target, planned_names, archived_names)
+            elif isinstance(planned, str) and not _same(planned, archived):
+                _record(mismatches, event, tool, spec.target, planned, archived)
             continue
         planned_items = _planned_items(source, tool)
         archived = archived_by_target[spec.target]
@@ -157,34 +184,22 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
             if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(planned_items):
                 continue
             planned = planned_items[index]
-            if not planned:
-                continue
-            position = archived_rows[spec.target]
+            archived_position = archived_rows[spec.target]
             archived_rows[spec.target] += 1
-            if position >= len(archived):
-                _record(mismatches, event, tool, f"{spec.target}[{position}]", "archived", "absent")
+            if archived_position >= len(archived):
+                _record(mismatches, event, tool, f"{spec.target}[{archived_position}]", "archived", "absent")
                 continue
             for field in compared_fields(spec.target):
-                if field in planned and not _same(planned[field], archived[position].get(field)):
-                    _record(mismatches, event, tool, field, planned[field], archived[position].get(field), position)
-
-    for tool, event in replacing.items():
-        spec = WRITE_TOOLS[tool]
-        source = _block(event, "input")
-        if spec.input_key not in source:
-            continue
-        planned = source[spec.input_key]
-        archived = snapshot.get(spec.target)
-        if spec.target in LIST_ITEM_KEYS:
-            if not isinstance(planned, list):
-                continue
-            key = compared_fields(spec.target)[0]
-            planned_names = [item.get(key) if isinstance(item, dict) else None for item in planned]
-            archived_names = [item.get(key) for item in _dict_items(archived)]
-            if planned_names != archived_names:
-                _record(mismatches, event, tool, spec.target, planned_names, archived_names)
-        elif isinstance(planned, str) and not _same(planned, archived):
-            _record(mismatches, event, tool, spec.target, planned, archived)
+                if field in planned and not _same(planned[field], archived[archived_position].get(field)):
+                    _record(
+                        mismatches,
+                        event,
+                        tool,
+                        field,
+                        planned[field],
+                        archived[archived_position].get(field),
+                        archived_position,
+                    )
 
     return in_time_order(mismatches)
 
@@ -233,7 +248,6 @@ def _new_case() -> dict[str, Any]:
         "_snapshot_ts": None,
         "_submit_ts": None,
         "_submitted_remaining": None,
-        "_valid_questions": 0,
     }
 
 
@@ -244,7 +258,11 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
     first, last = record.pop("_first"), record.pop("_last")
     snapshot_ts = record.pop("_snapshot_ts")
     submit_ts = record.pop("_submit_ts")
-    valid_questions = record.pop("_valid_questions")
+    # Audits read the evidence a submission was made on: for a submitted
+    # case, nothing after the first successful submission counts.
+    submitted_index = next((index for index, event in enumerate(events) if is_submission(event)), None)
+    evidence = events if submitted_index is None else events[: submitted_index + 1]
+    valid_questions = sum(1 for event in evidence if _is_valid_question(event))
     if first is not None and last is not None:
         record["firstTs"] = first.isoformat()
         record["lastTs"] = last[0].isoformat()
@@ -267,7 +285,7 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
         # captured: its true state cannot be reconstructed afterwards.
         audit("E09", "case_submitted", "submitted without a chart_snapshot event", submit_ts)
 
-    exhausted = any(budget_exhausted(event) for event in events)
+    exhausted = any(budget_exhausted(event) for event in evidence)
     record["timeBudgetExhausted"] = exhausted
     if submitted and exhausted:
         audit("E14", "case_submitted", "submitted after the time budget ran out", submit_ts)
@@ -278,7 +296,7 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
         tests = _dict_items(snapshot.get("tests"))
         record["testsOrdered"] = len(tests)
         record["testsResulted"] = sum(item.get("status") == RESULTED for item in tests)
-        record["diagnosis"] = [item.get("name") for item in _dict_items(snapshot.get("diagnosis"))]
+        record["diagnosis"] = [_clip(item.get("name")) for item in _dict_items(snapshot.get("diagnosis"))]
         record["prescriptionCount"] = len(_dict_items(snapshot.get("prescriptions")))
         record["treatmentCount"] = len(_dict_items(snapshot.get("treatments")))
         record["instructionsLength"] = len(str(snapshot.get("instructions") or ""))
@@ -291,7 +309,7 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
                 audit("E12", "chart_snapshot", "; ".join(missing), snapshot_ts)
 
         # Every mismatch is listed; together they count as one E13 for the case.
-        mismatches = plan_state_mismatches(events, snapshot)
+        mismatches = plan_state_mismatches(evidence, snapshot)
         record["planStateMismatches"] = mismatches
         if mismatches:
             first = mismatches[0]
@@ -301,6 +319,14 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
             audit("E13", str(first["tool"]), reason, first["ts"])
 
     record["failures"] = in_time_order(record["failures"])
+
+
+def _is_valid_question(event: dict[str, Any]) -> bool:
+    """A question that really was asked: the call succeeded and had text."""
+    if event_type(event) != "question_asked" or event.get("status") != "success":
+        return False
+    question = _block(event, "input").get("question")
+    return isinstance(question, str) and bool(question.strip())
 
 
 def _where(mismatch: dict[str, Any]) -> str:
@@ -370,8 +396,6 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
             record["questions"].append(
                 {"ts": event.get("ts"), "question": _clip(question) if isinstance(question, str) else question}
             )
-            if event.get("status") == "success" and isinstance(question, str) and question.strip():
-                record["_valid_questions"] += 1
         # The snapshot is the evidence for the submission that follows it; one
         # written after the submission cannot repair a submission that lacked it.
         if record["_snapshot"] is None and not record["submitted"]:
