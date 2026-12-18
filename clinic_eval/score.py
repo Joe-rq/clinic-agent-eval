@@ -6,6 +6,10 @@ snapshot is ``ungraded`` (scores are ``null``, never zero). The weighted score
 is ``metWeight / totalWeight``; a missed critical criterion multiplies it by
 0.4 and sets ``passed`` to false. ``passed`` needs a score of at least 0.75
 and no missed critical criterion. Thresholds are compared as exact fractions.
+
+Only authoritative events count: an event without a ``source`` field, or with
+``source: "server"``. Events marked ``source: "agent"`` or anything else are
+ignored, as is any event after the first successful submission.
 """
 
 from __future__ import annotations
@@ -21,28 +25,31 @@ from pathlib import Path
 from typing import Any
 
 from . import PROG
-from .common import dump_json, emit_json, ensure_distinct_output, is_number, load_jsonl
+from .common import dump_json, emit_json, ensure_distinct_output, is_number, load_json, load_jsonl
 from .judge import (
     DEFAULT_TIMEOUT,
     MAX_JUDGE_TEXT,
     Judge,
     JudgeCache,
-    JudgeError,
     SubprocessJudge,
     cache_key,
     verify_verdict,
 )
-from .privacy import mask_text
+from .privacy import masked_slice, safe_mask
 from .rubric import (
+    CATEGORIES,
     Condition,
     ConditionGroup,
     Criterion,
     Rubric,
+    canonical_document,
     condition_key,
-    content_hash,
+    criterion_critical,
+    criterion_weight,
     load_rubric,
+    parse_rubric,
 )
-from .schema import case_id, event_type, is_submission, snapshot_of, validate_chart
+from .schema import case_id, event_type, is_submission, validate_chart
 
 SCORE_VERSION = 1
 PASS_THRESHOLD = Fraction(3, 4)
@@ -50,22 +57,36 @@ CRITICAL_MULTIPLIER = Fraction(2, 5)
 DEFAULT_ACTION_STATUSES = ("success", "partial")
 MAX_EVIDENCE_TEXT = 200
 MAX_EVIDENCE_ITEMS = 50
+_SCORE_REASONS = ("missing_snapshot", "invalid_snapshot", "judge_unavailable")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-
-
-def _safe_mask(text: str) -> str:
-    try:
-        return mask_text(text)
-    except ValueError:
-        return "[MASKED]"
 
 
 def _clip(value: Any, limit: int = MAX_EVIDENCE_TEXT) -> Any:
     """Mask sensitive patterns, then shorten; strings only, other scalars pass through."""
     if not isinstance(value, str):
         return value
-    masked = _safe_mask(value)
+    masked = safe_mask(value)
     return masked if len(masked) <= limit else masked[:limit] + "…"
+
+
+def _clip_span(text: str, start: int, end: int, limit: int = MAX_EVIDENCE_TEXT) -> str:
+    """Mask a slice with the context of the whole text, then shorten it."""
+    try:
+        masked = masked_slice(text, start, end)
+    except ValueError:
+        masked = "[MASKED]"
+    return masked if len(masked) <= limit else masked[:limit] + "…"
+
+
+def _masked_value(value: Any) -> Any:
+    """Deep-copy a JSON scalar/container with every string masked and clipped."""
+    if isinstance(value, str):
+        return _clip(value)
+    if isinstance(value, dict):
+        return {str(key): _masked_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_masked_value(item) for item in value]
+    return value
 
 
 def snapshot_hash(snapshot: dict[str, Any]) -> str:
@@ -105,6 +126,25 @@ def json_contains(actual: Any, expected: Any) -> bool:
     return _scalar_equals(actual, expected)
 
 
+def is_authoritative(event: dict[str, Any]) -> bool:
+    """Server-written events count; absent ``source`` or ``"server"`` is authoritative."""
+    return "source" not in event or event.get("source") == "server"
+
+
+def _verified_rubric(rubric: Rubric) -> Rubric:
+    """Rebuild a rubric from its canonical content so derived fields and regexes are trusted.
+
+    Weight, ``critical`` and compiled regexes are re-derived from the hashed
+    semantic content; an object whose in-memory derived fields were altered
+    cannot change how it scores.
+    """
+    document = {**canonical_document(rubric), "frozen": rubric.frozen, "hash": rubric.hash}
+    rebuilt = parse_rubric(document, verify_hash=True, require_frozen=False)
+    if not rebuilt.verified:
+        raise ValueError("rubric hash has not been verified")
+    return rebuilt
+
+
 @dataclass(frozen=True)
 class _Context:
     rubric: Rubric
@@ -119,11 +159,25 @@ def _eval_judge(
     condition: Condition, base: dict[str, Any], ctx: _Context, criterion: Criterion
 ) -> tuple[bool | None, dict[str, Any]]:
     text = ctx.snapshot[condition.target]
-    if ctx.judge is None:
-        return None, {**base, "met": None, "error": "judge_disabled", "judgeVersion": None}
-    version = ctx.judge.version
+    version = ctx.judge.version if ctx.judge is not None else None
+    shown_version = _clip(version, 100) if version is not None else None
     if len(text) > MAX_JUDGE_TEXT:
-        return None, {**base, "met": None, "error": "target text is too long for the judge", "judgeVersion": version}
+        return None, {
+            **base,
+            "met": None,
+            "error": "target text is too long for the judge",
+            "errorCode": "target_text_too_long",
+            "judgeVersion": shown_version,
+        }
+    if ctx.judge is None:
+        return None, {
+            **base,
+            "met": None,
+            "error": "judge_disabled",
+            "errorCode": "judge_disabled",
+            "judgeVersion": None,
+        }
+    assert version is not None
     request = {
         "kind": "llm_judge",
         "rubric": {"rubricId": ctx.rubric.rubric_id, "version": ctx.rubric.version, "hash": ctx.rubric.hash},
@@ -135,21 +189,35 @@ def _eval_judge(
     }
     key = cache_key(ctx.rubric.hash, ctx.snapshot_hash, version, criterion.id, condition_key(condition))
     cached = False
-    try:
-        verdict = ctx.cache.get(key, text) if ctx.cache is not None else None
-        if verdict is not None:
-            cached = True
-        else:
-            verdict = verify_verdict(ctx.judge.judge(request), text)
-            if ctx.cache is not None:
-                ctx.cache.put(key, verdict)
-    except JudgeError as error:
-        return None, {**base, "met": None, "error": _clip(str(error)), "judgeVersion": version}
+    verdict = ctx.cache.get(key, text) if ctx.cache is not None else None
+    if verdict is not None:
+        cached = True
+    else:
+        try:
+            response = ctx.judge.judge(request)
+            verdict = verify_verdict(response, text)
+        except Exception as error:  # any judge failure makes the condition undetermined
+            message = str(error) or type(error).__name__
+            return None, {
+                **base,
+                "met": None,
+                "error": _clip(message),
+                "errorCode": "judge_failed",
+                "judgeVersion": shown_version,
+            }
+        if ctx.cache is not None:
+            ctx.cache.put(key, verdict, text)
+    quote = verdict["quote"]
+    shown_quote = ""
+    if quote:
+        position = text.find(quote)
+        if position >= 0:
+            shown_quote = _clip_span(text, position, position + len(quote))
     return verdict["met"], {
         **base,
         "met": verdict["met"],
-        "quote": _clip(verdict["quote"]),
-        "judgeVersion": version,
+        "quote": shown_quote,
+        "judgeVersion": shown_version,
         "cached": cached,
     }
 
@@ -160,11 +228,16 @@ def _eval_leaf(condition: Condition, ctx: _Context, criterion: Criterion) -> tup
     if condition.kind == "field_equals":
         actual = snapshot[condition.target]
         met = actual == condition.params["value"]
-        return met, {**base, "met": met, "expected": condition.params["value"], "actual": _clip(actual)}
+        return met, {
+            **base,
+            "met": met,
+            "expected": _clip(condition.params["value"]),
+            "actual": _clip(actual),
+        }
     if condition.kind == "field_contains":
         actual = snapshot[condition.target]
         met = condition.params["text"] in actual
-        return met, {**base, "met": met, "text": condition.params["text"]}
+        return met, {**base, "met": met, "text": _clip(condition.params["text"])}
     if condition.kind == "field_regex":
         actual = snapshot[condition.target]
         assert condition.pattern is not None
@@ -173,8 +246,8 @@ def _eval_leaf(condition: Condition, ctx: _Context, criterion: Criterion) -> tup
         return met, {
             **base,
             "met": met,
-            "pattern": condition.params["pattern"],
-            "match": _clip(match.group(0)) if match is not None else None,
+            "pattern": _clip(condition.params["pattern"]),
+            "match": _clip_span(actual, match.start(), match.end()) if match is not None else None,
         }
     if condition.kind == "list_includes":
         match_spec = condition.params["match"]
@@ -186,11 +259,10 @@ def _eval_leaf(condition: Condition, ctx: _Context, criterion: Criterion) -> tup
                 found = index
                 break
         met = found is not None
-        return met, {**base, "met": met, "match": match_spec, "index": found}
+        return met, {**base, "met": met, "match": _masked_value(match_spec), "index": found}
     if condition.kind in ("action_exists", "action_absent"):
-        statuses = condition.params.get("status", list(DEFAULT_ACTION_STATUSES))
-        if isinstance(statuses, str):
-            statuses = [statuses]
+        raw_statuses = condition.params.get("status", DEFAULT_ACTION_STATUSES)
+        statuses = {raw_statuses} if isinstance(raw_statuses, str) else set(raw_statuses)
         input_pattern = condition.params.get("input")
         output_pattern = condition.params.get("output")
         count = 0
@@ -242,21 +314,25 @@ def _eval_node(
     return met
 
 
+def _criterion_entry(criterion: Criterion, met: bool | None, evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": criterion.id,
+        "title": _clip(criterion.title, 500),
+        "category": criterion.category,
+        "clinicalImpact": criterion.clinical_impact,
+        "taskCentrality": criterion.task_centrality,
+        "weight": criterion.weight,
+        "critical": criterion.critical,
+        "met": met,
+        "evidence": evidence[:MAX_EVIDENCE_ITEMS],
+    }
+    if len(evidence) > MAX_EVIDENCE_ITEMS:
+        entry["evidenceTruncated"] = True
+    return entry
+
+
 def _blank_criteria(rubric: Rubric) -> list[dict[str, Any]]:
-    return [
-        {
-            "id": criterion.id,
-            "title": criterion.title,
-            "category": criterion.category,
-            "clinicalImpact": criterion.clinical_impact,
-            "taskCentrality": criterion.task_centrality,
-            "weight": criterion.weight,
-            "critical": criterion.critical,
-            "met": None,
-            "evidence": [],
-        }
-        for criterion in rubric.criteria
-    ]
+    return [_criterion_entry(criterion, None, []) for criterion in rubric.criteria]
 
 
 def _round_score(value: Fraction) -> float:
@@ -265,30 +341,24 @@ def _round_score(value: Fraction) -> float:
 
 def _extract_case(
     events: list[dict[str, Any]], case_id_value: str
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None, str | None]:
-    """Return (evidence events, snapshot, snapshot event, runId) for one case.
+) -> tuple[list[dict[str, Any]], Any, dict[str, Any] | None]:
+    """Return (evidence events, snapshot output, snapshot event) for one case.
 
-    Evidence stops at the first successful submission. The snapshot is the first
-    successful ``chart_snapshot`` before that submission; one written after it
-    cannot repair the evidence and is ignored.
+    Evidence stops at the first successful submission. The snapshot position is
+    the first successful ``chart_snapshot`` before that submission, whatever
+    its output looks like; a broken first snapshot is not repaired by a later
+    one, and a snapshot written after submission is ignored.
     """
     case_events = [event for event in events if isinstance(event, dict) and case_id(event) == case_id_value]
     submit_at = next((index for index, event in enumerate(case_events) if is_submission(event)), None)
     evidence = case_events if submit_at is None else case_events[: submit_at + 1]
-    snapshot: dict[str, Any] | None = None
+    snapshot: Any = None
     snapshot_event: dict[str, Any] | None = None
     for event in evidence:
-        found = snapshot_of(event)
-        if found is not None:
-            snapshot, snapshot_event = found, event
+        if event_type(event) == "chart_snapshot" and event.get("status") == "success":
+            snapshot, snapshot_event = event.get("output"), event
             break
-    run_id = None
-    for event in evidence:
-        value = event.get("runId")
-        if isinstance(value, str) and value:
-            run_id = value
-            break
-    return evidence, snapshot, snapshot_event, run_id
+    return evidence, snapshot, snapshot_event
 
 
 def _snapshot_ref(event: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -297,8 +367,8 @@ def _snapshot_ref(event: dict[str, Any] | None) -> dict[str, Any] | None:
     action_id = event.get("actionId")
     stamp = event.get("ts")
     return {
-        "actionId": action_id if isinstance(action_id, str) else None,
-        "ts": stamp if isinstance(stamp, str) else None,
+        "actionId": _clip(action_id, 200) if isinstance(action_id, str) else None,
+        "ts": _clip(stamp, 200) if isinstance(stamp, str) else None,
     }
 
 
@@ -317,27 +387,33 @@ def score_events(
     """
     if not isinstance(rubric, Rubric):
         raise ValueError("rubric must be a parsed Rubric")
+    if rubric.frozen and not rubric.verified:
+        raise ValueError("frozen rubric hash has not been verified")
     if require_frozen and not rubric.frozen:
         raise ValueError("rubric must be frozen before scoring")
-    if content_hash(rubric) != rubric.hash:
-        raise ValueError("rubric hash does not match its content")
+    rubric = _verified_rubric(rubric)
     if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
         raise ValueError("events must be a list of objects")
     if judge is not None and (not isinstance(getattr(judge, "version", None), str) or not judge.version.strip()):
         raise ValueError("judge must expose a non-empty version string")
     if cache is not None and not isinstance(cache, JudgeCache):
         raise ValueError("cache must be a JudgeCache")
-    evidence_events, snapshot, snapshot_event, run_id = _extract_case(events, rubric.case_id)
+    authoritative = [event for event in events if is_authoritative(event)]
+    run_ids = {value for event in authoritative for value in (event.get("runId"),) if isinstance(value, str) and value}
+    if len(run_ids) > 1:
+        raise ValueError("mixed runId values in the trace")
+    run_id = next(iter(run_ids)) if run_ids else None
+    evidence_events, snapshot, snapshot_event = _extract_case(authoritative, rubric.case_id)
     total_weight = sum(criterion.weight for criterion in rubric.criteria)
     result: dict[str, Any] = {
         "scoreVersion": SCORE_VERSION,
         "status": "ungraded",
         "reason": None,
-        "rubricId": rubric.rubric_id,
+        "rubricId": _clip(rubric.rubric_id, 100),
         "rubricVersion": rubric.version,
         "rubricHash": rubric.hash,
-        "caseId": rubric.case_id,
-        "runId": run_id,
+        "caseId": _clip(rubric.case_id, 200),
+        "runId": _clip(run_id, 200),
         "snapshotRef": _snapshot_ref(snapshot_event),
         "snapshotHash": None,
         "rawScore": None,
@@ -346,13 +422,13 @@ def score_events(
         "criticalMissed": None,
         "totalWeight": total_weight,
         "metWeight": None,
-        "judgeVersion": judge.version if judge is not None else None,
+        "judgeVersion": _clip(judge.version, 100) if judge is not None else None,
         "criteria": _blank_criteria(rubric),
     }
-    if snapshot is None:
+    if snapshot_event is None:
         result["reason"] = "missing_snapshot"
         return result
-    if validate_chart(snapshot):
+    if not isinstance(snapshot, dict) or validate_chart(snapshot):
         result["reason"] = "invalid_snapshot"
         return result
     try:
@@ -369,20 +445,7 @@ def score_events(
         met = _eval_node(criterion.conditions, ctx, criterion, evidence)
         if met is None:
             undecided = True
-        entry: dict[str, Any] = {
-            "id": criterion.id,
-            "title": criterion.title,
-            "category": criterion.category,
-            "clinicalImpact": criterion.clinical_impact,
-            "taskCentrality": criterion.task_centrality,
-            "weight": criterion.weight,
-            "critical": criterion.critical,
-            "met": met,
-            "evidence": evidence[:MAX_EVIDENCE_ITEMS],
-        }
-        if len(evidence) > MAX_EVIDENCE_ITEMS:
-            entry["evidenceTruncated"] = True
-        criteria_results.append(entry)
+        criteria_results.append(_criterion_entry(criterion, met, evidence))
     result["criteria"] = criteria_results
     if undecided:
         result["reason"] = "judge_unavailable"
@@ -405,10 +468,11 @@ def score_events(
 
 
 def check_score_result(document: Any, what: str = "score result") -> None:
-    """Raise ``ValueError`` unless ``document`` has the shape ``score`` writes."""
+    """Raise ``ValueError`` unless ``document`` is a self-consistent result ``score`` could write."""
     if not isinstance(document, dict):
         raise ValueError(f"{what}: expected an object")
-    if document.get("scoreVersion") != SCORE_VERSION:
+    version = document.get("scoreVersion")
+    if isinstance(version, bool) or not isinstance(version, int) or version != SCORE_VERSION:
         raise ValueError(f"{what}: scoreVersion must be {SCORE_VERSION}")
     status = document.get("status")
     if status not in ("graded", "ungraded"):
@@ -419,20 +483,25 @@ def check_score_result(document: Any, what: str = "score result") -> None:
     version = document.get("rubricVersion")
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise ValueError(f"{what}: rubricVersion must be a positive integer")
-    for key in ("rubricHash",):
-        value = document.get(key)
-        if not isinstance(value, str) or _HEX64.fullmatch(value) is None:
-            raise ValueError(f"{what}: {key} must be 64 lowercase hexadecimal characters")
-    if document.get("snapshotHash") is not None and (
-        not isinstance(document["snapshotHash"], str) or _HEX64.fullmatch(document["snapshotHash"]) is None
+    rubric_hash = document.get("rubricHash")
+    if not isinstance(rubric_hash, str) or _HEX64.fullmatch(rubric_hash) is None:
+        raise ValueError(f"{what}: rubricHash must be 64 lowercase hexadecimal characters")
+    snapshot_digest = document.get("snapshotHash")
+    if snapshot_digest is not None and (
+        not isinstance(snapshot_digest, str) or _HEX64.fullmatch(snapshot_digest) is None
     ):
         raise ValueError(f"{what}: snapshotHash must be 64 lowercase hexadecimal characters or null")
     for key in ("runId", "judgeVersion"):
         if document.get(key) is not None and not isinstance(document[key], str):
             raise ValueError(f"{what}: {key} must be a string or null")
     snapshot_ref = document.get("snapshotRef")
-    if snapshot_ref is not None and not isinstance(snapshot_ref, dict):
-        raise ValueError(f"{what}: snapshotRef must be an object or null")
+    if snapshot_ref is not None:
+        if not isinstance(snapshot_ref, dict) or set(snapshot_ref) != {"actionId", "ts"}:
+            raise ValueError(f"{what}: snapshotRef must be an object with actionId and ts, or null")
+        for key in ("actionId", "ts"):
+            value = snapshot_ref.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{what}: snapshotRef.{key} must be a string or null")
     for key in ("rawScore", "finalScore"):
         value = document.get(key)
         if value is not None and (isinstance(value, bool) or not is_number(value) or not 0 <= value <= 1):
@@ -451,9 +520,10 @@ def check_score_result(document: Any, what: str = "score result") -> None:
     ):
         raise ValueError(f"{what}: metWeight must be an integer from 0 to totalWeight or null")
     reason = document.get("reason")
-    if status == "ungraded" and (not isinstance(reason, str) or not reason):
-        raise ValueError(f"{what}: an ungraded result needs a reason")
-    if status == "graded" and reason is not None:
+    if status == "ungraded":
+        if reason not in _SCORE_REASONS:
+            raise ValueError(f"{what}: reason must be one of {', '.join(_SCORE_REASONS)}")
+    elif reason is not None:
         raise ValueError(f"{what}: a graded result must have a null reason")
     graded_fields = ("rawScore", "finalScore", "passed", "criticalMissed", "metWeight")
     if status == "graded" and any(document.get(key) is None for key in graded_fields):
@@ -464,6 +534,7 @@ def check_score_result(document: Any, what: str = "score result") -> None:
     if not isinstance(criteria, list) or not criteria:
         raise ValueError(f"{what}: criteria must be a non-empty list")
     seen: set[str] = set()
+    computed_total = 0
     for position, entry in enumerate(criteria):
         where = f"{what}: criteria[{position}]"
         if not isinstance(entry, dict):
@@ -474,17 +545,32 @@ def check_score_result(document: Any, what: str = "score result") -> None:
         if identifier in seen:
             raise ValueError(f"{where}.id is repeated")
         seen.add(identifier)
-        if not isinstance(entry.get("title"), str) or not isinstance(entry.get("category"), str):
-            raise ValueError(f"{where}: title and category must be strings")
+        if not isinstance(entry.get("title"), str):
+            raise ValueError(f"{where}.title must be a string")
+        category = entry.get("category")
+        if category not in CATEGORIES:
+            raise ValueError(f"{where}.category must be one of {', '.join(CATEGORIES)}")
+        values = {}
         for key in ("clinicalImpact", "taskCentrality"):
             value = entry.get(key)
             if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 3:
                 raise ValueError(f"{where}.{key} must be an integer from 0 to 3")
+            values[key] = value
         weight = entry.get("weight")
-        if isinstance(weight, bool) or not isinstance(weight, int) or not 0 <= weight <= 6:
-            raise ValueError(f"{where}.weight must be an integer from 0 to 6")
-        if not isinstance(entry.get("critical"), bool):
-            raise ValueError(f"{where}.critical must be a boolean")
+        if (
+            isinstance(weight, bool)
+            or not isinstance(weight, int)
+            or weight != criterion_weight(values["clinicalImpact"], values["taskCentrality"])
+        ):
+            raise ValueError(f"{where}.weight must equal clinicalImpact + taskCentrality")
+        if weight <= 0:
+            raise ValueError(f"{where}.weight must be positive")
+        critical = entry.get("critical")
+        if not isinstance(critical, bool) or critical is not criterion_critical(
+            values["clinicalImpact"], values["taskCentrality"]
+        ):
+            raise ValueError(f"{where}.critical must match the two severity axes")
+        computed_total += weight
         met = entry.get("met")
         if met is not None and not isinstance(met, bool):
             raise ValueError(f"{where}.met must be a boolean or null")
@@ -492,10 +578,44 @@ def check_score_result(document: Any, what: str = "score result") -> None:
             raise ValueError(f"{where}.met must be a boolean in a graded result")
         evidence = entry.get("evidence")
         if not isinstance(evidence, list) or not all(
-            isinstance(item, dict) and isinstance(item.get("kind"), str) and isinstance(item.get("target"), str)
+            isinstance(item, dict)
+            and isinstance(item.get("kind"), str)
+            and isinstance(item.get("target"), str)
+            and "met" in item
+            and (item.get("met") is None or isinstance(item.get("met"), bool))
             for item in evidence
         ):
             raise ValueError(f"{where}.evidence must be a list of evidence objects")
+    if computed_total != total:
+        raise ValueError(f"{what}: totalWeight does not match the criteria")
+    if status == "ungraded" and not any(entry["met"] is None for entry in criteria):
+        raise ValueError(f"{what}: an ungraded result needs at least one undetermined criterion")
+    if status == "graded":
+        if snapshot_digest is None or snapshot_ref is None:
+            raise ValueError(f"{what}: a graded result needs a snapshot hash and ref")
+        computed_met = sum(entry["weight"] for entry in criteria if entry["met"] is True)
+        computed_missed = [entry["id"] for entry in criteria if entry["critical"] and entry["met"] is False]
+        raw = Fraction(computed_met, computed_total)
+        final = raw * CRITICAL_MULTIPLIER if computed_missed else raw
+        expected_passed = raw >= PASS_THRESHOLD and not computed_missed
+        if met_weight != computed_met:
+            raise ValueError(f"{what}: metWeight does not match the criteria")
+        if missed != computed_missed:
+            raise ValueError(f"{what}: criticalMissed does not match the criteria")
+        if document["rawScore"] != _round_score(raw) or document["finalScore"] != _round_score(final):
+            raise ValueError(f"{what}: scores do not match the criteria")
+        if document["passed"] is not expected_passed:
+            raise ValueError(f"{what}: passed does not match the criteria")
+    else:
+        if reason == "missing_snapshot":
+            if snapshot_digest is not None or snapshot_ref is not None:
+                raise ValueError(f"{what}: missing_snapshot must not carry a snapshot hash or ref")
+        elif reason == "invalid_snapshot":
+            if snapshot_digest is not None:
+                raise ValueError(f"{what}: invalid_snapshot must not carry a snapshot hash")
+        elif reason == "judge_unavailable":
+            if snapshot_digest is None or snapshot_ref is None:
+                raise ValueError(f"{what}: judge_unavailable needs a snapshot hash and ref")
 
 
 def _parse_timeout(text: str | None) -> float | None:
@@ -506,6 +626,23 @@ def _parse_timeout(text: str | None) -> float | None:
     except ValueError:
         raise ValueError("--judge-timeout must be a number") from None
     return value
+
+
+def _check_output_target(output: Path, rubric: Rubric) -> None:
+    """Refuse to replace an existing file unless it is a score for this same rubric hash."""
+    if not output.exists():
+        return
+    try:
+        existing = load_json(output)
+        check_score_result(existing)
+    except (OSError, ValueError, RecursionError):
+        raise ValueError(
+            "refusing to overwrite an existing output that is not a score result; choose another --output path"
+        ) from None
+    if existing.get("rubricHash") != rubric.hash:
+        raise ValueError(
+            "refusing to overwrite a score result for a different rubric hash; choose another --output path"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -536,8 +673,9 @@ def main(argv: list[str] | None = None) -> int:
             version = f"cmd-{digest}"
         timeout = _parse_timeout(args.judge_timeout)
         judge = SubprocessJudge(argv_judge, version, DEFAULT_TIMEOUT if timeout is None else timeout)
-        cache = JudgeCache(args.judge_cache) if args.judge_cache is not None else None
+        cache = JudgeCache(args.judge_cache, protected=[*inputs, output]) if args.judge_cache is not None else None
     rubric = load_rubric(args.rubric, verify_hash=True, require_frozen=True)
+    _check_output_target(output, rubric)
     events = load_jsonl(args.trace)
     result = score_events(rubric, events, judge=judge, cache=cache)
     dump_json(output, result)

@@ -187,12 +187,23 @@ def check_summary(summary: Any, what: str) -> None:
     completeness = summary.get("schemaCompleteness")
     if not isinstance(completeness, dict):
         raise ValueError(f"{what}: schemaCompleteness must be an object")
-    if not _nonneg_int(completeness.get("completeEvents")):
+    if "completeEvents" not in completeness or not _nonneg_int(completeness.get("completeEvents")):
         raise ValueError(f"{what}: schemaCompleteness.completeEvents must be a nonnegative integer")
+    if completeness["completeEvents"] > summary["eventCount"]:
+        raise ValueError(f"{what}: schemaCompleteness.completeEvents exceeds eventCount")
     for key in ("completeness", "zeroDurationRate"):
+        if key not in completeness:
+            raise ValueError(f"{what}: schemaCompleteness.{key} is missing")
         value = completeness.get(key)
-        if value is not None and (not is_number(value) or not 0 <= value <= 1):
-            raise ValueError(f"{what}: schemaCompleteness.{key} must be a ratio or null")
+        if summary["eventCount"] == 0:
+            if value is not None:
+                raise ValueError(f"{what}: schemaCompleteness.{key} must be null for an empty run")
+        elif not is_number(value) or not 0 <= value <= 1:
+            raise ValueError(f"{what}: schemaCompleteness.{key} must be a ratio between 0 and 1")
+    if summary["eventCount"] > 0:
+        expected = round(completeness["completeEvents"] / summary["eventCount"], 4)
+        if not is_number(completeness["completeness"]) or completeness["completeness"] != expected:
+            raise ValueError(f"{what}: schemaCompleteness.completeness does not match completeEvents/eventCount")
     if "runFailures" not in summary:
         raise ValueError(f"{what}: runFailures is missing")
     _check_records(summary["runFailures"], f"{what}: runFailures", ("failureId", "tool", "source"))

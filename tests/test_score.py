@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
+import stat
 import sys
 import tempfile
 import unittest
@@ -11,10 +13,12 @@ from pathlib import Path
 
 from clinic_eval.common import dump_json, load_json, write_jsonl
 from clinic_eval.judge import JudgeCache, JudgeError, SubprocessJudge, cache_key, verify_verdict
+from clinic_eval.privacy import masked_slice
 from clinic_eval.rubric import condition_key, parse_rubric
 from clinic_eval.score import check_score_result, json_contains, score_events, snapshot_hash
 from helpers import (
     EMAIL_LIKE,
+    PERSONAL_PATH_LIKE,
     chart,
     complete,
     criterion,
@@ -193,6 +197,39 @@ class UngradedTests(unittest.TestCase):
         surrogate = complete(history="咳嗽" + chr(0xD800))
         self.assert_ungraded(score_events(self.rubric, trace_with(surrogate)), "invalid_snapshot")
 
+    def test_broken_first_snapshot_is_not_repaired_by_a_later_one(self) -> None:
+        events = [
+            envelope("chart_snapshot", action="snap-1", output={}),
+            envelope("chart_snapshot", action="snap-2", output=complete()),
+            envelope("case_submitted", action="sub-1", output={"timeBudgetExhausted": False, "remainingSeconds": 1}),
+        ]
+        self.assert_ungraded(score_events(self.rubric, events), "invalid_snapshot")
+        broken = [
+            envelope("chart_snapshot", action="snap-1", output=None),
+            envelope("chart_snapshot", action="snap-2", output=complete()),
+            envelope("case_submitted", action="sub-1", output={"timeBudgetExhausted": False, "remainingSeconds": 1}),
+        ]
+        self.assert_ungraded(score_events(self.rubric, broken), "invalid_snapshot")
+
+    def test_corrupt_snapshot_item_types_are_invalid(self) -> None:
+        bad_prescription = {
+            "medication": "med-alpha",
+            "route": "口服",
+            "dose": {},
+            "doseUnit": "片",
+            "frequency": "每日2次",
+            "days": [],
+            "quantity": None,
+            "quantityUnit": "盒",
+        }
+        self.assert_ungraded(
+            score_events(self.rubric, trace_with(complete(prescriptions=[bad_prescription]))), "invalid_snapshot"
+        )
+        self.assert_ungraded(
+            score_events(self.rubric, trace_with(complete(diagnosis=[{"name": [], "certainty": "confirmed"}]))),
+            "invalid_snapshot",
+        )
+
     def test_events_after_submission_are_not_evidence(self) -> None:
         rubric = make_rubric(
             criterion("c1", conditions=leaf("action_exists", "tests_ordered", input={"names": ["test-alpha"]}))
@@ -312,7 +349,7 @@ class ConditionTests(unittest.TestCase):
         snapshot = complete(history="Cough for two days")
         rubric = make_rubric(criterion("c1", conditions=leaf("field_contains", "history", text="cough")))
         self.assertFalse(score_events(rubric, trace_with(snapshot))["criteria"][0]["met"])
-        self.assertTrue(self.score_one(leaf("field_contains", "history", text="Cough"), snapshot))
+        self.assertTrue(self.score_one(leaf("field_contains", "history", text="Cough"), snapshot)["met"])
 
     def test_field_regex_search_and_flags(self) -> None:
         snapshot = complete(history="Cough\ntwo days")
@@ -457,6 +494,62 @@ class ConditionTests(unittest.TestCase):
         self.assertIn("[EMAIL]", rendered)
         self.assertIn("[EMAIL]", result["criteria"][0]["evidence"][0]["actual"])
 
+    def test_regex_match_inside_sensitive_span_is_masked(self) -> None:
+        secret = "x" * 16
+        bearer = "Bearer " + secret
+        snapshot = complete(history=f"咳嗽 {bearer}")
+        rubric = make_rubric(criterion("c1", conditions=leaf("field_regex", "history", pattern="(?<=Bearer )\\S+")))
+        result = score_events(rubric, trace_with(snapshot))
+        entry = result["criteria"][0]
+        self.assertTrue(entry["met"])
+        self.assertEqual(entry["evidence"][0]["match"], "[TOKEN]")
+        self.assertNotIn(secret, json.dumps(result, ensure_ascii=False))
+
+    def test_masked_slice_uses_whole_text_context(self) -> None:
+        secret = "x" * 16
+        text = f"咳嗽 Bearer {secret} 两天"
+        start = text.index(secret)
+        self.assertEqual(masked_slice(text, start, start + len(secret)), "[TOKEN]")
+        self.assertEqual(masked_slice(text, start, start + 4), "[TOKEN]")
+        self.assertEqual(masked_slice(text, 0, 2), "咳嗽")
+        self.assertEqual(masked_slice(text, 0, 0), "")
+
+    def test_judge_quote_inside_sensitive_span_is_masked(self) -> None:
+        secret = "x" * 16
+        bearer = "Bearer " + secret
+        snapshot = complete(history=f"咳嗽 {bearer}")
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        judge = FakeJudge({"met": True, "quote": secret})
+        result = score_events(rubric, trace_with(snapshot), judge=judge)
+        self.assertEqual(result["status"], "graded")
+        self.assertEqual(result["criteria"][0]["evidence"][0]["quote"], "[TOKEN]")
+        self.assertNotIn(secret, json.dumps(result, ensure_ascii=False))
+
+    def test_long_evidence_values_are_clipped(self) -> None:
+        needle = "咳" * 500
+        rubric = make_rubric(criterion("c1", conditions=leaf("field_contains", "history", text=needle)))
+        result = score_events(rubric, trace_with(complete(history=needle)))
+        self.assertTrue(result["criteria"][0]["met"])
+        self.assertEqual(len(result["criteria"][0]["evidence"][0]["text"]), 201)
+
+    def test_trace_identifiers_are_masked_in_result(self) -> None:
+        frozen = parse_rubric(freeze_rubric(rubric_document()))
+        events = [
+            envelope("chart_snapshot", action=PERSONAL_PATH_LIKE, output=complete(), runId=EMAIL_LIKE),
+            envelope(
+                "case_submitted",
+                action="sub-1",
+                output={"timeBudgetExhausted": False, "remainingSeconds": 1},
+                runId=EMAIL_LIKE,
+            ),
+        ]
+        result = score_events(frozen, events)
+        self.assertEqual(result["runId"], "[EMAIL]")
+        self.assertEqual(result["snapshotRef"]["actionId"], "[PATH]")
+        rendered = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn(EMAIL_LIKE, rendered)
+        self.assertNotIn(PERSONAL_PATH_LIKE, rendered)
+
 
 class JudgeLogicTests(unittest.TestCase):
     def judge_rubric(self, conditions: dict) -> object:
@@ -489,6 +582,7 @@ class JudgeLogicTests(unittest.TestCase):
         self.assertEqual(result["reason"], "judge_unavailable")
         self.assertIsNone(result["criteria"][0]["met"])
         self.assertEqual(result["criteria"][0]["evidence"][1]["error"], "judge_disabled")
+        self.assertEqual(result["criteria"][0]["evidence"][1]["errorCode"], "judge_disabled")
 
     def test_three_valued_combinations(self) -> None:
         llm = leaf("llm_judge", "history", prompt="判断")
@@ -540,9 +634,13 @@ class JudgeLogicTests(unittest.TestCase):
             self.assertIsNone(result["rawScore"])
             self.assertEqual(result["criteria"][0]["evidence"][0]["met"], None)
             self.assertIn("error", result["criteria"][0]["evidence"][0])
+        for error in (JudgeError("judge timed out"), TimeoutError("slow"), OSError("no space"), RuntimeError("boom")):
+            judge = FakeJudge(error=error)
+            result = score_events(rubric, trace_with(complete()), judge=judge)
+            self.assertEqual(result["reason"], "judge_unavailable")
+            self.assertEqual(result["criteria"][0]["evidence"][0]["errorCode"], "judge_failed")
         judge = FakeJudge(error=JudgeError("judge timed out"))
         result = score_events(rubric, trace_with(complete()), judge=judge)
-        self.assertEqual(result["reason"], "judge_unavailable")
         self.assertIn("timed out", result["criteria"][0]["evidence"][0]["error"])
 
     def test_judge_not_met_with_empty_or_verbatim_quote(self) -> None:
@@ -562,12 +660,25 @@ class JudgeLogicTests(unittest.TestCase):
         self.assertEqual(result["status"], "graded")
         self.assertEqual(judge.calls, 0)
 
-    def test_long_target_text_is_ungraded(self) -> None:
-        judge = FakeJudge({"met": True, "quote": "x"})
+    def test_long_target_text_is_ungraded_even_with_a_judge(self) -> None:
         rubric = self.judge_rubric(leaf("llm_judge", "history", prompt="判断"))
+        judge = FakeJudge({"met": True, "quote": "x"})
         result = score_events(rubric, trace_with(complete(history="x" * 100_001)), judge=judge)
         self.assertEqual(result["reason"], "judge_unavailable")
         self.assertEqual(judge.calls, 0)
+        self.assertEqual(result["criteria"][0]["evidence"][0]["errorCode"], "target_text_too_long")
+        without = score_events(rubric, trace_with(complete(history="x" * 100_001)))
+        self.assertEqual(without["criteria"][0]["evidence"][0]["errorCode"], "target_text_too_long")
+
+    def test_left_to_right_order_calls_judge_before_a_later_true(self) -> None:
+        judge = FakeJudge({"met": False, "quote": ""})
+        rubric = self.judge_rubric(
+            group("or", leaf("llm_judge", "history", prompt="判断"), leaf("field_contains", "allergy", text="过敏"))
+        )
+        result = score_events(rubric, trace_with(complete()), judge=judge)
+        self.assertEqual(result["status"], "graded")
+        self.assertTrue(result["criteria"][0]["met"])
+        self.assertEqual(judge.calls, 1)
 
 
 class JudgeCacheTests(unittest.TestCase):
@@ -577,7 +688,8 @@ class JudgeCacheTests(unittest.TestCase):
 
     def test_cache_hit_avoids_calling_judge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cache = JudgeCache(Path(tmp))
+            directory = Path(tmp) / "cache"
+            cache = JudgeCache(directory)
             judge = FakeJudge({"met": True, "quote": "咳嗽"})
             first = score_events(self.rubric, self.events, judge=judge, cache=cache)
             self.assertEqual(judge.calls, 1)
@@ -586,26 +698,30 @@ class JudgeCacheTests(unittest.TestCase):
             self.assertEqual(judge.calls, 1)
             self.assertTrue(second["criteria"][0]["evidence"][0]["cached"])
             self.assertEqual(first["rawScore"], second["rawScore"])
-            files = list(Path(tmp).iterdir())
+            files = list(directory.iterdir())
             self.assertEqual(len(files), 1)
             self.assertTrue(files[0].is_file())
+            entry_text = files[0].read_text(encoding="utf-8")
+            self.assertNotIn("咳嗽", entry_text)
+            entry = json.loads(entry_text)
+            self.assertEqual(set(entry), {"key", "met", "quoteStart", "quoteEnd", "quoteHash"})
+            self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
 
     def test_version_and_rubric_and_snapshot_change_the_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cache = JudgeCache(Path(tmp))
+            cache = JudgeCache(Path(tmp) / "cache")
             judge = FakeJudge({"met": True, "quote": "咳嗽"}, version="judge-1")
             score_events(self.rubric, self.events, judge=judge, cache=cache)
             judge2 = FakeJudge({"met": True, "quote": "咳嗽"}, version="judge-2")
             result = score_events(self.rubric, self.events, judge=judge2, cache=cache)
             self.assertEqual(judge2.calls, 1)
             self.assertEqual(result["criteria"][0]["evidence"][0]["judgeVersion"], "judge-2")
-            rubric2 = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
             changed = parse_rubric(
                 freeze_rubric(
                     rubric_document(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")), version=2)
                 )
             )
-            self.assertNotEqual(rubric2.hash, changed.hash)
             judge3 = FakeJudge({"met": True, "quote": "咳嗽"})
             score_events(changed, self.events, judge=judge3, cache=cache)
             self.assertEqual(judge3.calls, 1)
@@ -613,29 +729,67 @@ class JudgeCacheTests(unittest.TestCase):
             judge4 = FakeJudge({"met": True, "quote": "咳嗽"})
             score_events(self.rubric, other_events, judge=judge4, cache=cache)
             self.assertEqual(judge4.calls, 1)
-            self.assertEqual(len(list(Path(tmp).iterdir())), 4)
+            self.assertEqual(len(list(cache.directory.iterdir())), 4)
 
     def test_corrupt_or_wrong_cache_entry_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cache = JudgeCache(Path(tmp))
+            directory = Path(tmp) / "cache"
+            cache = JudgeCache(directory)
             judge = FakeJudge({"met": True, "quote": "咳嗽"})
             score_events(self.rubric, self.events, judge=judge, cache=cache)
-            path = next(Path(tmp).iterdir())
+            path = next(directory.iterdir())
             path.write_text("not json", encoding="utf-8")
             score_events(self.rubric, self.events, judge=judge, cache=cache)
             self.assertEqual(judge.calls, 2)
             key = path.stem
-            path.write_text(json.dumps({"key": key, "verdict": {"met": True, "quote": "不在文本里"}}), encoding="utf-8")
+            bad_span = {
+                "key": key,
+                "met": True,
+                "quoteStart": 0,
+                "quoteEnd": 1,
+                "quoteHash": hashlib.sha256("咳嗽".encode()).hexdigest(),
+            }
+            path.write_text(json.dumps(bad_span), encoding="utf-8")
             score_events(self.rubric, self.events, judge=judge, cache=cache)
             self.assertEqual(judge.calls, 3)
-            path.write_text(json.dumps({"key": "another", "verdict": {"met": True, "quote": "咳嗽"}}), encoding="utf-8")
+            wrong_key = {
+                "key": "another",
+                "met": True,
+                "quoteStart": 0,
+                "quoteEnd": 2,
+                "quoteHash": hashlib.sha256("咳嗽".encode()).hexdigest(),
+            }
+            path.write_text(json.dumps(wrong_key), encoding="utf-8")
             score_events(self.rubric, self.events, judge=judge, cache=cache)
             self.assertEqual(judge.calls, 4)
-            path.write_bytes(b"{" + b" " * 70_000 + b"}")
+            empty_but_met = {"key": key, "met": True, "quoteStart": None, "quoteEnd": None, "quoteHash": None}
+            path.write_text(json.dumps(empty_but_met), encoding="utf-8")
             score_events(self.rubric, self.events, judge=judge, cache=cache)
             self.assertEqual(judge.calls, 5)
+            path.write_bytes(b"{" + b" " * 70_000 + b"}")
+            score_events(self.rubric, self.events, judge=judge, cache=cache)
+            self.assertEqual(judge.calls, 6)
 
-    def test_cache_refuses_symlink_entries(self) -> None:
+    def test_cache_stores_span_not_quote_and_masks_sensitive_quote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "cache"
+            cache = JudgeCache(directory)
+            text = f"咳嗽 {EMAIL_LIKE} 两天"
+            rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+            judge = FakeJudge({"met": True, "quote": EMAIL_LIKE})
+            result = score_events(rubric, trace_with(complete(history=text)), judge=judge, cache=cache)
+            self.assertEqual(result["status"], "graded")
+            self.assertEqual(result["criteria"][0]["evidence"][0]["quote"], "[EMAIL]")
+            raw = next(directory.iterdir()).read_text(encoding="utf-8")
+            self.assertNotIn(EMAIL_LIKE, raw)
+            self.assertNotIn("咳嗽", raw)
+            self.assertIn("quoteHash", raw)
+            second = score_events(rubric, trace_with(complete(history=text)), judge=judge, cache=cache)
+            self.assertEqual(judge.calls, 1)
+            self.assertTrue(second["criteria"][0]["evidence"][0]["cached"])
+            self.assertEqual(second["criteria"][0]["evidence"][0]["quote"], "[EMAIL]")
+
+    def test_cache_refuses_symlinks_fifos_and_protected_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "cache"
             directory.mkdir()
@@ -646,10 +800,25 @@ class JudgeCacheTests(unittest.TestCase):
             cache = JudgeCache(directory)
             self.assertIsNone(cache.get(key, "text"))
             with self.assertRaises(ValueError):
-                cache.put(key, {"met": True, "quote": "text"})
+                cache.put(key, {"met": True, "quote": "text"}, "text")
             self.assertEqual(target.read_text(encoding="utf-8"), "{}")
             with self.assertRaises(ValueError):
                 cache.get("../escape", "text")
+            if hasattr(os, "mkfifo"):
+                fifo_key = "c" * 64
+                os.mkfifo(directory / f"{fifo_key}.json")
+                self.assertIsNone(cache.get(fifo_key, "text"))
+                with self.assertRaises(ValueError):
+                    cache.put(fifo_key, {"met": True, "quote": "text"}, "text")
+                self.assertTrue(stat.S_ISFIFO(os.lstat(directory / f"{fifo_key}.json").st_mode))
+            protected_key = "b" * 64
+            protected = directory / f"{protected_key}.json"
+            protected.write_text("{}", encoding="utf-8")
+            guarded = JudgeCache(directory, protected=[protected])
+            self.assertIsNone(guarded.get(protected_key, "咳嗽两天"))
+            with self.assertRaises(ValueError):
+                guarded.put(protected_key, {"met": True, "quote": "咳嗽"}, "咳嗽两天")
+            self.assertEqual(protected.read_text(encoding="utf-8"), "{}")
 
     def test_cache_key_binds_all_parts(self) -> None:
         base = cache_key("a" * 64, "b" * 64, "v1", "c1", "cond")
@@ -657,6 +826,10 @@ class JudgeCacheTests(unittest.TestCase):
         self.assertNotEqual(base, cache_key("a" * 64, "b" * 64, "v2", "c1", "cond"))
         self.assertNotEqual(base, cache_key("a" * 64, "b" * 64, "v1", "c2", "cond"))
         self.assertNotEqual(base, cache_key("a" * 64, "b" * 64, "v1", "c1", "cond2"))
+        self.assertNotEqual(
+            cache_key("a" * 64, "b" * 64, "v\nx", "y", "cond"),
+            cache_key("a" * 64, "b" * 64, "v", "x\ny", "cond"),
+        )
 
 
 class SubprocessJudgeTests(unittest.TestCase):
@@ -676,6 +849,16 @@ class SubprocessJudgeTests(unittest.TestCase):
         )
         judge = SubprocessJudge([sys.executable, "-c", script], "fake-v1", timeout=10)
         self.assertEqual(judge.version, "fake-v1")
+        response = judge.judge({"text": "咳嗽两天"})
+        self.assertEqual(verify_verdict(response, "咳嗽两天"), {"met": True, "quote": "咳嗽"})
+
+    def test_subprocess_ignores_large_stderr(self) -> None:
+        script = (
+            "import json, sys\n"
+            "sys.stderr.write('e' * 200000)\n"
+            "print(json.dumps({'met': True, 'quote': '咳嗽'}, ensure_ascii=False))\n"
+        )
+        judge = SubprocessJudge([sys.executable, "-c", script], "fake-v1", timeout=10)
         response = judge.judge({"text": "咳嗽两天"})
         self.assertEqual(verify_verdict(response, "咳嗽两天"), {"met": True, "quote": "咳嗽"})
 
@@ -739,19 +922,119 @@ class PreconditionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             score_events(frozen, [], cache=object())  # type: ignore[arg-type]
 
-    def test_run_id_comes_from_evidence_events(self) -> None:
+    def test_mixed_run_ids_are_rejected(self) -> None:
         frozen = parse_rubric(freeze_rubric(rubric_document()))
         events = [
-            envelope("chart_snapshot", action="snap-1", output=complete(), runId="run-evidence"),
+            envelope(
+                "tests_ordered", action="o-1", input={"names": ["test-alpha"]}, output={"accepted": [], "rejected": []}
+            ),
+            envelope("chart_snapshot", action="snap-1", output=complete(), runId="run-b"),
             envelope(
                 "case_submitted",
                 action="sub-1",
                 output={"timeBudgetExhausted": False, "remainingSeconds": 1},
-                runId="run-later",
+                runId="run-b",
             ),
         ]
-        result = score_events(frozen, events)
-        self.assertEqual(result["runId"], "run-evidence")
+        events[0]["runId"] = "run-a"
+        with self.assertRaises(ValueError):
+            score_events(frozen, events)
+
+    def test_agent_source_events_are_ignored(self) -> None:
+        frozen = parse_rubric(
+            freeze_rubric(
+                rubric_document(
+                    criterion(
+                        "c1",
+                        conditions=leaf("action_exists", "tests_ordered", input={"names": ["test-alpha"]}),
+                    )
+                )
+            )
+        )
+        agent_order = envelope(
+            "tests_ordered",
+            action="o-agent",
+            input={"names": ["test-alpha"]},
+            output={"accepted": [{"index": 0, "name": "test-alpha"}], "rejected": []},
+            source="agent",
+            runId="run-agent",
+        )
+        result = score_events(frozen, trace_with(complete(), agent_order))
+        self.assertEqual(result["status"], "graded")
+        self.assertFalse(result["criteria"][0]["met"])
+        self.assertEqual(result["runId"], "run-test")
+        server_order = envelope(
+            "tests_ordered",
+            action="o-server",
+            input={"names": ["test-alpha"]},
+            output={"accepted": [{"index": 0, "name": "test-alpha"}], "rejected": []},
+            source="server",
+        )
+        self.assertTrue(score_events(frozen, trace_with(complete(), server_order))["criteria"][0]["met"])
+        unknown_source = envelope(
+            "tests_ordered",
+            action="o-other",
+            input={"names": ["test-alpha"]},
+            output={"accepted": [{"index": 0, "name": "test-alpha"}], "rejected": []},
+            source="mirror",
+        )
+        self.assertFalse(score_events(frozen, trace_with(complete(), unknown_source))["criteria"][0]["met"])
+
+    def test_agent_marked_snapshot_is_ignored(self) -> None:
+        frozen = parse_rubric(freeze_rubric(rubric_document()))
+        agent_snapshot = envelope(
+            "chart_snapshot", action="snap-agent", output=complete(allergy="别的"), source="agent"
+        )
+        result = score_events(frozen, [agent_snapshot, *trace_with(complete())])
+        self.assertEqual(result["criteria"][0]["met"], True)
+        self.assertEqual(result["snapshotRef"]["actionId"], "snap-1")
+
+    def test_replaced_derived_fields_cannot_change_scoring(self) -> None:
+        rubric = make_rubric(
+            criterion(
+                "c-critical",
+                clinicalImpact=3,
+                taskCentrality=0,
+                category="safety",
+                conditions=leaf("field_contains", "allergy", text="关键信息"),
+            ),
+            criterion("c-met"),
+        )
+        original = score_events(rubric, trace_with(complete()))
+        self.assertEqual(original["finalScore"], 0.16)
+        self.assertFalse(original["passed"])
+        self.assertEqual(original["criticalMissed"], ["c-critical"])
+        tampered_criteria = (
+            replace(rubric.criteria[0], critical=False),
+            replace(rubric.criteria[1], weight=0),
+        )
+        tampered = replace(rubric, criteria=tampered_criteria)
+        again = score_events(tampered, trace_with(complete()))
+        self.assertEqual(again["criticalMissed"], ["c-critical"])
+        self.assertEqual(again["finalScore"], 0.16)
+        regex_rubric = make_rubric(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="过敏")))
+        import re
+
+        condition = regex_rubric.criteria[0].conditions.items[0]
+        changed_condition = replace(condition, pattern=re.compile("never"))
+        changed_rubric = replace(
+            regex_rubric,
+            criteria=(
+                replace(
+                    regex_rubric.criteria[0],
+                    conditions=replace(regex_rubric.criteria[0].conditions, items=(changed_condition,)),
+                ),
+            ),
+        )
+        self.assertTrue(score_events(changed_rubric, trace_with(complete()))["criteria"][0]["met"])
+
+    def test_unverified_frozen_object_is_rejected(self) -> None:
+        frozen_doc = freeze_rubric(rubric_document())
+        tampered_doc = {**frozen_doc, "criteria": [criterion("c1", title="改过的标题")]}
+        unchecked = parse_rubric(tampered_doc, verify_hash=False, require_frozen=True)
+        self.assertFalse(unchecked.verified)
+        with self.assertRaises(ValueError):
+            score_events(unchecked, trace_with(complete()))
 
     def test_snapshot_hash_is_canonical(self) -> None:
         first = {"a": 1, "b": [1, 2]}
@@ -822,6 +1105,62 @@ class CheckScoreResultTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_score_result(broken)
 
+    def test_inconsistent_graded_results_raise(self) -> None:
+        mutations = [
+            lambda doc: {**doc, "scoreVersion": True},
+            lambda doc: {**doc, "rawScore": 0.0},
+            lambda doc: {**doc, "finalScore": 0.0},
+            lambda doc: {**doc, "passed": False},
+            lambda doc: {**doc, "criticalMissed": ["ghost"]},
+            lambda doc: {**doc, "metWeight": doc["totalWeight"] - 1},
+            lambda doc: {**doc, "snapshotHash": None},
+            lambda doc: {**doc, "snapshotRef": None},
+            lambda doc: {**doc, "criteria": [{**doc["criteria"][0], "weight": 0}]},
+            lambda doc: {**doc, "criteria": [{**doc["criteria"][0], "category": "billing"}]},
+            lambda doc: {**doc, "criteria": [{**doc["criteria"][0], "critical": True}]},
+            lambda doc: {
+                **doc,
+                "criteria": [{**doc["criteria"][0], "evidence": [{"kind": "field_equals", "target": "allergy"}]}],
+            },
+        ]
+        for mutate in mutations:
+            document = json.loads(json.dumps(self.result))
+            with self.assertRaises(ValueError, msg=str(mutate)):
+                check_score_result(mutate(document))
+
+    def test_ungraded_snapshot_and_reason_consistency(self) -> None:
+        frozen = parse_rubric(freeze_rubric(rubric_document()))
+        missing = score_events(frozen, [])
+        check_score_result(missing)
+        bad_missing = [
+            {**missing, "snapshotHash": "a" * 64},
+            {**missing, "snapshotRef": {"actionId": "x", "ts": None}},
+        ]
+        for document in bad_missing:
+            with self.assertRaises(ValueError):
+                check_score_result(document)
+        invalid = score_events(
+            frozen,
+            [
+                envelope("chart_snapshot", action="snap-1", output={}),
+                envelope(
+                    "case_submitted",
+                    action="sub-1",
+                    output={"timeBudgetExhausted": False, "remainingSeconds": 1},
+                ),
+            ],
+        )
+        self.assertEqual(invalid["reason"], "invalid_snapshot")
+        check_score_result(invalid)
+        with self.assertRaises(ValueError):
+            check_score_result({**invalid, "snapshotHash": "a" * 64})
+        llm_rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        undecided = score_events(llm_rubric, trace_with(complete()))
+        self.assertEqual(undecided["reason"], "judge_unavailable")
+        check_score_result(undecided)
+        with self.assertRaises(ValueError):
+            check_score_result({**undecided, "snapshotHash": None})
+
 
 class ScoreCliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -850,6 +1189,31 @@ class ScoreCliTests(unittest.TestCase):
         self.assertEqual(result["status"], "graded")
         self.assertEqual(result["rawScore"], 1.0)
         self.assertIn('"status": "graded"', output)
+
+    def test_cli_refuses_to_overwrite_a_different_rubric_result(self) -> None:
+        v1 = self.write_rubric(freeze_rubric(rubric_document(criterion("c1"))), "rubric-v1.json")
+        code, output = run_cli("score", "--rubric", str(v1), "--trace", str(self.trace))
+        self.assertEqual(code, 0, output)
+        result_path = self.trace.with_suffix(".score.json")
+        first = result_path.read_bytes()
+        v2_doc = freeze_rubric(rubric_document(criterion("c1", title="第二版"), version=2))
+        v2 = self.write_rubric(v2_doc, "rubric-v2.json")
+        code, output = run_cli("score", "--rubric", str(v2), "--trace", str(self.trace))
+        self.assertEqual(code, 2)
+        self.assertIn("different rubric hash", output)
+        self.assertEqual(result_path.read_bytes(), first)
+        code, output = run_cli("score", "--rubric", str(v1), "--trace", str(self.trace))
+        self.assertEqual(code, 0, output)
+        other = self.root / "v2-score.json"
+        code, output = run_cli("score", "--rubric", str(v2), "--trace", str(self.trace), "--output", str(other))
+        self.assertEqual(code, 0, output)
+        self.assertNotEqual(load_json(other)["rubricHash"], load_json(result_path)["rubricHash"])
+        corrupt = self.root / "corrupt.json"
+        corrupt.write_text("not json", encoding="utf-8")
+        code, output = run_cli("score", "--rubric", str(v1), "--trace", str(self.trace), "--output", str(corrupt))
+        self.assertEqual(code, 2)
+        self.assertIn("not a score result", output)
+        self.assertEqual(corrupt.read_text(encoding="utf-8"), "not json")
 
     def test_cli_output_must_differ_from_inputs(self) -> None:
         rubric = self.write_rubric(freeze_rubric(rubric_document(criterion("c1"))))

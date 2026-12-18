@@ -153,6 +153,42 @@ def mask_text(text: str) -> str:
     raise ValueError("text could not be fully masked")
 
 
+def safe_mask(text: str) -> str:
+    """``mask_text`` that never raises: text that cannot be fully masked becomes a placeholder."""
+    try:
+        return mask_text(text)
+    except ValueError:
+        return "[MASKED]"
+
+
+def masked_slice(text: str, start: int, end: int) -> str:
+    """The masked form of ``text[start:end]``, judged with the context of the whole text.
+
+    A slice that overlaps a sensitive span (for example the token part of
+    ``Bearer <token>``) is replaced by that span's placeholder, so extracting a
+    fragment can never show less masking than the full text would.
+    """
+    if not (isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(text)):
+        raise ValueError("slice is out of range")
+    if start == end:
+        return ""
+    segments = masked_segments(text)
+    pieces: list[str] = []
+    position = start
+    for seg_start, seg_end, kind in segments:
+        if seg_end <= start or seg_start >= end:
+            continue
+        overlap_start = max(start, seg_start)
+        overlap_end = min(end, seg_end)
+        if overlap_start > position:
+            pieces.append(text[position:overlap_start])
+        pieces.append(PLACEHOLDERS[kind])
+        position = overlap_end
+    if position < end:
+        pieces.append(text[position:end])
+    return safe_mask("".join(pieces))
+
+
 # An unpaired surrogate can come out of json.loads for an escape such as "\ud800";
 # it is not a character and cannot be written as UTF-8.
 _SURROGATES = re.compile("[\ud800-\udfff]")
@@ -180,6 +216,36 @@ def private_content(text: str) -> list[str]:
     if has_lone_surrogate(text):
         kinds.append("invalid_unicode")
     return kinds
+
+
+def document_private_problem(document: Any, root: str = "document") -> str | None:
+    """Describe the first private content in a JSON document, or return None.
+
+    Keys, string values and numbers written as text are all checked with
+    :func:`private_content`. The description never repeats the offending value.
+    """
+    stack: list[tuple[Any, str]] = [(document, root)]
+    while stack:
+        item, where = stack.pop()
+        if isinstance(item, str):
+            kinds = private_content(item)
+            if kinds:
+                return f"{where}: contains {kinds[0]}"
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            kinds = private_content(str(item))
+            if kinds:
+                return f"{where}: contains {kinds[0]}"
+        elif isinstance(item, dict):
+            for key, value in item.items():
+                if isinstance(key, str):
+                    kinds = private_content(key)
+                    if kinds:
+                        return f"{where}: a key contains {kinds[0]}"
+                stack.append((value, f"{where}.{key}" if isinstance(key, str) else where))
+        elif isinstance(item, list):
+            for index, value in enumerate(item):
+                stack.append((value, f"{where}[{index}]"))
+    return None
 
 
 def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:

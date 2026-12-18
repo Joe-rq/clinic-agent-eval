@@ -12,15 +12,18 @@ about, since lint has no judge).
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
 from . import PROG
 from .casefile import CaseSpec, load_case
-from .common import dump_json, emit_json, load_json, load_jsonl
+from .common import dump_json, emit_json, load_jsonl, parse_json
+from .privacy import safe_mask
 from .rubric import Condition, ConditionGroup, Rubric, parse_rubric
 from .schema import case_id, is_submission
-from .score import DEFAULT_ACTION_STATUSES, json_contains, score_events
+from .score import DEFAULT_ACTION_STATUSES, is_authoritative, json_contains, score_events
 from .validate import validate
 
 _CATALOG_TARGETS = {
@@ -32,9 +35,9 @@ _CATALOG_TARGETS = {
 
 
 def _problem(code: str, message: str, criterion_id: str | None = None) -> dict[str, Any]:
-    entry: dict[str, Any] = {"code": code, "message": message}
+    entry: dict[str, Any] = {"code": code, "message": safe_mask(message)}
     if criterion_id is not None:
-        entry["criterionId"] = criterion_id
+        entry["criterionId"] = safe_mask(criterion_id)
     return entry
 
 
@@ -65,7 +68,7 @@ def _and_leaves(group: ConditionGroup) -> list[Condition]:
 
 
 def _short(value: Any) -> str:
-    text = repr(value)
+    text = safe_mask(repr(value))
     return text if len(text) <= 60 else text[:60] + "…"
 
 
@@ -153,19 +156,30 @@ def _check_and_group(group: ConditionGroup, criterion_id: str, problems: list[di
                 )
 
 
-def _walk_groups(node: Condition | ConditionGroup, criterion_id: str, problems: list[dict[str, Any]]) -> None:
+def _walk_groups(
+    node: Condition | ConditionGroup,
+    criterion_id: str,
+    problems: list[dict[str, Any]],
+    checked: set[int],
+) -> None:
     if not isinstance(node, ConditionGroup):
         return
-    if node.op == "and":
-        # Flattening already covers nested ``and`` groups; only descend into
-        # ``or`` branches so one contradiction is reported once.
+    if node.op == "and" and id(node) not in checked:
+        # Flattening covers this ``and`` group and every ``and`` nested inside
+        # it; mark them all so a contradiction is reported once, then keep
+        # descending to reach ``and`` groups hidden inside ``or`` branches.
         _check_and_group(node, criterion_id, problems)
-        for child in node.items:
-            if isinstance(child, ConditionGroup) and child.op == "or":
-                _walk_groups(child, criterion_id, problems)
-        return
+        stack: list[Condition | ConditionGroup] = [node]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, ConditionGroup) and item.op == "and":
+                checked.add(id(item))
+                for child in item.items:
+                    if isinstance(child, ConditionGroup) and child.op == "and":
+                        stack.append(child)
     for child in node.items:
-        _walk_groups(child, criterion_id, problems)
+        if isinstance(child, ConditionGroup):
+            _walk_groups(child, criterion_id, problems, checked)
 
 
 def _check_catalog_refs(rubric: Rubric, case: CaseSpec, problems: list[dict[str, Any]]) -> None:
@@ -212,7 +226,8 @@ def _check_reference(
     if errors:
         suffix = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
         problems.append(_problem("reference_invalid", f"reference run fails trace validation: {errors[0]}{suffix}"))
-    case_events = [event for event in events if isinstance(event, dict) and case_id(event) == rubric.case_id]
+    authoritative = [event for event in events if isinstance(event, dict) and is_authoritative(event)]
+    case_events = [event for event in authoritative if case_id(event) == rubric.case_id]
     if not any(is_submission(event) for event in case_events):
         problems.append(
             _problem(
@@ -234,13 +249,24 @@ def _check_reference(
                     )
                 )
             elif entry["met"] is None:
-                warnings.append(
-                    _problem(
-                        "reference_judge_unverified",
-                        f"criterion {entry['id']!r} depends on an LLM judge; reachability was not proven by lint",
-                        entry["id"],
+                blocked = any(item.get("errorCode") == "target_text_too_long" for item in entry.get("evidence", []))
+                if blocked:
+                    problems.append(
+                        _problem(
+                            "reference_judge_blocked",
+                            f"criterion {entry['id']!r} has an llm_judge condition that can never be evaluated "
+                            "(the target text is too long for a judge)",
+                            entry["id"],
+                        )
                     )
-                )
+                else:
+                    warnings.append(
+                        _problem(
+                            "reference_judge_unverified",
+                            f"criterion {entry['id']!r} depends on an LLM judge; reachability was not proven by lint",
+                            entry["id"],
+                        )
+                    )
         return
     for entry in result["criteria"]:
         if entry["met"] is not True:
@@ -281,8 +307,8 @@ def lint_document(
         return report
     raw_hash = document.get("hash") if isinstance(document, dict) else None
     report.update(
-        rubricId=rubric.rubric_id,
-        caseId=rubric.case_id,
+        rubricId=safe_mask(rubric.rubric_id),
+        caseId=safe_mask(rubric.case_id),
         version=rubric.version,
         hash=rubric.hash,
         storedHash=raw_hash if isinstance(raw_hash, str) else None,
@@ -297,15 +323,7 @@ def lint_document(
             )
         )
     for criterion in rubric.criteria:
-        if criterion.weight == 0:
-            warnings.append(
-                _problem(
-                    "zero_weight",
-                    f"criterion {criterion.id!r} has weight 0 and does not affect the score",
-                    criterion.id,
-                )
-            )
-        _walk_groups(criterion.conditions, criterion.id, problems)
+        _walk_groups(criterion.conditions, criterion.id, problems, set())
     if case is not None:
         if rubric.case_id != case.case_id:
             problems.append(
@@ -325,6 +343,31 @@ def lint_document(
     return report
 
 
+def _read_stable(path: Path) -> tuple[Any, tuple[int, int, str]]:
+    """Read and parse the rubric file once, returning (document, identity + content digest)."""
+    try:
+        with path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            raw = handle.read()
+    except OSError:
+        raise
+    try:
+        document = parse_json(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise ValueError(f"invalid JSON in {path}: {error}") from error
+    return document, (info.st_dev, info.st_ino, hashlib.sha256(raw).hexdigest())
+
+
+def _file_state(path: Path) -> tuple[int, int, str] | None:
+    try:
+        with path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            raw = handle.read()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, hashlib.sha256(raw).hexdigest())
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog=f"{PROG} lint-rubric", description="Lint a rubric and optionally freeze it")
     parser.add_argument("rubric", type=Path)
@@ -332,13 +375,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference-run", type=Path, help="Trace JSONL that must satisfy every criterion")
     parser.add_argument("--freeze", action="store_true", help="Record frozen: true and the content hash when clean")
     args = parser.parse_args(argv)
-    document = load_json(args.rubric)
+    document, initial_state = _read_stable(args.rubric)
     case = load_case(args.case) if args.case is not None else None
     events = load_jsonl(args.reference_run) if args.reference_run is not None else None
     report = lint_document(document, case=case, reference_events=events)
     if args.freeze:
         written = False
         if report["ok"] and not report["frozen"] and isinstance(document, dict):
+            if _file_state(args.rubric) != initial_state:
+                raise ValueError("rubric file changed while linting; refusing to freeze")
             updated = dict(document)
             updated["frozen"] = True
             updated["hash"] = report["hash"]

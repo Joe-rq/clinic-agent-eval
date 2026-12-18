@@ -174,11 +174,11 @@ def ensure_distinct_output(output: Path | str, *sources: Path | str) -> None:
     resolved path otherwise.
     """
     for source in sources:
-        if _same_file(Path(output), Path(source)):
+        if same_file(Path(output), Path(source)):
             raise ValueError(f"--output must differ from the input file ({source})")
 
 
-def _same_file(left: Path, right: Path) -> bool:
+def same_file(left: Path, right: Path) -> bool:
     # ``dir/../x`` names x even when dir does not exist yet.
     left_norm = os.path.normpath(os.path.abspath(left))
     right_norm = os.path.normpath(os.path.abspath(right))

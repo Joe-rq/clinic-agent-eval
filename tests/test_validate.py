@@ -301,6 +301,31 @@ class ValidateCaseStructureTests(unittest.TestCase):
         self.assertIn("tests[0] has invalid status 'whatever'", joined)
         self.assertIn("diagnosis[0] has invalid certainty 'maybe'", joined)
 
+    def test_snapshot_item_types(self) -> None:
+        snapshot = chart(
+            prescriptions=[
+                {
+                    "medication": "med-alpha",
+                    "route": "口服",
+                    "dose": {},
+                    "doseUnit": "片",
+                    "frequency": "每日2次",
+                    "days": [],
+                    "quantity": None,
+                    "quantityUnit": "盒",
+                }
+            ],
+            diagnosis=[{"name": [], "certainty": "confirmed"}],
+            treatments=[{"name": "proc-alpha", "frequency": "单次", "total": True}],
+        )
+        errors, _ = validate([envelope("chart_snapshot", output=snapshot)])
+        joined = "\n".join(errors)
+        self.assertIn("prescriptions[0].dose must be a number or numeric string", joined)
+        self.assertIn("prescriptions[0].days must be an integer", joined)
+        self.assertIn("prescriptions[0].quantity must be a number", joined)
+        self.assertIn("diagnosis[0].name must be a string", joined)
+        self.assertIn("treatments[0].total must be a number", joined)
+
 
 class ValidatePrivacyTests(unittest.TestCase):
     SAMPLES = {
@@ -542,6 +567,18 @@ class ValidateWarningsTests(unittest.TestCase):
     def test_failed_event_without_error_code_warns(self) -> None:
         _, warnings = validate([envelope("chart_read", status="failed")])
         self.assertTrue(any("failed event missing errorCode" in warning for warning in warnings))
+
+    def test_event_source_field(self) -> None:
+        for source in ("server", "agent"):
+            errors, warnings = validate([envelope("chart_read", source=source)])
+            self.assertEqual((errors, warnings), ([], []))
+        errors, warnings = validate([envelope("chart_read", source="mirror")])
+        self.assertEqual(errors, [])
+        self.assertTrue(any("unknown event source 'mirror'" in warning for warning in warnings))
+        errors, _ = validate([envelope("chart_read", source="")])
+        self.assertTrue(any("source must be a non-empty string" in error for error in errors))
+        errors, _ = validate([envelope("chart_read", source=None)])
+        self.assertTrue(any("source must be a non-empty string" in error for error in errors))
 
 
 class ValidateCliTests(unittest.TestCase):

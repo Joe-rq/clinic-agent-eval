@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from .common import is_nonnegative_number
+from .common import is_nonnegative_number, is_number
 from .privacy import mask_text
 
 REQUIRED_EVENT_KEYS = frozenset(
@@ -163,6 +163,57 @@ def budget_exhausted(event: dict[str, Any]) -> bool:
     return isinstance(output, dict) and output.get("timeBudgetExhausted") is True
 
 
+def _is_plain_number(value: Any) -> bool:
+    return is_number(value)
+
+
+def _is_string(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _is_string_or_null(value: Any) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _is_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# What each snapshot list item field may hold, matching what the clinic archives.
+_CHART_ITEM_TYPES: dict[str, dict[str, tuple[str, Any]]] = {
+    "tests": {
+        "name": ("a string", _is_string),
+        "result": ("a string or null", _is_string_or_null),
+    },
+    "diagnosis": {
+        "name": ("a string", _is_string),
+    },
+    "prescriptions": {
+        "medication": ("a string", _is_string),
+        "route": ("a string", _is_string),
+        "dose": ("a number or numeric string", lambda value: _is_plain_number(value) or isinstance(value, str)),
+        "doseUnit": ("a string", _is_string),
+        "frequency": ("a string", _is_string),
+        "days": ("an integer", _is_integer),
+        "quantity": ("a number", _is_plain_number),
+        "quantityUnit": ("a string", _is_string),
+    },
+    "treatments": {
+        "name": ("a string", _is_string),
+        "frequency": ("a string", _is_string),
+        "total": ("a number", _is_plain_number),
+    },
+}
+
+
+def _invalid_item_types(chart: dict[str, Any], field: str, position: int, item: dict[str, Any]) -> list[str]:
+    problems: list[str] = []
+    for key, (expected, check) in _CHART_ITEM_TYPES.get(field, {}).items():
+        if key in item and not check(item[key]):
+            problems.append(f"{field}[{position}].{key} must be {expected}, not {_enum_text(item[key])}")
+    return problems
+
+
 def validate_chart(chart: Any) -> list[str]:
     """Return a list of problems with a chart snapshot (empty when valid)."""
     if not isinstance(chart, dict):
@@ -187,6 +238,7 @@ def validate_chart(chart: Any) -> list[str]:
             absent = sorted(key for key in LIST_ITEM_KEYS[field] if key not in item)
             if absent:
                 problems.append(f"{field}[{position}] is missing keys {absent}")
+            problems += _invalid_item_types(chart, field, position, item)
     problems += _invalid_enums(chart, "tests", "status", TEST_STATUSES)
     problems += _invalid_enums(chart, "diagnosis", "certainty", CERTAINTY_VALUES)
     problems += budget_problems(chart)

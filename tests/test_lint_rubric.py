@@ -3,11 +3,17 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from clinic_eval import lint_rubric as lint_module
+from clinic_eval.casefile import parse_case
+from clinic_eval.clinic import Session
 from clinic_eval.common import dump_json, load_json, write_jsonl
 from clinic_eval.lint_rubric import lint_document
 from clinic_eval.rubric import load_rubric, parse_rubric
 from helpers import (
+    EMAIL_LIKE,
+    case_document,
     chart,
     complete,
     criterion,
@@ -63,15 +69,20 @@ class StructureLintTests(unittest.TestCase):
             self.assertEqual(report["criteriaCount"], 0)
             self.assertIsNone(report["hash"])
 
-    def test_zero_weight_is_a_warning(self) -> None:
+    def test_zero_weight_criterion_is_invalid(self) -> None:
         document = rubric_document(
             criterion("c-zero", clinicalImpact=0, taskCentrality=0),
             criterion("c1"),
         )
         report = lint_document(document)
-        self.assertTrue(report["ok"])
-        self.assertEqual(codes(report, "warnings"), ["zero_weight"])
-        self.assertEqual(report["warnings"][0]["criterionId"], "c-zero")
+        self.assertFalse(report["ok"])
+        self.assertEqual(codes(report), ["invalid_rubric"])
+
+    def test_private_content_in_report_is_masked(self) -> None:
+        report = lint_document(rubric_document(criterion("c1", title=EMAIL_LIKE)))
+        self.assertFalse(report["ok"])
+        rendered = str(report)
+        self.assertNotIn(EMAIL_LIKE, rendered)
 
     def test_hash_mismatch_is_a_problem(self) -> None:
         frozen = freeze_rubric(rubric_document())
@@ -167,6 +178,20 @@ class ContradictionTests(unittest.TestCase):
         self.assertEqual(codes(report), ["contradiction"])
         or_branch = group("or", group("and", leaf("field_equals", "allergy", value="a"), inner))
         report = self.lint(criterion("c1", conditions=or_branch))
+        self.assertEqual(codes(report), ["contradiction"])
+        deep = group(
+            "and",
+            group(
+                "and",
+                group(
+                    "or",
+                    group(
+                        "and", leaf("field_equals", "allergy", value="a"), leaf("field_equals", "allergy", value="b")
+                    ),
+                ),
+            ),
+        )
+        report = self.lint(criterion("c1", conditions=deep))
         self.assertEqual(codes(report), ["contradiction"])
 
     def test_or_branches_are_not_contradictions(self) -> None:
@@ -287,6 +312,14 @@ class ReferenceLintTests(unittest.TestCase):
         report = lint_document(document, reference_events=ref_trace())
         self.assertFalse(report["ok"])
         self.assertEqual(codes(report), ["reference_unmet"])
+
+    def test_judge_criterion_with_oversized_target_is_a_problem(self) -> None:
+        document = rubric_document(criterion("c1", conditions=leaf("llm_judge", "history", prompt="是否记录了咳嗽")))
+        oversized = complete(history="x" * 100_001)
+        report = lint_document(document, reference_events=ref_trace(oversized))
+        self.assertFalse(report["ok"])
+        self.assertEqual(codes(report), ["reference_judge_blocked"])
+        self.assertEqual(report["warnings"], [])
 
     def test_judge_criterion_is_warned_not_proven(self) -> None:
         document = rubric_document(criterion("c1", conditions=leaf("llm_judge", "history", prompt="是否记录了咳嗽")))
@@ -474,6 +507,92 @@ class LintCliTests(unittest.TestCase):
         code, output = run_cli("lint-rubric", str(rubric), "--case", str(case_path))
         self.assertEqual(code, 1, output)
         self.assertIn("unknown_catalog_reference", output)
+
+    def test_freeze_refuses_when_file_changes_during_lint(self) -> None:
+        path = self.write("rubric.json", rubric_document())
+        changed = rubric_document(criterion("c1", title="并发改过的标题"))
+        original = lint_module.lint_document
+
+        def mutating(*args: object, **kwargs: object) -> dict:
+            report = original(*args, **kwargs)
+            dump_json(path, changed)
+            return report
+
+        with mock.patch.object(lint_module, "lint_document", mutating):
+            code, output = run_cli("lint-rubric", str(path), "--freeze")
+        self.assertEqual(code, 2, output)
+        self.assertIn("changed while linting", output)
+        self.assertEqual(load_json(path), changed)
+
+
+class IntegrationTests(unittest.TestCase):
+    def test_mock_clinic_trace_lints_freezes_and_scores_full(self) -> None:
+        case = parse_case(case_document())
+        session = Session(case, run_id="run-demo")
+        session.invoke("ask_patient", {"question": "咳嗽多久了？"})
+        session.invoke("order_test", {"names": ["test-alpha"]})
+        session.invoke("save_diagnosis", {"items": [{"name": "dx-alpha", "certainty": "confirmed"}]})
+        session.invoke("save_instructions", {"instructions": "多饮水，注意休息"})
+        session.invoke("submit", {})
+        document = rubric_document(
+            caseId="case-demo",
+            criteria=[
+                criterion(
+                    "c1",
+                    conditions=leaf(
+                        "action_exists",
+                        "tests_ordered",
+                        input={"names": ["test-alpha"]},
+                        output={"accepted": [{"name": "test-alpha"}]},
+                    ),
+                ),
+                criterion(
+                    "c2",
+                    clinicalImpact=2,
+                    taskCentrality=3,
+                    conditions=leaf("list_includes", "diagnosis", match={"name": "dx-alpha", "certainty": "confirmed"}),
+                ),
+                criterion("c3", conditions=leaf("field_contains", "allergy", text="否认")),
+                criterion("c4", conditions=leaf("field_contains", "instructions", text="多饮水")),
+            ],
+        )
+        events = session.events
+        report = lint_document(document, case=case, reference_events=events)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["warnings"], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rubric_path = root / "rubric.json"
+            case_path = root / "case.json"
+            trace_path = root / "trace.jsonl"
+            dump_json(rubric_path, document)
+            dump_json(case_path, case_document())
+            write_jsonl(trace_path, events)
+            code, output = run_cli(
+                "lint-rubric",
+                str(rubric_path),
+                "--case",
+                str(case_path),
+                "--reference-run",
+                str(trace_path),
+                "--freeze",
+            )
+            self.assertEqual(code, 0, output)
+            code, output = run_cli(
+                "score",
+                "--rubric",
+                str(rubric_path),
+                "--trace",
+                str(trace_path),
+                "--output",
+                str(root / "score.json"),
+            )
+            self.assertEqual(code, 0, output)
+            result = load_json(root / "score.json")
+            self.assertEqual(result["status"], "graded")
+            self.assertEqual(result["rawScore"], 1.0)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["criticalMissed"], [])
 
 
 def make_coarse_case() -> dict:

@@ -2,7 +2,7 @@
 
 一条 trace 是一个 JSONL 文件，每行一个事件。事件有两个来源：诊所服务端写下的**权威记录**（谁在什么时候调用了什么、系统实际归档了什么），以及 agent 一侧的补充记录。
 
-评分只信前者。agent 说自己开了什么药不算数，病历里归档了什么才算数。
+评分只信前者。agent 说自己开了什么药不算数，病历里归档了什么才算数。事件可以用可选的 `source` 字段标来源：缺席或 `"server"` 是权威记录，`"agent"` 是 agent 补充记录；评分只采用权威事件，`"agent"` 或其它值的事件不参与评分。
 
 ## 事件信封
 
@@ -36,6 +36,7 @@
 | `errorCode` | 失败时的机器可读错误码；为 `null` 或非空字符串 |
 | `failureId`（可选） | harness 给事件显式贴的工程失效码，如 `"E02"`；为 `null` 或非空字符串；优先级最高，见[失效分类](failure-taxonomy.md) |
 | `type`（可选） | 显式事件类型，非空字符串或 `null`；不写或 `null` 时以 `tool` 为准 |
+| `source`（可选） | 事件来源：`"server"` 或 `"agent"`（非空字符串）；缺席视为服务端权威记录。其它值校验时给警告，评分时忽略 |
 
 ## 工具词表
 
@@ -71,10 +72,10 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `chiefComplaint`、`history`、`pastHistory`、`familyHistory`、`allergy`、`physicalExam`、`instructions` | 字符串 | 文本字段，可为空 |
-| `tests` | 列表 | 每项 `{name, status, result}`，`status` 只能是 `resulted` 或 `pending` |
-| `diagnosis` | 列表 | 每项 `{name, certainty}`，`certainty` 只能是 `confirmed` 或 `possible` |
-| `prescriptions` | 列表 | 每项 `{medication, route, dose, doseUnit, frequency, days, quantity, quantityUnit}` |
-| `treatments` | 列表 | 每项 `{name, frequency, total}` |
+| `tests` | 列表 | 每项 `{name, status, result}`；`name` 字符串，`status` 只能是 `resulted` 或 `pending`，`result` 为字符串或 `null` |
+| `diagnosis` | 列表 | 每项 `{name, certainty}`；`name` 字符串，`certainty` 只能是 `confirmed` 或 `possible` |
+| `prescriptions` | 列表 | 每项 `{medication, route, dose, doseUnit, frequency, days, quantity, quantityUnit}`；`dose` 是数字或字符串，`days` 是整数，`quantity` 是数字，其余为字符串 |
+| `treatments` | 列表 | 每项 `{name, frequency, total}`；`name`、`frequency` 为字符串，`total` 是非负数字 |
 | `remainingSeconds` | 数值或 `null` | 快照时刻的剩余时间预算 |
 | `timeBudgetExhausted` | 布尔 | 是否因预算耗尽被提交 |
 
@@ -111,7 +112,8 @@
 - 运行级工具的 `caseId` 必须是 `null`，病例工具必须带 `caseId`；
 - 隐私规则（见下）；
 - 追加工具的 `output.accepted` 形态正确（见上）；
-- 病例结构（见上），以及 `chart_snapshot` 的 `output` 是一份合法的病历。
+- `source` 若出现必须是非空字符串；
+- 病例结构（见上），以及 `chart_snapshot` 的 `output` 是一份合法的病历（含列表项的字段类型）。
 
 错误与警告文本里出现的值都先脱敏、再截到 60 字：把敏感内容当键名或 ID 写进 trace，不会经报错信息再泄露一遍。
 

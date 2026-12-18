@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .common import load_json
+from .privacy import document_private_problem
 from .schema import (
     ANYWHERE_TOOLS,
     CASE_TOOLS,
@@ -124,6 +125,8 @@ class Rubric:
     criteria: tuple[Criterion, ...]
     frozen: bool
     hash: str
+    stored_hash: str | None = None
+    verified: bool = False
 
 
 def criterion_weight(clinical_impact: int, task_centrality: int) -> int:
@@ -236,8 +239,12 @@ def _parse_text_leaf(kind: str, target: str, params: Any, where: str) -> Conditi
         checked = _params(params, f"{where}.params", frozenset({"pattern", "flags"}), frozenset({"pattern"}))
         pattern = _string(checked["pattern"], f"{where}.params.pattern", limit=_MAX_PATTERN)
         flag_text = checked.get("flags", "")
-        if not isinstance(flag_text, str) or any(ch not in "ims" for ch in flag_text):
-            raise _fail(f"{where}.params.flags", "must be a string of the flags i, m, s")
+        if (
+            not isinstance(flag_text, str)
+            or any(ch not in "ims" for ch in flag_text)
+            or len(set(flag_text)) != len(flag_text)
+        ):
+            raise _fail(f"{where}.params.flags", "must be a string of distinct flags i, m, s")
         flags = 0
         for letter, value in (("i", re.IGNORECASE), ("m", re.MULTILINE), ("s", re.DOTALL)):
             if letter in flag_text:
@@ -293,6 +300,8 @@ def _parse_action_leaf(kind: str, target: str, params: Any, where: str) -> Condi
             for position, item in enumerate(status):
                 if not isinstance(item, str) or item not in VALID_STATUS:
                     raise _fail(f"{where}.params.status[{position}]", "must be a known event status")
+            if len(set(status)) != len(status):
+                raise _fail(f"{where}.params.status", "must not repeat a status")
             normalized["status"] = list(status)
         else:
             raise _fail(f"{where}.params.status", "must be a status string or a non-empty list of them")
@@ -375,6 +384,8 @@ def _parse_criterion(value: Any, where: str, leaf_count: list[int]) -> Criterion
     if category not in CATEGORIES:
         raise _fail(f"{where}.category", f"must be one of {', '.join(CATEGORIES)}")
     weight = criterion_weight(impact, centrality)
+    if weight == 0:
+        raise _fail(where, "weight must be positive (clinicalImpact + taskCentrality)")
     if "weight" in value:
         given = value["weight"]
         if isinstance(given, bool) or not isinstance(given, int) or given != weight:
@@ -430,6 +441,9 @@ def parse_rubric(document: Any, *, verify_hash: bool = True, require_frozen: boo
     """
     if not isinstance(document, dict):
         raise _fail("rubric", "must be an object")
+    problem = document_private_problem(document, "rubric")
+    if problem is not None:
+        raise ValueError(problem)
     unknown = sorted(set(document) - RUBRIC_KEYS)
     if unknown:
         raise _fail("rubric", f"unknown keys {unknown}")
@@ -470,7 +484,9 @@ def parse_rubric(document: Any, *, verify_hash: bool = True, require_frozen: boo
         raise _fail("hash", "does not match the rubric content; a frozen rubric was edited or the hash is stale")
     if require_frozen and not raw_frozen:
         raise _fail("frozen", "rubric is not frozen; run lint-rubric --freeze after linting")
-    return Rubric(rubric_id, case_id, version, rubric.criteria, raw_frozen, computed)
+    stored_hash = raw_hash if isinstance(raw_hash, str) else None
+    verified = raw_hash is not None and raw_hash == computed
+    return Rubric(rubric_id, case_id, version, rubric.criteria, raw_frozen, computed, stored_hash, verified)
 
 
 def load_rubric(path: Path | str, *, verify_hash: bool = True, require_frozen: bool = False) -> Rubric:

@@ -103,7 +103,7 @@ def _list_change(before: Any, after: Any) -> str:
     removed = sorted(set(before) - set(after))
     if not added and not removed:
         return "—"
-    parts = [f"+{item}" for item in added] + [f"-{item}" for item in removed]
+    parts = [f"+{fmt(item)}" for item in added] + [f"-{fmt(item)}" for item in removed]
     return " ".join(parts)
 
 

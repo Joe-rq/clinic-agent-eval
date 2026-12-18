@@ -9,7 +9,7 @@ from clinic_eval.rubric import (
     criterion_weight,
     parse_rubric,
 )
-from helpers import criterion, group, leaf, rubric_document
+from helpers import EMAIL_LIKE, PERSONAL_PATH_LIKE, criterion, group, leaf, rubric_document
 
 
 class RubricParseTests(unittest.TestCase):
@@ -120,6 +120,20 @@ class RubricParseTests(unittest.TestCase):
         zero = criterion("c1", clinicalImpact=0, taskCentrality=0)
         with self.assertRaises(ValueError):
             parse_rubric(rubric_document(zero))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(zero, criterion("c2")))
+
+    def test_rubric_rejects_private_content(self) -> None:
+        rejects = [
+            rubric_document(criterion("c1", title=EMAIL_LIKE)),
+            rubric_document(criterion("c1", conditions=leaf("field_equals", "history", value=EMAIL_LIKE))),
+            rubric_document(criterion("c1", conditions=leaf("field_contains", "history", text=PERSONAL_PATH_LIKE))),
+            rubric_document({EMAIL_LIKE: 1}),
+            rubric_document(rubricId=EMAIL_LIKE),
+        ]
+        for document in rejects:
+            with self.assertRaises(ValueError, msg=document):
+                parse_rubric(document)
 
     def test_criteria_count_limit(self) -> None:
         entries = [criterion(f"c{index}") for index in range(201)]
@@ -167,6 +181,14 @@ class RubricParseTests(unittest.TestCase):
             parse_rubric(
                 rubric_document(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="x", flags="g")))
             )
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="x", flags="ii")))
+            )
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="x", flags="imss")))
+            )
         parsed = parse_rubric(
             rubric_document(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="x", flags="im")))
         )
@@ -206,6 +228,12 @@ class RubricParseTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             parse_rubric(rubric_document(criterion("c1", conditions=leaf("action_exists", "tests_ordered", status=[]))))
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(
+                    criterion("c1", conditions=leaf("action_exists", "tests_ordered", status=["success", "success"]))
+                )
+            )
         with self.assertRaises(ValueError):
             parse_rubric(
                 rubric_document(
@@ -275,12 +303,20 @@ class RubricHashTests(unittest.TestCase):
         frozen = {**document, "frozen": True, "hash": rubric.hash}
         parsed = parse_rubric(frozen, require_frozen=True)
         self.assertTrue(parsed.frozen)
+        self.assertTrue(parsed.verified)
+        self.assertEqual(parsed.stored_hash, rubric.hash)
         self.assertEqual(parsed.hash, rubric.hash)
+        self.assertFalse(rubric.verified)
+        self.assertIsNone(rubric.stored_hash)
         tampered = {**frozen, "criteria": [criterion("c1", title="改过的标题")]}
         with self.assertRaises(ValueError):
             parse_rubric(tampered)
         unchecked = parse_rubric(tampered, verify_hash=False)
         self.assertNotEqual(unchecked.hash, rubric.hash)
+        self.assertFalse(unchecked.verified)
+        self.assertEqual(unchecked.stored_hash, rubric.hash)
+        matching_unchecked = parse_rubric(frozen, verify_hash=False)
+        self.assertTrue(matching_unchecked.verified)
         with self.assertRaises(ValueError):
             parse_rubric(document, require_frozen=True)
         with self.assertRaises(ValueError):

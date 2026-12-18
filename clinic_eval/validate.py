@@ -150,6 +150,12 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
         error_code = event.get("errorCode")
         if error_code is not None and (not isinstance(error_code, str) or not error_code.strip()):
             errors.append(f"{prefix}: errorCode must be null or a non-empty string")
+        if "source" in event:
+            source = event.get("source")
+            if not isinstance(source, str) or not source.strip():
+                errors.append(f"{prefix}: source must be a non-empty string")
+            elif source not in ("server", "agent"):
+                warnings.append(f"{prefix}: unknown event source {_shown(source)!r}")
 
         if tool not in KNOWN_TOOLS:
             warnings.append(f"{prefix}: unknown tool {_shown(tool)!r}")

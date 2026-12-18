@@ -117,6 +117,28 @@ class ScoreCompareTests(unittest.TestCase):
         self.assertIn("## 警告", markdown)
         self.assertIn("c3", markdown)
 
+    def test_critical_missed_changes_are_escaped(self) -> None:
+        identifier = "x|y\n## NEW"
+        rubric = frozen(
+            criterion(
+                identifier,
+                clinicalImpact=3,
+                taskCentrality=0,
+                category="safety",
+                conditions=leaf("field_equals", "allergy", value="key"),
+            )
+        )
+        baseline = score_events(rubric, trace(complete(allergy="key")))
+        current = score_events(rubric, trace(complete()))
+        self.assertTrue(baseline["passed"])
+        self.assertFalse(current["passed"])
+        kind, markdown, comparable, warnings = compare_documents(baseline, current)
+        self.assertEqual(kind, "score")
+        self.assertTrue(comparable)
+        self.assertEqual(warnings, [])
+        self.assertNotIn("\n## NEW", markdown)
+        self.assertIn("x\\|y<br>## NEW", markdown)
+
     def test_case_mismatch_warns(self) -> None:
         other_rubric = frozen(caseId="case-2")
         other = score_events(
@@ -135,6 +157,14 @@ class ScoreCompareTests(unittest.TestCase):
         self.assertEqual(kind, "score")
         self.assertFalse(comparable)
         self.assertTrue(any("病例不同" in text for text in warnings))
+
+    def test_inconsistent_score_result_is_rejected(self) -> None:
+        broken = json.loads(json.dumps(self.current))
+        broken["rawScore"] = 0.0
+        broken["passed"] = False
+        broken["criticalMissed"] = ["ghost"]
+        with self.assertRaises(ValueError):
+            compare_documents(broken, self.current)
 
     def test_malformed_or_mixed_documents_raise(self) -> None:
         broken = json.loads(json.dumps(self.current))
@@ -188,6 +218,28 @@ class SummaryCompareTests(unittest.TestCase):
             compare_documents(self.baseline, broken)
         with self.assertRaises(ValueError):
             compare_documents({"eventCount": 1}, self.baseline)
+
+    def test_impossible_schema_completeness_is_rejected(self) -> None:
+        good = self.baseline
+        mutations = [
+            {**good, "schemaCompleteness": {"completeEvents": 4}},
+            {**good, "schemaCompleteness": {"completeEvents": 5, "completeness": 1.0, "zeroDurationRate": 0.0}},
+            {**good, "schemaCompleteness": {"completeEvents": 4, "completeness": 0.5, "zeroDurationRate": 0.0}},
+            {**good, "schemaCompleteness": {"completeEvents": -1, "completeness": 1.0, "zeroDurationRate": 0.0}},
+        ]
+        for broken in mutations:
+            with self.assertRaises(ValueError, msg=broken):
+                compare_documents(good, broken)
+        empty = summarize([])
+        with self.assertRaises(ValueError):
+            compare_documents(
+                empty,
+                {
+                    **empty,
+                    "schemaCompleteness": {"completeEvents": 0, "completeness": 0.0, "zeroDurationRate": 0.0},
+                },
+            )
+        compare_documents(empty, empty)
 
 
 class CompareCliTests(unittest.TestCase):
