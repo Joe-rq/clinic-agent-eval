@@ -33,14 +33,24 @@ from .schema import (
 
 GAP_SECONDS = 60
 MAX_TEXT = 200
+MAX_ITEMS = 50
 
 
 def _clip(value: Any) -> Any:
-    """Shorten a long string so one huge field cannot bloat the summary."""
-    if isinstance(value, str) and len(value) > MAX_TEXT:
-        return value[:MAX_TEXT] + "…"
+    """Shorten strings and cap containers so one huge value cannot bloat the summary."""
+    if isinstance(value, str):
+        return value[:MAX_TEXT] + "…" if len(value) > MAX_TEXT else value
     if isinstance(value, list):
-        return [_clip(item) for item in value]
+        clipped = [_clip(item) for item in value[:MAX_ITEMS]]
+        if len(value) > MAX_ITEMS:
+            clipped.append(f"… {len(value) - MAX_ITEMS} more")
+        return clipped
+    if isinstance(value, dict):
+        items = list(value.items())
+        clipped = {(_clip(key) if isinstance(key, str) else str(key)): _clip(item) for key, item in items[:MAX_ITEMS]}
+        if len(items) > MAX_ITEMS:
+            clipped["…"] = f"{len(items) - MAX_ITEMS} more"
+        return clipped
     return value
 
 
@@ -393,9 +403,7 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
 
         if tool == "question_asked":
             question = _block(event, "input").get("question", "")
-            record["questions"].append(
-                {"ts": event.get("ts"), "question": _clip(question) if isinstance(question, str) else question}
-            )
+            record["questions"].append({"ts": event.get("ts"), "question": _clip(question)})
         # The snapshot is the evidence for the submission that follows it; one
         # written after the submission cannot repair a submission that lacked it.
         if record["_snapshot"] is None and not record["submitted"]:

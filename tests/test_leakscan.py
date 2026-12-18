@@ -110,6 +110,13 @@ class BuiltinRuleTests(unittest.TestCase):
                 self.assertNotIn("someone", json.dumps(hits, ensure_ascii=False))
                 self.assertNotIn("李明", json.dumps(hits, ensure_ascii=False))
 
+    def test_a_home_path_with_spaces_is_masked_whole(self) -> None:
+        hits = scan_text("see /Users/" + "Jane Doe/secret.txt now")
+        self.assertTrue(any(hit["rule"] == "personal_path" for hit in hits), hits)
+        dumped = json.dumps(hits, ensure_ascii=False)
+        self.assertNotIn("Jane", dumped)
+        self.assertNotIn("secret", dumped)
+
     def test_clean_text_has_no_hits(self) -> None:
         self.assertEqual(scan_text("plain text\nwith 12345 numbers\nand /etc/hosts\n"), [])
 
@@ -247,6 +254,30 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(
             [(hit["path"], hit["rule"], hit["line"]) for hit in result["hits"]], [("[email]", "email", None)]
         )
+
+    def test_a_worktree_git_file_at_the_root_is_not_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            (root / ".git").write_text("gitdir: " + "/Users/" + "alice/repo/.git/worktrees/x\n", encoding="utf-8")
+            (root / "a.txt").write_text("plain\n", encoding="utf-8")
+            result = scan_tree(root, rules_in(Path(tmp)))
+        self.assertEqual((result["hits"], result["notScanned"]), ([], []))
+
+    def test_a_bom_does_not_hide_the_first_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), "re:^secret-word$\n")
+            hits = scan_text("\ufeff" + SECRET + "\n", rules)
+            self.assertEqual([(hit["rule"], hit["line"]) for hit in hits], [("rule-1", 1)])
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            (root / "bom.txt").write_bytes(b"\xef\xbb\xbf" + (SECRET + "\n").encode())
+            result = scan_tree(root, rules)
+            self.assertEqual([(hit["path"], hit["rule"]) for hit in result["hits"]], [("bom.txt", "rule-1")])
+
+    def test_a_rule_named_like_its_placeholder_does_not_loop(self) -> None:
+        hits = scan_text("a rule here", [Rule("rule-1", re.compile("rule"))])
+        self.assertEqual([(hit["rule"], hit["excerpt"]) for hit in hits], [("rule-1", "a [rule-1] here")])
 
     def test_a_nested_repository_is_reported_not_walked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,6 +452,19 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(clone.returncode, 0, clone.stderr)
             with self.assertRaisesRegex(ValueError, "shallow clone"):
                 scan_history(shallow, rules)
+
+    def test_a_renamed_file_is_scanned_by_its_new_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), "re:^secret\\.txt$\n")
+            root = Path(tmp) / "repo"
+            init_repo(root)
+            (root / "old.txt").write_text("x\n", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-q", "-m", "add old")
+            git(root, "mv", "old.txt", "secret.txt")
+            git(root, "commit", "-q", "-m", "rename")
+            history = scan_history(root, rules)
+        self.assertTrue(any(hit["line"] is None and hit["rule"] == "rule-1" for hit in history["hits"]))
 
     def test_git_config_cannot_hide_the_root_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

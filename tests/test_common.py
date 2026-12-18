@@ -130,7 +130,7 @@ class JsonlTests(unittest.TestCase):
 
     def test_float_literals_must_round_trip(self) -> None:
         self.assertEqual(load_jsonl(self.write('{"x": 0.1, "y": 1e-5}\n'))[0], {"x": 0.1, "y": 1e-5})
-        for bad in ("9007199254740993.0", "1e-999", "0.10000000000000000555"):
+        for bad in ("9007199254740993.0", "1e-999", "0.10000000000000000555", "1e-99999999999999999999"):
             with self.subTest(literal=bad), self.assertRaisesRegex(ValueError, "cannot be represented exactly"):
                 load_jsonl(self.write('{"x": ' + bad + "}\n"))
 
@@ -189,6 +189,14 @@ class WriteTests(unittest.TestCase):
             write_text(alias, "new")
             self.assertTrue(alias.is_symlink())
             self.assertEqual(original.read_text(encoding="utf-8"), "new")
+
+    def test_a_dangling_symlink_is_written_through_too(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target, alias = Path(tmp) / "target.txt", Path(tmp) / "alias.txt"
+            os.symlink(target, alias)
+            write_text(alias, "new")
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), "new")
 
     def test_a_file_with_more_than_one_hard_link_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

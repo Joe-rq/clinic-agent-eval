@@ -86,6 +86,9 @@ _GIT_OFFLINE = {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIO
 # Configuration passed through the environment could change what ``git log``
 # shows (``log.showRoot=false`` hides the root commit, say).
 _GIT_CONFIG_ENV = frozenset({"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"})
+# Git translates its own messages; the diff parser knows the English wording
+# for binary files, and must keep seeing it whatever the caller's locale is.
+_GIT_LOCALE = {"LC_ALL": "C", "LANG": "C", "LC_MESSAGES": "C"}
 
 
 def _clean_environment() -> dict[str, str]:
@@ -146,11 +149,17 @@ def _mask_spans(text: str, all_rules: list[Rule]) -> tuple[str, int | None]:
     is masked in the next pass. Also returns where the first match started.
     """
     first: int | None = None
-    for _ in range(MAX_MASK_PASSES):
+    core = [rule for rule in all_rules if rule in BUILTIN_RULES]
+    for pass_number in range(MAX_MASK_PASSES):
+        # The first pass applies every rule to the original text. Later passes
+        # re-check only the built-in rules: a replacement can expose a new
+        # match (an email glued to a path), while a denylist rule must never
+        # match the placeholders it produced itself (a rule for ``rule`` would).
+        active = all_rules if pass_number == 0 else core
         matches = sorted(
             (
                 (match.start(), match.end(), rule.name)
-                for rule in all_rules
+                for rule in active
                 for match in rule.pattern.finditer(text)
                 if match.end() > match.start()
             ),
@@ -210,6 +219,8 @@ def scan_text(text: str, rules: list[Rule] | None = None, **origin: object) -> l
     """Return one hit per (rule, line), applying the built-in rules and ``rules``."""
     all_rules = [*BUILTIN_RULES, *(rules or [])]
     hits: list[dict[str, object]] = []
+    if text.startswith("\ufeff"):
+        text = text[1:]
     # Only "\n" ends a line. splitlines() would also split on form feeds and
     # other exotic separators, and the numbers would not match an editor's.
     for number, line in enumerate(text.split("\n"), start=1):
@@ -257,8 +268,10 @@ def iter_files(
                 kept.append(name)
         subdirs[:] = kept
         for name in filenames:
-            if name == ".git" and Path(directory) != root:
-                note("nested repository", Path(directory, name))
+            if name == ".git":
+                # git's own: a directory in a normal clone, a file in a worktree
+                if Path(directory) != root:
+                    note("nested repository", Path(directory, name))
             else:
                 found.append(Path(directory, name))
     return iter(sorted(found))
@@ -309,7 +322,7 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
             not_scanned.append({"path": relative, "reason": "binary"})
         else:
             try:
-                text = data.decode("utf-8")
+                text = data.decode("utf-8-sig")
             except UnicodeDecodeError:
                 not_scanned.append({"path": relative, "reason": "undecodable"})
             else:
@@ -374,6 +387,7 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     """
     environment = _clean_environment()
     environment.update(_GIT_OFFLINE)
+    environment.update(_GIT_LOCALE)
     all_rules = [*BUILTIN_RULES, *(rules or [])]
     probe = subprocess.run(
         _git_command(root, "rev-parse", "--is-shallow-repository"),
@@ -391,12 +405,12 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     def decode(raw: bytes) -> str:
         raw = raw.rstrip(b"\n")
         try:
-            return raw.decode("utf-8").rstrip("\r")
+            return raw.decode("utf-8-sig").rstrip("\r")
         except UnicodeDecodeError:
             if commit not in undecodable:
                 undecodable.add(commit)
                 not_scanned.append({"commit": commit, "path": None, "reason": "undecodable"})
-            return raw.decode("utf-8", "replace").rstrip("\r")
+            return raw.decode("utf-8", "replace").lstrip("\ufeff").rstrip("\r")
 
     # Pass 1: every line of every commit message.
     messages = _git_command(root, "log", "--all", "--no-color", "--no-show-signature", "--format=\x01%H%n%B")
@@ -465,6 +479,11 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
             removed = added = (None, 0)
         elif in_diff and line.startswith("--- "):
             removed = (_side(line), removed[1])
+            continue
+        elif in_diff and line.startswith(("rename to ", "copy to ", "rename from ", "copy from ")):
+            # A pure rename or copy has no ---/+++ lines; the bare name is the path.
+            name = line.split(" ", 2)[2]
+            hits += _hits(name, all_rules, commit=commit, path=name, line=None)
             continue
         elif in_diff and line.startswith("+++ "):
             added = (_side(line), added[1])

@@ -15,6 +15,9 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(fmt("a\rb"), "ab")
         self.assertEqual(fmt(["x"]), '["x"]')
 
+    def test_a_backslash_before_a_pipe_stays_inside_the_cell(self) -> None:
+        self.assertEqual(fmt("a\\|b"), "a\\\\\\|b")
+
     def test_format_duration(self) -> None:
         self.assertEqual(format_duration(None), "—")
         self.assertEqual(format_duration(True), "—")

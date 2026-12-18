@@ -510,6 +510,18 @@ class PlanStateMismatchTests(unittest.TestCase):
         )[0]
         self.assertEqual(mismatch["field"], "dose")
 
+    def test_dict_values_are_clipped_too(self) -> None:
+        events = case_with(
+            complete(prescriptions=[prescription(dose={"note": "x" * 1000})]),
+            issued(prescription(dose={"note": "y"})),
+        )
+        mismatch = summarize(events)["cases"]["case-1"]["planStateMismatches"][0]
+        self.assertEqual(mismatch["field"], "dose")
+        self.assertEqual(len(mismatch["actual"]["note"]), 201)
+        questions = summarize([envelope("question_asked", action="q-1", input={"question": {"note": "x" * 1000}})])
+        question = questions["cases"]["case-1"]["questions"][0]["question"]
+        self.assertEqual(len(question["note"]), 201)
+
     def test_long_values_are_clipped(self) -> None:
         mismatch = plan_state_mismatches(
             [issued(prescription(frequency="频" * 5000))], complete(prescriptions=[prescription()])

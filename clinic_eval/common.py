@@ -11,7 +11,7 @@ import sys
 import tempfile
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +112,7 @@ def write_text(path: Path | str, text: str) -> Path:
     leave the old content under the others.
     """
     target = Path(path)
-    if target.is_symlink() and target.resolve().exists():
+    if target.is_symlink():
         target = target.resolve()
     data = text.encode("utf-8", errors="backslashreplace")
     if target.exists() and target.stat().st_nlink > 1:
@@ -214,8 +214,14 @@ def _finite_float(text: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{text} is out of range for a float")
     # A float keeps about 15-17 significant digits. A literal that does not
-    # survive the round trip would be silently changed by any rewrite.
-    if Decimal(text) != Decimal(repr(value)):
+    # survive the round trip would be silently changed by any rewrite. An
+    # exponent too large for Decimal to read at all (``1e-99999999999999999999``)
+    # underflows to 0.0, and is no more exact than any other lost digit.
+    try:
+        exact = Decimal(text)
+    except InvalidOperation as error:
+        raise ValueError(f"{text} cannot be represented exactly as a float") from error
+    if exact != Decimal(repr(value)):
         raise ValueError(f"{text} cannot be represented exactly as a float")
     return value
 

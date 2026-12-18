@@ -26,7 +26,9 @@ def fmt(value: Any) -> str:
         return "—"
     if isinstance(value, (list, dict)):
         value = json.dumps(value, ensure_ascii=False)
-    text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    # Backslashes first: otherwise a literal ``\|`` would let the ``|`` split the cell.
+    text = str(value).replace("\\", "\\\\")
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = text.replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
     return text.replace("](", "]\\(")
 

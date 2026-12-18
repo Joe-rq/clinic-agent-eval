@@ -23,8 +23,8 @@ TOKEN = re.compile(
     re.IGNORECASE,
 )
 
-_PEM_BEGIN = r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-_PEM_END = r"-----END [A-Z ]*PRIVATE KEY-----"
+_PEM_BEGIN = r"-----BEGIN (?:[A-Z ]*PRIVATE KEY(?: BLOCK)?)-----"
+_PEM_END = r"-----END (?:[A-Z ]*PRIVATE KEY(?: BLOCK)?)-----"
 # The whole block, so that redaction removes the key material and not just its header.
 PRIVATE_KEY_BLOCK = re.compile(rf"{_PEM_BEGIN}.*?(?:{_PEM_END}|\Z)", re.DOTALL)
 # Line-level form for scanners that work one line at a time: the header and the
@@ -33,26 +33,36 @@ PRIVATE_KEY_BLOCK = re.compile(rf"{_PEM_BEGIN}.*?(?:{_PEM_END}|\Z)", re.DOTALL)
 PRIVATE_KEY_LINE = re.compile(rf"{_PEM_BEGIN}.*")
 
 _HOME_DIRS = "Users|home"
-_MACHINE_DIRS = f"{_HOME_DIRS}|root|tmp|var|etc|opt|srv|mnt|media"
+_MACHINE_DIRS = f"{_HOME_DIRS}|root|tmp|var|etc|opt|srv|mnt|media|private"
 # A machine path has to start a path of its own: not after a scheme, a slash,
 # a dot or a word character, so that URLs and relative paths are left alone.
 _NOT_A_PATH_START = r"(?<![\w:/\\.\-])"
+# A path component runs up to the next separator, quote or newline; it may
+# hold spaces (a user directory whose name has one). A path with such a
+# component is taken to its end of line or closing quote.
+_SEG = r"[^/\\\n\"']"
+_PATH_TAIL = rf"(?:{_SEG}+/[^\n\"']*|[^\s\"']+)"
+# A Windows path may arrive JSON-escaped, where each backslash is doubled.
+# ``C:\`` alone is not a path: a component must start with a non-space.
+_WINDOWS_PATH = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_SEG}+[\\/]+)*[^\s/\\\n\"']{_SEG}*"
+# A UNC path needs a server and a share; ``\\d+`` or ``\\section`` is text.
+_UNC_PATH = r"\\\\[^\\/\s\"'\n]+\\[^\s\"'\n]+(?:\\[^\s\"'\n]+)*"
+_HOME_ROOTED = rf"(?<!\\)\\(?:{_HOME_DIRS})\\[^\n\"']*"
+_FILE_PREFIX = r"file://(?:localhost)?/"
+_HOME_POSIX = rf"{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/{_PATH_TAIL}"
+_HOME_WINDOWS = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+[^\n\"']*"
+_FILE_HOME = rf"{_FILE_PREFIX}(?:{_HOME_DIRS})/{_PATH_TAIL}"
+_MACHINE_POSIX = rf"{_NOT_A_PATH_START}/(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
+_FILE_MACHINE = rf"{_FILE_PREFIX}(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
 # Trace rule: any drive path, UNC path or machine-specific directory. A trace
 # must stay portable and anonymous.
-# A Windows path may arrive JSON-escaped, where each backslash is doubled.
 PERSONAL_PATH = re.compile(
-    rf"(?<![A-Za-z])[A-Za-z]:[\\/]+[^\s\"']+|\\\\[^\s\"']+|{_NOT_A_PATH_START}/(?:{_MACHINE_DIRS})/[^\s\"']+|file:///(?:{_MACHINE_DIRS})/[^\s\"']+",
-    re.IGNORECASE,
+    "|".join([_WINDOWS_PATH, _UNC_PATH, _HOME_ROOTED, _FILE_MACHINE, _MACHINE_POSIX]), re.IGNORECASE
 )
 # Source-tree rule is narrower: only home directories, so that documentation
 # mentioning system directories such as ``/etc`` is left alone. The whole path
 # is matched, user name included.
-SOURCE_HOME_PATH = re.compile(
-    rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+[^\s\"']*"
-    rf"|{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/[^\s\"']+"
-    rf"|file:///(?:{_HOME_DIRS})/[^\s\"']+",
-    re.IGNORECASE,
-)
+SOURCE_HOME_PATH = re.compile("|".join([_HOME_WINDOWS, _HOME_POSIX, _HOME_ROOTED, _FILE_HOME]), re.IGNORECASE)
 
 IDENTITY_KEYS = frozenset({"demographic", "patientName", "realName", "accountId"})
 
@@ -169,8 +179,10 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
             if RAW_TEXT_KEY in value:
                 note("raw_text", prefix + RAW_TEXT_KEY)
             for key, item in value.items():
-                # A key can itself be sensitive: every path below names it masked, never raw.
-                location = prefix + mask_text(str(key))
+                # A key can itself be sensitive: every path below names it masked,
+                # shortened and made printable, never raw.
+                name = sanitize(mask_text(str(key)))
+                location = prefix + (name if len(name) <= 60 else name[:60] + "…")
                 if key in IDENTITY_KEYS:
                     note("identity", location)
                 scan(str(key), location)

@@ -118,6 +118,19 @@ class RedactTests(unittest.TestCase):
         cleaned = clean_events(events)
         self.assertEqual(len({event["caseId"] for event in cleaned}), 2)
 
+    def test_paths_with_spaces_are_masked_whole(self) -> None:
+        paths = (
+            "/Users/" + "Jane Doe/secret.txt",
+            "C:" + "\\Users\\Jane Doe\\Desktop\\patient.png",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                event = envelope("chart_read", output={"x": path})
+                self.assertTrue(validate([event])[0])
+                cleaned = clean_event(event)
+                self.assertEqual(cleaned["output"]["x"], "[PATH]")
+                self.assertEqual(validate([cleaned])[0], [])
+
     def test_question_and_reply_survive(self) -> None:
         event = envelope("question_asked", input={"question": "哪里不舒服？"}, output={"reply": "咳嗽"})
         self.assertEqual(clean_event(event), event)

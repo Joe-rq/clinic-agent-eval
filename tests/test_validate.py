@@ -407,6 +407,26 @@ class ValidatePrivacyTests(unittest.TestCase):
                 self.assertTrue(validate([event])[0])
                 self.assertEqual(validate([clean_event(event)])[0], [])
 
+    def test_more_path_forms_are_recognised_and_text_is_not_a_path(self) -> None:
+        rooted = "\\" + "Users" + "\\" + "alice" + "\\" + "x"
+        for path in ("/private/" + "var/folders/x/T/a.png", rooted, "file://localhost/Users/" + "me/x"):
+            with self.subTest(path=path):
+                self.assertTrue(validate([envelope("chart_read", output={"x": path})])[0], path)
+        for text in ("\\d+", "\\section"):
+            errors, _ = validate([envelope("chart_read", output={"x": text})])
+            self.assertFalse(any("path" in error for error in errors), errors)
+
+    def test_privacy_paths_are_shortened_and_made_printable(self) -> None:
+        long_key = EMAIL_LIKE + " " + "a" * 1000
+        errors, _ = validate([envelope("chart_read", output={long_key: 1})])
+        self.assertTrue(errors)
+        self.assertTrue(all(len(error) < 220 for error in errors), [len(error) for error in errors])
+        errors, _ = validate([envelope("chart_read", output={LONE_SURROGATE + "a" * 1000: 1})])
+        joined = "".join(errors)
+        self.assertTrue(any("unpaired surrogate" in error for error in errors), errors)
+        self.assertNotIn(LONE_SURROGATE, joined)
+        self.assertTrue(all(len(error) < 220 for error in errors), [len(error) for error in errors])
+
     def test_path_forms_are_recognised(self) -> None:
         for path in ("c:" + "\\users\\someone\\secret.txt", "/Users/" + "李明/abc"):
             with self.subTest(path=path):
