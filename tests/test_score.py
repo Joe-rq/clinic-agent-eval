@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -8,18 +9,23 @@ import shlex
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
+from clinic_eval import judge as judge_module
 from clinic_eval.common import dump_json, load_json, write_jsonl
+from clinic_eval.compare import compare_documents
 from clinic_eval.judge import JudgeCache, JudgeError, SubprocessJudge, cache_key, verify_verdict
 from clinic_eval.privacy import masked_slice
 from clinic_eval.rubric import condition_key, parse_rubric
 from clinic_eval.score import _commit_result, check_score_result, json_contains, score_events, snapshot_hash
 from helpers import (
     EMAIL_LIKE,
+    LONE_SURROGATE,
     PERSONAL_PATH_LIKE,
     chart,
     complete,
@@ -1340,12 +1346,20 @@ class DocumentationExampleTests(unittest.TestCase):
     def test_documentation_json_examples_are_valid(self) -> None:
         text = (Path(__file__).resolve().parent.parent / "docs" / "rubric-and-scoring.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```json\n(.*?)```", text, re.S)
+        trace_blocks = re.findall(r"```jsonl\n(.*?)```", text, re.S)
         self.assertGreaterEqual(len(blocks), 2)
-        parse_rubric(json.loads(blocks[0]))
+        self.assertEqual(len(trace_blocks), 1)
+        rubric_doc = json.loads(blocks[0])
+        rubric = parse_rubric(freeze_rubric(rubric_doc))
+        events = [json.loads(line) for line in trace_blocks[0].splitlines() if line.strip()]
+        from clinic_eval.validate import validate
+
+        self.assertEqual(validate(events)[0], [])
+        result = score_events(rubric, events)
+        check_score_result(result)
         score_doc = next(json.loads(block) for block in blocks if '"scoreVersion"' in block)
-        score_doc["rubricHash"] = "a" * 64
-        score_doc["snapshotHash"] = "b" * 64
-        check_score_result(score_doc)
+        self.assertEqual(result, score_doc)
+        self.assertEqual(score_doc["rubricHash"], rubric.hash)
 
 
 class ScoreCliTests(unittest.TestCase):
@@ -1428,8 +1442,9 @@ class ScoreCliTests(unittest.TestCase):
             replacement = root / "replacement"
             replacement.write_text("replaced", encoding="utf-8")
             os.replace(replacement, output)
+            digest = hashlib.sha256(b"original").hexdigest()
             with self.assertRaises(ValueError) as raised:
-                _commit_result(output, {"a": 1}, (info.st_dev, info.st_ino))
+                _commit_result(output, {"a": 1}, (info.st_dev, info.st_ino, digest))
             self.assertIn("changed", str(raised.exception))
             self.assertEqual(output.read_text(encoding="utf-8"), "replaced")
             self.assertEqual([path.name for path in root.iterdir()], ["score.json"])
@@ -1537,6 +1552,377 @@ class ScoreCliTests(unittest.TestCase):
         code, output = run_cli("score", "--rubric", str(rubric), "--trace", str(broken))
         self.assertEqual(code, 2)
         self.assertIn("ValueError", output)
+
+
+class R3EvidenceAndPreconditionTests(unittest.TestCase):
+    def test_regex_and_judge_evidence_do_not_leak_credentials(self) -> None:
+        token = "synthetic" + "TokenXY"
+        snapshot = complete(history="认证" + "Bearer " + token)
+        regex_rubric = make_rubric(criterion("c1", conditions=leaf("field_regex", "history", pattern=token)))
+        regex_result = score_events(regex_rubric, trace_with(snapshot))
+        item = regex_result["criteria"][0]["evidence"][0]
+        self.assertTrue(item["met"])
+        self.assertEqual(item["match"], "[TOKEN]")
+        self.assertNotIn("pattern", item)
+        self.assertNotIn(token, json.dumps(regex_result, ensure_ascii=False))
+        check_score_result(regex_result)
+
+        quote_rubric = make_rubric(criterion("c1", conditions=leaf("evidence_quote", "history", quote=token)))
+        quote_result = score_events(quote_rubric, trace_with(snapshot))
+        self.assertEqual(quote_result["criteria"][0]["evidence"][0]["quote"], "[TOKEN]")
+        self.assertNotIn(token, json.dumps(quote_result, ensure_ascii=False))
+
+        judge_rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        judge = FakeJudge({"met": True, "quote": token})
+        judge_result = score_events(judge_rubric, trace_with(snapshot), judge=judge)
+        self.assertEqual(judge_result["criteria"][0]["evidence"][0]["quote"], "[TOKEN]")
+        self.assertNotIn(token, json.dumps(judge_result, ensure_ascii=False))
+        check_score_result(judge_result)
+
+    def test_non_ascii_prefix_before_bearer_is_masked_in_evidence(self) -> None:
+        token = "synthetic" + "TokenXY"
+        snapshot = complete(history="病历：" + "Bearer " + token)
+        rubric = make_rubric(criterion("c1", conditions=leaf("field_regex", "history", pattern=r"(?<=Bearer )\S+")))
+        result = score_events(rubric, trace_with(snapshot))
+        self.assertEqual(result["criteria"][0]["evidence"][0]["match"], "[TOKEN]")
+        self.assertNotIn(token, json.dumps(result, ensure_ascii=False))
+
+    def test_illegal_authoritative_status_is_rejected(self) -> None:
+        rubric = make_rubric(
+            criterion(
+                "c1",
+                clinicalImpact=3,
+                taskCentrality=3,
+                conditions=leaf("action_absent", "tests_ordered"),
+            )
+        )
+        for status in ("success ", "done", "", None):
+            with self.subTest(status=status):
+                event = envelope("tests_ordered", action="o-1", status=status, input={"names": ["x"]})
+                if status is None:
+                    event.pop("status")
+                with self.assertRaises(ValueError):
+                    score_events(rubric, [event, *trace_with(complete())])
+        agent_event = envelope("tests_ordered", action="o-1", status="done", source="agent")
+        result = score_events(rubric, [agent_event, *trace_with(complete())])
+        self.assertEqual(result["status"], "graded")
+
+    def test_illegal_authoritative_run_id_is_rejected(self) -> None:
+        rubric = make_rubric(criterion("c1", conditions=leaf("action_exists", "chart_read")))
+        for raw in (123, "", "   ", ["run-test"]):
+            with self.subTest(raw=raw):
+                event = envelope("chart_read", action="c-1", runId=raw)
+                with self.assertRaises(ValueError):
+                    score_events(rubric, [event, *trace_with(complete())])
+
+
+class R3EvidenceTruncationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        false_leaves = [leaf("field_equals", "allergy", value=f"wrong-{index}") for index in range(50)]
+        self.false_block = group("or", *false_leaves)
+
+    def test_or_keeps_the_deciding_true_evidence(self) -> None:
+        rubric = make_rubric(
+            criterion(
+                "c1",
+                conditions=group("or", self.false_block, leaf("field_equals", "allergy", value="否认药物过敏史")),
+            )
+        )
+        result = score_events(rubric, trace_with(complete()))
+        entry = result["criteria"][0]
+        self.assertTrue(entry["met"])
+        self.assertEqual(len(entry["evidence"]), 50)
+        self.assertTrue(entry.get("evidenceTruncated"))
+        self.assertTrue(any(item["met"] is True for item in entry["evidence"]))
+        check_score_result(result)
+        compare_documents(result, result)
+
+    def test_and_keeps_the_deciding_false_evidence(self) -> None:
+        true_leaves = [leaf("field_equals", "allergy", value="否认药物过敏史") for _ in range(50)]
+        rubric = make_rubric(
+            criterion(
+                "c1",
+                conditions=group("and", group("and", *true_leaves), leaf("field_equals", "allergy", value="other")),
+            )
+        )
+        result = score_events(rubric, trace_with(complete()))
+        entry = result["criteria"][0]
+        self.assertFalse(entry["met"])
+        self.assertEqual(len(entry["evidence"]), 50)
+        self.assertTrue(any(item["met"] is False for item in entry["evidence"]))
+        check_score_result(result)
+
+    def test_unknown_deciding_evidence_survives_truncation(self) -> None:
+        soft_rubric = make_rubric(
+            criterion(
+                "c1",
+                conditions=group("or", self.false_block, leaf("llm_judge", "allergy", prompt="判断是否记录过敏史")),
+            )
+        )
+        soft = score_events(soft_rubric, trace_with(complete()))
+        entry = soft["criteria"][0]
+        self.assertIsNone(entry["met"])
+        self.assertTrue(entry["possible"])
+        self.assertTrue(any(item.get("errorCode") == "judge_disabled" for item in entry["evidence"]))
+        check_score_result(soft)
+
+        hard_rubric = make_rubric(
+            criterion(
+                "c1",
+                conditions=group("or", self.false_block, leaf("llm_judge", "history", prompt="判断是否记录咳嗽")),
+            )
+        )
+        hard = score_events(hard_rubric, trace_with(complete(history="x" * 100_001)))
+        entry = hard["criteria"][0]
+        self.assertIsNone(entry["met"])
+        self.assertFalse(entry["possible"])
+        self.assertTrue(any(item.get("errorCode") == "target_text_too_long" for item in entry["evidence"]))
+        check_score_result(hard)
+
+
+class R3JudgeIsolationTests(unittest.TestCase):
+    def test_broken_version_property_is_isolated(self) -> None:
+        class BrokenVersionJudge:
+            @property
+            def version(self) -> str:
+                raise RuntimeError("private message")
+
+            def judge(self, request: dict) -> object:
+                raise AssertionError("judge must not be called without a version")
+
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        result = score_events(rubric, trace_with(complete()), judge=BrokenVersionJudge())
+        self.assertEqual(result["reason"], "judge_unavailable")
+        self.assertEqual(result["criteria"][0]["evidence"][0]["errorCode"], "judge_failed")
+        self.assertNotIn("private message", json.dumps(result, ensure_ascii=False))
+        check_score_result(result)
+
+        empty_rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "allergy", prompt="判断")))
+        empty = score_events(empty_rubric, trace_with(complete(allergy="")), judge=BrokenVersionJudge())
+        self.assertEqual(empty["status"], "graded")
+        self.assertEqual(empty["criteria"][0]["evidence"][0]["errorCode"], "target_text_empty")
+        self.assertNotIn("private message", json.dumps(empty, ensure_ascii=False))
+        check_score_result(empty)
+
+    def test_dynamic_version_is_read_once(self) -> None:
+        class CountingJudge:
+            def __init__(self) -> None:
+                self.accesses = 0
+
+            @property
+            def version(self) -> str:
+                self.accesses += 1
+                return f"v{self.accesses}"
+
+            def judge(self, request: dict) -> object:
+                return {"met": True, "quote": "咳嗽"}
+
+        judge = CountingJudge()
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        result = score_events(rubric, trace_with(complete()), judge=judge)
+        self.assertEqual(judge.accesses, 1)
+        self.assertEqual(result["judgeVersion"], "v1")
+        self.assertEqual(result["criteria"][0]["evidence"][0]["judgeVersion"], "v1")
+        check_score_result(result)
+
+    def test_missing_judge_version_is_a_tool_error(self) -> None:
+        class NoVersionJudge:
+            def judge(self, request: dict) -> object:
+                return {"met": True, "quote": "咳嗽"}
+
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        with self.assertRaises(ValueError):
+            score_events(rubric, trace_with(complete()), judge=NoVersionJudge())
+        with self.assertRaises(ValueError):
+            score_events(rubric, trace_with(complete()), judge=object())
+
+
+class R3JudgeProcessAndCacheTests(unittest.TestCase):
+    def test_unsafe_cache_entries_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "cache"
+            cache = JudgeCache(directory)
+            key = "e" * 64
+            cache.put(key, {"met": False, "quote": ""}, "咳嗽两天")
+            path = directory / f"{key}.json"
+            self.assertEqual(cache.get(key, "咳嗽两天"), {"met": False, "quote": ""})
+            os.chmod(path, 0o666)
+            self.assertIsNone(cache.get(key, "咳嗽两天"))
+            os.chmod(path, 0o600)
+            self.assertEqual(cache.get(key, "咳嗽两天"), {"met": False, "quote": ""})
+            link = Path(tmp) / "linked.json"
+            os.link(path, link)
+            self.assertIsNone(cache.get(key, "咳嗽两天"))
+            link.unlink()
+            fd = os.open(path, os.O_RDONLY)
+            real_uid = os.geteuid()
+            with mock.patch.object(judge_module.os, "geteuid", return_value=real_uid + 1):
+                self.assertIsNone(judge_module._read_fd(fd))
+            self.assertEqual(cache.get(key, "咳嗽两天"), {"met": False, "quote": ""})
+
+    def test_unsafe_cache_entry_does_not_skip_the_judge(self) -> None:
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "cache"
+            cache = JudgeCache(directory)
+            judge = FakeJudge({"met": True, "quote": "咳嗽"})
+            events = trace_with(complete(history="咳嗽两天"))
+            score_events(rubric, events, judge=judge, cache=cache)
+            self.assertEqual(judge.calls, 1)
+            path = next(directory.iterdir())
+            os.chmod(path, 0o666)
+            score_events(rubric, events, judge=judge, cache=cache)
+            self.assertEqual(judge.calls, 2)
+
+    def test_reader_failure_is_not_accepted(self) -> None:
+        class FakeStream:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.closed = False
+
+            def read1(self, size: int) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    return b'{"met": false, "quote": ""}'
+                raise OSError("pipe read failed")
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.stdout = FakeStream()
+                self.stdin = io.BytesIO()
+                self.returncode = 0
+                self.killed = False
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def kill(self) -> None:
+                self.killed = True
+
+        judge = SubprocessJudge([sys.executable, "-c", "pass"], "fake-v1", timeout=5)
+        with self.assertRaises(JudgeError) as raised:
+            judge._communicate_threads(FakeProcess(), b'{"text": "x"}')
+        self.assertIn("could not be read", str(raised.exception))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX non-blocking pipes")
+    def test_inherited_stdout_does_not_block_or_leak_threads(self) -> None:
+        script = (
+            "import json, subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.8)'])\n"
+            "print(json.dumps({'met': False, 'quote': ''}))\n"
+            "sys.stdout.flush()\n"
+        )
+        judge = SubprocessJudge([sys.executable, "-c", script], "fake-v1", timeout=5)
+        before = threading.active_count()
+        started = time.monotonic()
+        with self.assertRaises(JudgeError) as raised:
+            judge.judge({"text": "咳嗽两天"})
+        elapsed = time.monotonic() - started
+        self.assertIn("did not close", str(raised.exception))
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(threading.active_count(), before)
+
+    def test_commit_refuses_same_inode_content_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "score.json"
+            output.write_text('{"a": 1}\n', encoding="utf-8")
+            info = os.lstat(output)
+            digest = hashlib.sha256(output.read_bytes()).hexdigest()
+            identity = (info.st_dev, info.st_ino, digest)
+            output.write_text('{"a": 2}\n', encoding="utf-8")
+            self.assertEqual(os.lstat(output).st_ino, info.st_ino)
+            with self.assertRaises(ValueError) as raised:
+                _commit_result(output, {"a": 3}, identity)
+            self.assertIn("changed", str(raised.exception))
+            self.assertEqual(output.read_text(encoding="utf-8"), '{"a": 2}\n')
+            self.assertEqual([path.name for path in root.iterdir()], ["score.json"])
+
+
+class R3ScoreCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.events = trace_with(complete(history="咳嗽两天"))
+        self.trace = self.root / "trace.jsonl"
+        write_jsonl(self.trace, self.events)
+        self.rubric = self.root / "rubric.json"
+        dump_json(self.rubric, freeze_rubric(rubric_document(criterion("c1"))))
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_cli_masks_output_path(self) -> None:
+        output = self.root / "result.json"
+        code, printed = run_cli(
+            "score", "--rubric", str(self.rubric), "--trace", str(self.trace), "--output", str(output)
+        )
+        self.assertEqual(code, 0, printed)
+        summary = json.loads(printed)
+        self.assertEqual(summary["output"], "[PATH]")
+        self.assertNotIn(str(output), printed)
+
+    def test_cli_keeps_relative_output_path(self) -> None:
+        original = os.getcwd()
+        os.chdir(self.root)
+        try:
+            code, printed = run_cli(
+                "score", "--rubric", str(self.rubric), "--trace", str(self.trace), "--output", "result.json"
+            )
+        finally:
+            os.chdir(original)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(json.loads(printed)["output"], "result.json")
+        self.assertTrue((self.root / "result.json").is_file())
+
+    def test_lone_surrogate_identifiers_round_trip(self) -> None:
+        events = trace_with(complete())
+        events[0]["actionId"] = LONE_SURROGATE
+        events[0]["runId"] = LONE_SURROGATE
+        events[1]["runId"] = LONE_SURROGATE
+        rubric = make_rubric(criterion("c1"))
+        result = score_events(rubric, events)
+        check_score_result(result)
+        self.assertEqual(result["runId"], "\ufffd")
+        self.assertEqual(result["snapshotRef"]["actionId"], "\ufffd")
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+        output = self.root / "result.json"
+        _commit_result(output, result, None)
+        stored = load_json(output)
+        check_score_result(stored)
+        self.assertNotIn(LONE_SURROGATE, output.read_text(encoding="utf-8"))
+
+
+class R3EvidenceShapeTests(unittest.TestCase):
+    def test_decided_and_undecided_evidence_shapes_are_strict(self) -> None:
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        judge = FakeJudge({"met": True, "quote": "咳嗽"})
+        result = score_events(rubric, trace_with(complete(history="咳嗽两天")), judge=judge)
+        broken = json.loads(json.dumps(result))
+        broken["criteria"][0]["evidence"][0]["errorCode"] = "judge_disabled"
+        with self.assertRaisesRegex(ValueError, "decided judge verdict"):
+            check_score_result(broken)
+
+        list_rubric = make_rubric(
+            criterion("c1", conditions=leaf("list_includes", "diagnosis", match={"name": "dx-alpha"}))
+        )
+        list_result = score_events(
+            list_rubric, trace_with(complete(diagnosis=[{"name": "dx-alpha", "certainty": "confirmed"}]))
+        )
+        broken = json.loads(json.dumps(list_result))
+        del broken["criteria"][0]["evidence"][0]["index"]
+        with self.assertRaisesRegex(ValueError, "list_includes"):
+            check_score_result(broken)
+
+        regex_rubric = make_rubric(criterion("c1", conditions=leaf("field_regex", "history", pattern="咳嗽")))
+        regex_result = score_events(regex_rubric, trace_with(complete(history="咳嗽两天")))
+        broken = json.loads(json.dumps(regex_result))
+        del broken["criteria"][0]["evidence"][0]["match"]
+        with self.assertRaisesRegex(ValueError, "field_regex"):
+            check_score_result(broken)
 
 
 if __name__ == "__main__":

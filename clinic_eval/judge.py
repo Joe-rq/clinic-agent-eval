@@ -29,6 +29,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Protocol
@@ -87,6 +88,16 @@ def verify_verdict(response: Any, text: str) -> dict[str, Any]:
     return {"met": met, "quote": quote}
 
 
+_LEAK_LOCK = threading.Lock()
+_LEAKED_THREADS: list[threading.Thread] = []
+_MAX_LEAKED_THREADS = 8
+
+
+def _prune_leaks() -> None:
+    with _LEAK_LOCK:
+        _LEAKED_THREADS[:] = [thread for thread in _LEAKED_THREADS if thread.is_alive()]
+
+
 class SubprocessJudge:
     """Run an external command as the judge: JSON request on stdin, JSON verdict on stdout.
 
@@ -131,9 +142,186 @@ class SubprocessJudge:
         return self._communicate(process, payload)
 
     def _communicate(self, process: subprocess.Popen[bytes], payload: bytes) -> Any:
+        if os.name == "posix":
+            return self._communicate_posix(process, payload)
+        return self._communicate_threads(process, payload)
+
+    @staticmethod
+    def _kill(process: subprocess.Popen[bytes]) -> None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    @staticmethod
+    def _finish(raw: bytes) -> Any:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise JudgeError("judge response is not UTF-8") from None
+        try:
+            return parse_json(text, max_depth=8)
+        except (ValueError, RecursionError):
+            raise JudgeError("judge response is not valid JSON") from None
+
+    def _communicate_posix(self, process: subprocess.Popen[bytes], payload: bytes) -> Any:
+        """Drive stdin/stdout non-blocking through a selector with one absolute deadline."""
+        import selectors
+
+        stdout, stdin = process.stdout, process.stdin
+        if stdout is None or stdin is None:
+            self._kill(process)
+            raise JudgeError("judge pipes are unavailable")
+        fd_out, fd_in = stdout.fileno(), stdin.fileno()
+        try:
+            os.set_blocking(fd_in, False)
+            os.set_blocking(fd_out, False)
+        except OSError:
+            self._kill(process)
+            raise JudgeError("cannot configure judge pipes") from None
+        selector = selectors.DefaultSelector()
+        collected = bytearray()
+        offset = 0
+        writing = bool(payload)
+        reading = True
+        reader_failed = False
+        writer_failed = False
+        overflow = False
+        timed_out = False
+        deadline = time.monotonic() + self.timeout
+        try:
+            selector.register(fd_out, selectors.EVENT_READ, "read")
+            if writing:
+                selector.register(fd_in, selectors.EVENT_WRITE, "write")
+            else:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
+            exit_deadline: float | None = None
+            while reading or writing:
+                now = time.monotonic()
+                if now >= deadline:
+                    timed_out = True
+                    break
+                if process.poll() is not None:
+                    if exit_deadline is None:
+                        exit_deadline = now + 0.2
+                    elif now >= exit_deadline:
+                        break
+                wait = min(deadline - now, 0.05)
+                try:
+                    events = selector.select(timeout=wait)
+                except OSError:
+                    reader_failed = True
+                    break
+                for key, _mask in events:
+                    if key.data == "read":
+                        try:
+                            chunk = os.read(fd_out, 65_536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            reader_failed = True
+                            reading = False
+                            try:
+                                selector.unregister(fd_out)
+                            except (KeyError, ValueError):
+                                pass
+                            break
+                        if not chunk:
+                            reading = False
+                            try:
+                                selector.unregister(fd_out)
+                            except (KeyError, ValueError):
+                                pass
+                            continue
+                        if len(collected) + len(chunk) > MAX_JUDGE_OUTPUT:
+                            overflow = True
+                            break
+                        collected.extend(chunk)
+                    else:
+                        try:
+                            written = os.write(fd_in, payload[offset : offset + 65_536])
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            writer_failed = True
+                            writing = False
+                            try:
+                                selector.unregister(fd_in)
+                            except (KeyError, ValueError):
+                                pass
+                            break
+                        if written <= 0:
+                            writer_failed = True
+                            writing = False
+                            try:
+                                selector.unregister(fd_in)
+                            except (KeyError, ValueError):
+                                pass
+                            break
+                        offset += written
+                        if offset >= len(payload):
+                            writing = False
+                            try:
+                                selector.unregister(fd_in)
+                            except (KeyError, ValueError):
+                                pass
+                            try:
+                                stdin.close()
+                            except OSError:
+                                pass
+                if overflow:
+                    break
+        finally:
+            try:
+                selector.close()
+            except OSError:
+                pass
+            for stream in (stdout, stdin):
+                try:
+                    if not stream.closed:
+                        stream.close()
+                except OSError:
+                    pass
+        if overflow or timed_out:
+            self._kill(process)
+        elif process.poll() is None:
+            try:
+                process.wait(timeout=max(0.05, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                self._kill(process)
+        if timed_out:
+            raise JudgeError("judge timed out")
+        if overflow:
+            raise JudgeError("judge response is too large")
+        if reader_failed:
+            raise JudgeError("judge output could not be read")
+        if process.returncode != 0:
+            raise JudgeError(f"judge exited with status {process.returncode}")
+        if reading:
+            raise JudgeError("judge output did not close")
+        if writing or writer_failed:
+            raise JudgeError("judge did not receive the full request")
+        return self._finish(bytes(collected))
+
+    def _communicate_threads(self, process: subprocess.Popen[bytes], payload: bytes) -> Any:
+        """Non-POSIX fallback: bounded number of possibly leaked daemon threads."""
+        _prune_leaks()
+        with _LEAK_LOCK:
+            if len(_LEAKED_THREADS) >= _MAX_LEAKED_THREADS:
+                self._kill(process)
+                raise JudgeError("too many unfinished judge processes")
         collected = bytearray()
         lock = threading.Lock()
         overflow = threading.Event()
+        reader_failed = threading.Event()
         writer_failed = threading.Event()
         writer_done = threading.Event()
         reader_done = threading.Event()
@@ -153,7 +341,7 @@ class SubprocessJudge:
                             break
                         collected.extend(chunk)
             except (OSError, ValueError):
-                pass
+                reader_failed.set()
             finally:
                 if stream is not None:
                     try:
@@ -193,20 +381,19 @@ class SubprocessJudge:
             process.wait(timeout=self.timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=5)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+            self._kill(process)
         writer.join(timeout=0.1 if timed_out else 0.5)
         reader.join(timeout=0.1 if timed_out else 0.5)
+        with _LEAK_LOCK:
+            for thread in (writer, reader):
+                if thread.is_alive():
+                    _LEAKED_THREADS.append(thread)
         if timed_out:
             raise JudgeError("judge timed out")
         if overflow.is_set():
             raise JudgeError("judge response is too large")
+        if reader_failed.is_set():
+            raise JudgeError("judge output could not be read")
         if process.returncode != 0:
             raise JudgeError(f"judge exited with status {process.returncode}")
         if not reader_done.is_set():
@@ -215,14 +402,7 @@ class SubprocessJudge:
             raise JudgeError("judge did not receive the full request")
         with lock:
             raw = bytes(collected)
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise JudgeError("judge response is not UTF-8") from None
-        try:
-            return parse_json(text, max_depth=8)
-        except (ValueError, RecursionError):
-            raise JudgeError("judge response is not valid JSON") from None
+        return self._finish(raw)
 
 
 def cache_key(rubric_hash: str, snapshot_hash: str, judge_version: str, criterion_id: str, condition: str) -> str:
@@ -283,8 +463,12 @@ def _read_entry(directory: Path, name: str) -> bytes | None:
 def _read_fd(fd: int) -> bytes | None:
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CACHE_ENTRY:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CACHE_ENTRY or info.st_nlink != 1:
             return None
+        getuid = getattr(os, "geteuid", None)
+        if getuid is not None:
+            if info.st_uid != getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+                return None
         data = bytearray()
         while len(data) <= MAX_CACHE_ENTRY:
             chunk = os.read(fd, min(65_536, MAX_CACHE_ENTRY + 1 - len(data)))

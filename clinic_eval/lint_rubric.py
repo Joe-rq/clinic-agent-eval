@@ -13,17 +13,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from . import PROG
 from .casefile import CaseSpec, load_case
-from .common import dump_json, emit_json, load_jsonl, parse_json
+from .common import emit_json, load_jsonl, parse_json
 from .privacy import safe_mask
 from .rubric import Condition, ConditionGroup, Rubric, canonical_document, load_rubric, parse_rubric
 from .schema import case_id, is_submission
-from .score import DEFAULT_ACTION_STATUSES, is_authoritative, json_contains, score_events
+from .score import DEFAULT_ACTION_STATUSES, is_authoritative, json_contains, output_lock, score_events
 from .validate import validate
 
 _CATALOG_TARGETS = {
@@ -53,20 +56,6 @@ def _leaves(node: Condition | ConditionGroup) -> list[Condition]:
     return found
 
 
-def _and_leaves(group: ConditionGroup) -> list[Condition]:
-    """Leaves reachable through ``and`` groups only (an ``or`` branch is a separate path)."""
-    found: list[Condition] = []
-    stack: list[Condition | ConditionGroup] = [group]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, ConditionGroup):
-            if item.op == "and":
-                stack.extend(reversed(item.items))
-        else:
-            found.append(item)
-    return found
-
-
 def _short(value: Any) -> str:
     text = safe_mask(repr(value))
     return text if len(text) <= 60 else text[:60] + "…"
@@ -88,98 +77,88 @@ def _pattern_implies(stronger: Any, weaker: Any) -> bool:
     return json_contains(stronger, weaker)
 
 
-def _implies(exists_params: dict[str, Any], absent_params: dict[str, Any]) -> bool:
-    if not _statuses(exists_params) <= _statuses(absent_params):
-        return False
-    for key in ("input", "output"):
-        if not _pattern_implies(exists_params.get(key), absent_params.get(key)):
+def _constraints_consistent(constraints: list[Condition]) -> bool:
+    """False when the ANDed constraints are definitely unsatisfiable."""
+    equals: dict[str, set[str]] = {}
+    contains: dict[str, list[str]] = {}
+    regexes: dict[str, list[tuple[Any, str]]] = {}
+    llm_fields: set[str] = set()
+    for leaf in constraints:
+        if leaf.kind == "field_equals":
+            equals.setdefault(leaf.target, set()).add(leaf.params["value"])
+        elif leaf.kind == "field_contains":
+            contains.setdefault(leaf.target, []).append(leaf.params["text"])
+        elif leaf.kind == "evidence_quote":
+            contains.setdefault(leaf.target, []).append(leaf.params["quote"])
+        elif leaf.kind == "field_regex":
+            if leaf.pattern is not None:
+                regexes.setdefault(leaf.target, []).append((leaf.pattern, leaf.params["pattern"]))
+        elif leaf.kind == "llm_judge":
+            llm_fields.add(leaf.target)
+    for target, values in equals.items():
+        if len(values) > 1:
+            return False
+        value = next(iter(values))
+        if target in llm_fields and value == "":
+            return False
+        for needle in contains.get(target, []):
+            if needle not in value:
+                return False
+        for pattern, _ in regexes.get(target, []):
+            if pattern.search(value) is None:
+                return False
+    exists_leaves = [leaf for leaf in constraints if leaf.kind == "action_exists"]
+    absent_leaves = [leaf for leaf in constraints if leaf.kind == "action_absent"]
+    for exists in exists_leaves:
+        for status in _statuses(exists.params):
+            blocked = any(
+                absent.target == exists.target
+                and status in _statuses(absent.params)
+                and _pattern_implies(exists.params.get("input"), absent.params.get("input"))
+                and _pattern_implies(exists.params.get("output"), absent.params.get("output"))
+                for absent in absent_leaves
+            )
+            if not blocked:
+                break
+        else:
             return False
     return True
 
 
-def _check_and_group(group: ConditionGroup, criterion_id: str, problems: list[dict[str, Any]]) -> None:
-    leaves = _and_leaves(group)
-    equals: dict[str, set[str]] = {}
-    contains: list[tuple[str, str, str]] = []
-    regexes: list[tuple[str, Any, str]] = []
-    for leaf in leaves:
-        if leaf.kind == "field_equals":
-            equals.setdefault(leaf.target, set()).add(leaf.params["value"])
-        elif leaf.kind == "field_contains":
-            contains.append((leaf.target, leaf.params["text"], "field_contains"))
-        elif leaf.kind == "evidence_quote":
-            contains.append((leaf.target, leaf.params["quote"], "evidence_quote"))
-        elif leaf.kind == "field_regex":
-            regexes.append((leaf.target, leaf.pattern, leaf.params["pattern"]))
-    for target, values in equals.items():
-        if len(values) > 1:
-            shown = ", ".join(_short(value) for value in sorted(values))
-            problems.append(
-                _problem(
-                    "contradiction",
-                    f"field_equals requires {target} to equal several different values ({shown})",
-                    criterion_id,
-                )
-            )
-            continue
-        value = next(iter(values))
-        for field_target, needle, kind in contains:
-            if field_target == target and needle not in value:
-                problems.append(
-                    _problem(
-                        "contradiction",
-                        f"{kind} requires {target} to contain {_short(needle)}, "
-                        f"but field_equals fixes it to {_short(value)}",
-                        criterion_id,
-                    )
-                )
-        for field_target, pattern, text in regexes:
-            if field_target == target and pattern is not None and pattern.search(value) is None:
-                problems.append(
-                    _problem(
-                        "contradiction",
-                        f"field_regex {_short(text)} cannot match {target} when it equals {_short(value)}",
-                        criterion_id,
-                    )
-                )
-    exists = [leaf for leaf in leaves if leaf.kind == "action_exists"]
-    absent = [leaf for leaf in leaves if leaf.kind == "action_absent"]
-    for first in exists:
-        for second in absent:
-            if first.target == second.target and _implies(first.params, second.params):
-                problems.append(
-                    _problem(
-                        "contradiction",
-                        f"action_exists and action_absent both match every {first.target} event with these filters",
-                        criterion_id,
-                    )
-                )
+def _and_parts(node: ConditionGroup) -> tuple[list[Condition], list[ConditionGroup]]:
+    leaves: list[Condition] = []
+    ors: list[ConditionGroup] = []
+    stack: list[Condition | ConditionGroup] = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, ConditionGroup):
+            if item.op == "and":
+                stack.extend(item.items)
+            else:
+                ors.append(item)
+        else:
+            leaves.append(item)
+    return leaves, ors
 
 
-def _walk_groups(
-    node: Condition | ConditionGroup,
-    criterion_id: str,
-    problems: list[dict[str, Any]],
-    checked: set[int],
-) -> None:
-    if not isinstance(node, ConditionGroup):
-        return
-    if node.op == "and" and id(node) not in checked:
-        # Flattening covers this ``and`` group and every ``and`` nested inside
-        # it; mark them all so a contradiction is reported once, then keep
-        # descending to reach ``and`` groups hidden inside ``or`` branches.
-        _check_and_group(node, criterion_id, problems)
-        stack: list[Condition | ConditionGroup] = [node]
-        while stack:
-            item = stack.pop()
-            if isinstance(item, ConditionGroup) and item.op == "and":
-                checked.add(id(item))
-                for child in item.items:
-                    if isinstance(child, ConditionGroup) and child.op == "and":
-                        stack.append(child)
-    for child in node.items:
-        if isinstance(child, ConditionGroup):
-            _walk_groups(child, criterion_id, problems, checked)
+def _node_satisfiable(node: Condition | ConditionGroup, inherited: list[Condition], budget: list[int]) -> bool:
+    budget[0] -= 1
+    if budget[0] <= 0:
+        return True  # conservative: stop expanding large trees instead of reporting a false contradiction
+    if isinstance(node, Condition):
+        return _constraints_consistent([*inherited, node])
+    if node.op == "and":
+        leaves, ors = _and_parts(node)
+        combined = [*inherited, *leaves]
+        if not _constraints_consistent(combined):
+            return False
+        return all(_node_satisfiable(branch, combined, budget) for branch in ors)
+    return any(_node_satisfiable(child, inherited, budget) for child in node.items)
+
+
+def _criterion_satisfiable(conditions: ConditionGroup) -> bool:
+    """Whether the condition tree has at least one satisfiable path (bounded search)."""
+    return _node_satisfiable(conditions, [], [2000])
 
 
 def _check_catalog_refs(rubric: Rubric, case: CaseSpec, problems: list[dict[str, Any]]) -> None:
@@ -305,8 +284,12 @@ def _check_history(rubric: Rubric, baseline: Rubric, problems: list[dict[str, An
             _problem("rubric_history_mismatch", "the same rubricId cannot change its caseId; use a new rubricId")
         )
         return
-    before = canonical_document(baseline)["criteria"]
-    after = canonical_document(rubric)["criteria"]
+    before = json.dumps(
+        canonical_document(baseline)["criteria"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    after = json.dumps(
+        canonical_document(rubric)["criteria"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
     if after == before:
         if rubric.version != baseline.version:
             problems.append(
@@ -369,7 +352,10 @@ def lint_document(
             )
         )
     for criterion in rubric.criteria:
-        _walk_groups(criterion.conditions, criterion.id, problems, set())
+        if not _criterion_satisfiable(criterion.conditions):
+            problems.append(
+                _problem("contradiction", "criterion conditions cannot be satisfied together", criterion.id)
+            )
     if case is not None:
         if rubric.case_id != case.case_id:
             problems.append(
@@ -413,6 +399,33 @@ def _file_state(path: Path) -> tuple[int, int, str] | None:
     return (info.st_dev, info.st_ino, hashlib.sha256(raw).hexdigest())
 
 
+def _commit_frozen(path: Path, document: dict[str, Any], initial_state: tuple[int, int, str]) -> None:
+    """Write the frozen rubric atomically after a final identity/digest check right before replace."""
+    data = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False)
+    temp_path = Path(handle.name)
+    cleanup = True
+    try:
+        with handle:
+            handle.write(data)
+        try:
+            shutil.copymode(target, temp_path)
+        except OSError:
+            pass
+        if _file_state(path) != initial_state:
+            raise ValueError("rubric file changed while linting; refusing to freeze")
+        os.replace(temp_path, target)
+        cleanup = False
+    finally:
+        if cleanup:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog=f"{PROG} lint-rubric", description="Lint a rubric and optionally freeze it")
     parser.add_argument("rubric", type=Path)
@@ -429,13 +442,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.freeze:
         written = False
         if report["ok"] and not report["frozen"] and isinstance(document, dict):
-            if _file_state(args.rubric) != initial_state:
-                raise ValueError("rubric file changed while linting; refusing to freeze")
             updated = dict(document)
             updated["frozen"] = True
             updated["hash"] = report["hash"]
             parse_rubric(updated, verify_hash=True, require_frozen=True)
-            dump_json(args.rubric, updated)
+            frozen_path = Path(os.path.normpath(os.path.abspath(args.rubric)))
+            with output_lock(frozen_path):
+                _commit_frozen(args.rubric, updated, initial_state)
             report["frozen"] = True
             report["storedHash"] = report["hash"]
             written = True

@@ -18,10 +18,11 @@ from .privacy import (
     MAX_MASK_PASSES,
     PLACEHOLDERS,
     RAW_TEXT_KEY,
-    SECRET_FIELD_KEYS,
+    header_pairs_contain_secret,
     mask_text,
     masked_segments,
     sanitize,
+    secret_field_value,
 )
 
 
@@ -46,6 +47,29 @@ def _literal_strings(value: Any) -> set[str]:
         elif isinstance(item, list):
             stack.extend(item)
     return found
+
+
+NUMERIC_SNAPSHOT_KEYS = frozenset({"dose", "days", "quantity", "total", "remainingSeconds"})
+
+
+def _numeric_field_sensitive(value: Any) -> bool:
+    """True when masking a numeric snapshot field would change its value or type."""
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, bool):
+            continue
+        if isinstance(item, (int, float)):
+            if masked_segments(str(item)):
+                return True
+        elif isinstance(item, str):
+            if masked_segments(item):
+                return True
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+    return False
 
 
 class Redactor:
@@ -133,6 +157,51 @@ class Redactor:
                 raise ValueError("text could not be fully masked")
         raise ValueError("text could not be fully masked")
 
+    def _clean_cookie(self, value: Any) -> Any:
+        """Mask every credential leaf of a structured Cookie / Set-Cookie field."""
+        if isinstance(value, str):
+            return self._placeholder("token", value) if value.strip() else value
+        if isinstance(value, list):
+            return [self._clean_cookie(item) for item in value]
+        if isinstance(value, dict):
+            cleaned: dict[str, Any] = {}
+            for key, item in value.items():
+                name = self.text(key) if isinstance(key, str) else key
+                cleaned[name] = self._clean_cookie(item)
+            return cleaned
+        if value is None:
+            return None
+        return self._placeholder("token", str(value))
+
+    def _clean_header_pairs(self, value: Any) -> Any:
+        if isinstance(value, list):
+            cleaned: list[Any] = []
+            for item in value:
+                if (
+                    isinstance(item, (list, tuple))
+                    and len(item) >= 2
+                    and isinstance(item[0], str)
+                    and secret_field_value(item[0], item[1])
+                ):
+                    cleaned.append([item[0], self._clean_cookie(item[1]), *[self.value(rest) for rest in item[2:]]])
+                elif isinstance(item, dict):
+                    name = item.get("name") if isinstance(item.get("name"), str) else item.get("key")
+                    if isinstance(name, str) and secret_field_value(name, item.get("value")):
+                        cleaned.append(
+                            {
+                                key: self._clean_cookie(child) if key == "value" else self.value(child)
+                                for key, child in item.items()
+                            }
+                        )
+                    else:
+                        cleaned.append(self.value(item))
+                elif isinstance(item, list) and header_pairs_contain_secret(item):
+                    cleaned.append(self._clean_header_pairs(item))
+                else:
+                    cleaned.append(self.value(item))
+            return cleaned
+        return self.value(value)
+
     def value(self, value: Any) -> Any:
         if isinstance(value, str):
             return self.text(value)
@@ -142,12 +211,19 @@ class Redactor:
             segments = masked_segments(text)
             return self.text(text) if segments else value
         if isinstance(value, list):
+            if header_pairs_contain_secret(value):
+                return self._clean_header_pairs(value)
             return [self.value(item) for item in value]
         if isinstance(value, dict):
             cleaned: dict[str, Any] = {}
             for key, item in value.items():
                 if key == RAW_TEXT_KEY or key in IDENTITY_KEYS:
                     continue
+                if key in NUMERIC_SNAPSHOT_KEYS and _numeric_field_sensitive(item):
+                    raise ValueError(
+                        "refusing to redact: a numeric chart field holds sensitive content that cannot be "
+                        "rewritten without changing its type"
+                    )
                 base_name = self.text(key)
                 # A masked key can still collide with another key; a suffix with a
                 # space cannot extend a credential or phone pattern. Neither entry is dropped.
@@ -155,16 +231,10 @@ class Redactor:
                 while name in cleaned:
                     name = f"{base_name} ({suffix})"
                     suffix += 1
-                if str(key).lower() in SECRET_FIELD_KEYS:
-                    if isinstance(item, str) and "=" in item:
-                        cleaned[name] = self._placeholder("token", item)
-                    elif isinstance(item, list) and any(isinstance(p, str) and "=" in p for p in item):
-                        cleaned[name] = [
-                            self._placeholder("token", p) if isinstance(p, str) and "=" in p else self.value(p)
-                            for p in item
-                        ]
-                    else:
-                        cleaned[name] = self.value(item)
+                if secret_field_value(key, item):
+                    cleaned[name] = self._clean_cookie(item)
+                elif header_pairs_contain_secret(item):
+                    cleaned[name] = self._clean_header_pairs(item)
                 else:
                     cleaned[name] = self.value(item)
             return cleaned

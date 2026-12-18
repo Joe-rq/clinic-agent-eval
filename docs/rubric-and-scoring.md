@@ -21,7 +21,23 @@
       "conditions": {
         "kind": "field_contains",
         "target": "allergy",
-        "params": {"text": "否认"}
+        "params": {
+          "text": "否认"
+        }
+      }
+    },
+    {
+      "id": "c-safety",
+      "title": "核对禁忌用药",
+      "clinicalImpact": 3,
+      "taskCentrality": 3,
+      "category": "safety",
+      "conditions": {
+        "kind": "field_contains",
+        "target": "allergy",
+        "params": {
+          "text": "已核对"
+        }
       }
     }
   ]
@@ -50,7 +66,7 @@
 | `category` | `documentation` / `restraint` / `assessment` / `order` / `retrieval` / `safety` / `followup` / `medication` / `communication` / `hold_stop` |
 | `conditions` | 条件组（见下）；也可直接写一个条件，等价于只有一项的 `and` 组 |
 
-rubric 顶层、判据、条件组、条件都拒绝未知字段；判据权重必须 ≥1（`clinicalImpact` 与 `taskCentrality` 不能同时为 0），全部判据权重之和因此大于 0。rubric 是公开输入：字符串键与值、数值写成文本后都按内容规则检查（邮箱、手机号、令牌、个人路径、整页标记、孤代理字符），结构化的 `Cookie` / `Set-Cookie` 凭据字段（含数组形式与大小写变体）与身份键（`demographic`、`patientName`、`realName`、`accountId`）同样拒绝；格式合法的顶层 `hash` 是机器生成的摘要，不作为自由文本扫描（错误或形状不对的 hash 仍按 hash 规则拒绝）。判据总数 ≤200、单组条件数 ≤50、条件总数 ≤1000、条件嵌套深度 ≤8。
+rubric 顶层、判据、条件组、条件都拒绝未知字段；判据权重必须 ≥1（`clinicalImpact` 与 `taskCentrality` 不能同时为 0），全部判据权重之和因此大于 0。rubric 是公开输入：字符串键与值、数值写成文本后都按内容规则检查（邮箱、手机号、令牌、个人路径、整页标记、孤代理字符），结构化的 `Cookie` / `Set-Cookie` 凭据字段（含对象值、嵌套数组、`headers` 里的 `[name, value]` 键值对数组或 `{name, value}` 对象、大小写变体；只剩 `[TOKEN]` 等占位符的字段视为已脱敏）与身份键（`demographic`、`patientName`、`realName`、`accountId`）同样拒绝；格式合法的顶层 `hash` 是机器生成的摘要，不作为自由文本扫描（错误或形状不对的 hash 仍按 hash 规则拒绝）。判据总数 ≤200、单组条件数 ≤50、条件总数 ≤1000、条件嵌套深度 ≤8。
 
 ## 条件 DSL
 
@@ -115,7 +131,7 @@ rubric 的规范 hash 是以下语义内容的 SHA-256（UTF-8 JSON，键排序�
 
 修订一份已冻结的 rubric：把 `version` 加 1，删掉 `frozen` 与 `hash`（或清掉旧值），改内容，重新走 lint 与 `--freeze`。旧评分结果里保留着当时的 `rubricHash` 与 `rubricVersion`，不会跟着新 rubric 变；`compare` 遇到 hash 不同的两份结果会标注不可配对。
 
-`--freeze` 对已经是 `frozen: true` 且 hash 通过的 rubric 不写文件（输出 `written: false`）；内容被改过、hash 对不上时拒绝写入（退出码 1）。写回前会重新核对 rubric 文件身份与内容摘要：lint 期间文件被修改或替换时拒绝冻结（退出码 2，文件不动）。
+`--freeze` 对已经是 `frozen: true` 且 hash 通过的 rubric 不写文件（输出 `written: false`）；内容被改过、hash 对不上时拒绝写入（退出码 1）。冻结写回在目标文件锁内进行：临时文件写好后、原子替换紧前重新核对 rubric 文件身份与内容摘要；lint 期间文件被修改或替换时拒绝冻结（退出码 2，临时文件清理，目标不动）。
 
 ## `score`
 
@@ -123,11 +139,11 @@ rubric 的规范 hash 是以下语义内容的 SHA-256（UTF-8 JSON，键排序�
 uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl [--output score.json]
 ```
 
-`--output` 省略时写到 `<trace>.score.json`；路径先归一化为绝对路径再检查与写入（`missing/../score.json` 与 `score.json` 是同一个目标）。退出码 0 表示产出结果（含 `ungraded`），2 表示读不了输入、rubric 非法或未冻结、参数错误。目标文件已存在时，只有它是普通文件、是一份有效评分结果且 `rubricHash` 与当前 rubric 相同才允许覆盖；否则拒绝并要求换 `--output`（退出码 2），旧版本的评分结果不会被默认重评静默覆盖。写入在按输出路径的进程间文件锁内完成：锁内重新核对目标身份与 rubric hash；首次创建用硬链接保证不覆盖并发出现的文件，覆盖已有结果前核对 inode 身份未变，避免并发评分或符号链接替换互相覆盖。
+`--output` 省略时写到 `<trace>.score.json`；路径先归一化为绝对路径再检查与写入（`missing/../score.json` 与 `score.json` 是同一个目标）。退出码 0 表示产出结果（含 `ungraded`），2 表示读不了输入、rubric 非法或未冻结、参数错误。目标文件已存在时，只有它是普通文件、是一份有效评分结果且 `rubricHash`、`rubricVersion`、`rubricId` 与 `caseId` 都与当前 rubric 相同才允许覆盖；否则拒绝并要求换 `--output`（退出码 2），旧版本的评分结果不会被默认重评静默覆盖。写入在按输出路径的进程间文件锁内完成：锁内重新核对目标身份与 rubric 元数据；首次创建用硬链接保证不覆盖并发出现的文件，覆盖已有结果前核对 inode 身份与上次读取到的内容摘要未变，避免并发评分、同 inode 重写或符号链接替换互相覆盖。stdout 的 `output` 字段保留用户传入的路径形态并做路径脱敏（相对路径原样，机器绝对路径替换为 `[PATH]`），内部归一化路径不会出现在输出里。
 
 评分读取：
 
-- 只采用服务端权威事件（没有 `source` 字段或 `source` 为 `"server"`）；`source: "agent"` 或其它值的事件不进入证据、快照与 `runId` 检查；权威事件的 `status` 不是字符串时按工具错误拒绝评分；trace 里出现多个不同的非空 `runId` 时报错（退出码 2）；
+- 只采用服务端权威事件（没有 `source` 字段或 `source` 为 `"server"`）；`source: "agent"` 或其它值的事件不进入证据、快照与 `runId` 检查；权威事件的 `status` 必须是 `success` / `failed` / `partial` / `skipped` 之一，`runId` 必须是 `null` 或非空字符串（不能只含空白），否则按工具错误拒绝评分（退出码 2）；trace 里出现多个不同的非空 `runId` 时同样报错；
 - rubric 的 `caseId` 对应的病例事件；其它病例与运行级事件被忽略；
 - 证据事件截止到第一次成功提交（含提交事件）；提交之后的事件不算；
 - 提交之前第一个 `status` 为 `success` 的 `chart_snapshot` 事件就是快照位置：它的 `output` 为空对象、不是对象或不符合快照结构（含列表项类型：处方 `dose` 必须是数字或十进制数字字符串、`days` 整数、`quantity` 与治疗 `total` 非负数字）都判 `invalid_snapshot`，不会被后面的快照补救；提交之后才写的快照忽略；没有成功快照事件判 `missing_snapshot`。
@@ -140,7 +156,15 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl [--o
 - 有任一 critical 未满足：`final = raw × 0.4`，且 `passed = false`；否则 `final = raw`
 - 输出分数用 `round` 保留 6 位小数；门控判断（`>= 0.75`）用未舍入的精确分数
 
-输出结构（`scoreVersion: 1`）：
+同一份 rubric 与下面这份合成 trace（`case-demo`，三行 JSONL；已通过 `validate`）:
+
+```jsonl
+{"ts": "2026-01-01T00:00:00.000Z", "runId": "run-demo", "caseId": "case-demo", "actionId": "a-0001", "tool": "question_asked", "input": {"question": "哪里不舒服？"}, "output": {"reply": "咳嗽"}, "durationMs": 10, "status": "success", "errorCode": null}
+{"ts": "2026-01-01T00:00:01.000Z", "runId": "run-demo", "caseId": "case-demo", "actionId": "a-0002", "tool": "chart_snapshot", "input": {}, "output": {"chiefComplaint": "咳嗽两天", "history": "两天前开始咳嗽", "pastHistory": "", "familyHistory": "", "allergy": "否认药物过敏史", "physicalExam": "", "instructions": "", "tests": [], "diagnosis": [], "prescriptions": [], "treatments": [], "remainingSeconds": 100, "timeBudgetExhausted": false}, "durationMs": 10, "status": "success", "errorCode": null}
+{"ts": "2026-01-01T00:00:02.000Z", "runId": "run-demo", "caseId": "case-demo", "actionId": "a-0003", "tool": "case_submitted", "input": {}, "output": {"timeBudgetExhausted": false, "remainingSeconds": 100}, "durationMs": 10, "status": "success", "errorCode": null}
+```
+
+按上面的公式评分，得到输出结构（`scoreVersion: 1`；`rubricHash` 与 `snapshotHash` 都是真实计算值）：
 
 ```json
 {
@@ -149,15 +173,20 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl [--o
   "reason": null,
   "rubricId": "rubric-demo",
   "rubricVersion": 1,
-  "rubricHash": "…64 位十六进制…",
+  "rubricHash": "0678f7780be11b665448f7f3fe6dc12470f355dafa7ce05b75f34c26b4dfa311",
   "caseId": "case-demo",
   "runId": "run-demo",
-  "snapshotRef": {"actionId": "a-0002", "ts": "2026-01-01T00:00:00.000Z"},
-  "snapshotHash": "…64 位十六进制…",
+  "snapshotRef": {
+    "actionId": "a-0002",
+    "ts": "2026-01-01T00:00:01.000Z"
+  },
+  "snapshotHash": "214d04801caa6041463eaaf4127f8445f817fb443d9f4ff626623e98b9b78874",
   "rawScore": 0.4,
   "finalScore": 0.16,
   "passed": false,
-  "criticalMissed": ["c-safety"],
+  "criticalMissed": [
+    "c-safety"
+  ],
   "totalWeight": 10,
   "metWeight": 4,
   "judgeVersion": null,
@@ -173,7 +202,12 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl [--o
       "met": true,
       "possible": true,
       "evidence": [
-        {"kind": "field_contains", "target": "allergy", "met": true, "text": "否认"}
+        {
+          "kind": "field_contains",
+          "target": "allergy",
+          "met": true,
+          "text": "否认"
+        }
       ]
     },
     {
@@ -187,7 +221,12 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl [--o
       "met": false,
       "possible": false,
       "evidence": [
-        {"kind": "field_contains", "target": "allergy", "met": false, "text": "已核对"}
+        {
+          "kind": "field_contains",
+          "target": "allergy",
+          "met": false,
+          "text": "已核对"
+        }
       ]
     }
   ]
@@ -196,7 +235,7 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl [--o
 
 - `status` 为 `graded` 时，`rawScore`、`finalScore`、`passed`、`criticalMissed`、`metWeight` 都有值，每条判据的 `met` 是布尔值，`possible` 与 `met` 相同。
 - `status` 为 `ungraded` 时，上面这些字段是 `null`，`reason` 是 `missing_snapshot` / `invalid_snapshot` / `judge_unavailable` 之一；判据仍列出（`missing_snapshot` / `invalid_snapshot` 时所有判据 `met` 与 `possible` 为 `null`、证据为空；`invalid_snapshot` 的 `snapshotRef` 指向那个坏快照事件）；`judge_unavailable` 时未判定判据的 `met` 为 `null`、`possible` 说明它是否仍有可能满足。
-- 证据里来自快照、trace、judge 或 rubric 参数的文本先脱敏再截到 200 字符；来自文本片段的证据（正则匹配、judge 引用）按**整段原文**的上下文脱敏：片段与任何敏感区间重叠时整段换成占位符（例如 `(?<=Bearer )\S+` 或 judge 只引用凭据部分，得到的都是 `[TOKEN]`）。`runId`、`snapshotRef`、`judgeVersion`、判据标题同样先脱敏再截断；每条判据最多列 50 条证据，超过时该判据带 `evidenceTruncated: true`。
+- 证据里来自快照、trace、judge 或 rubric 参数的文本先脱敏（孤代理字符替换为 U+FFFD）再截到 200 字符；来自文本片段的证据（正则匹配、judge 引用、逐字引用、包含文本）按**整段原文**的上下文脱敏：片段与任何敏感区间重叠时整段换成占位符（例如中文紧邻 `Bearer` 凭据、`(?<=Bearer )\S+` 或 judge 只引用凭据部分，得到的都是 `[TOKEN]`）。`field_regex` 证据只带脱敏后的 `match`，不重复输出 rubric 里的 `pattern`。`runId`、`snapshotRef`、`judgeVersion`、判据标题同样先脱敏再截断；每条判据最多列 50 条证据，超过时该判据带 `evidenceTruncated: true`，但决定 `met`/`possible` 的关键证据（首个满足项、首个未满足项、软未知或硬未知项）会保留在列表里。
 - `criteria` 始终按 rubric 顺序；判据结果包含派生后的 `weight` 与 `critical`。
 
 ## 可选 LLM judge
@@ -209,7 +248,7 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl \
   [--judge-version <版本名>] [--judge-timeout <秒>] [--judge-cache <目录>]
 ```
 
-- `--judge-version` 省略时用命令参数的 SHA-256 前 16 位生成 `cmd-<hex>`；改了模型或提示词时应显式传入有意义的版本名。结果顶层记录 `judgeVersion`，每条 `llm_judge` 证据也带 `judgeVersion`。
+- `--judge-version` 省略时用命令参数的 SHA-256 前 16 位生成 `cmd-<hex>`；改了模型或提示词时应显式传入有意义的版本名。结果顶层记录 `judgeVersion`，每条 `llm_judge` 证据也带 `judgeVersion`。评分开始时安全读取一次 `judge.version` 并固定在上下文里，顶层版本、证据版本与缓存 key 使用同一个值；`version` 属性访问抛其它异常时按不可用处理（固定 `judge_failed` 文本，不转发异常文本），缺失或不是非空字符串仍是工具错误（退出码 2）。
 - `--judge-timeout` 默认 60 秒，最大 600 秒；超时会杀掉直接子进程并把判据判为未知（不清理它再派生的进程）。
 - 只有 `--judge-cmd` 时才能用其它三个 judge 选项，否则报错（退出码 2）。
 
@@ -221,9 +260,9 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl \
   - `met` 为 `true` 时 `quote` 必须非空，且逐字出现在 `text` 中；
   - `met` 为 `false` 时 `quote` 可以为空，若非空也必须逐字出现在 `text` 中。
 - 非零退出码、超时、响应超过 64 KiB、非 UTF-8、非法 JSON、字段不符、引用不逐字、请求未能完整送达 → 判据未知 → 整体 `ungraded`（`reason: "judge_unavailable"`）。证据带 `errorCode`：`judge_disabled`（未提供 judge）、`target_text_too_long`（目标字段太长）、`target_text_empty`（目标字段为空，判为不满足）、`judge_failed`（子进程失败或判定无效），`error` 为固定说明文本，不转发异常文本或 judge 原始输出。任何 judge 调用异常（含自定义 Judge 抛出的异常）都转为未知；只有缓存写入失败按工具错误退出（退出码 2）。
-- 子进程的 stderr 丢弃；stdout 用增量读取在运行期间有界检查（累计超过 64 KiB 立即终止进程），不使用临时文件；写线程跟踪请求是否完整发送，未写完的请求不采纳响应；读完写线程与读线程都有短超时上限，主线程不会关闭仍被阻塞线程持有的管道，也不会因 judge 派生的继承进程而突破超时。
+- 子进程的 stderr 丢弃；stdout 用增量读取在运行期间有界检查（累计超过 64 KiB 立即终止进程），不使用临时文件；写请求跟踪是否完整送达，未写完的请求不采纳响应。POSIX 上用 `selectors` 与非阻塞管道统一管理读写和同一个绝对截止时间，不创建常驻线程：读取发生错误（不是明确读到 EOF）视为响应不可信并报 `judge_failed`；子进程退出后若它派生的进程仍持有 stdout 管道，在短暂宽限窗口（约 0.2 秒）内报「output did not close」，不会等满超时；超时或超限时杀掉直接子进程并关闭本端管道。其它平台回退到有界读取/发送线程，并限制同时遗留的阻塞线程数量。
 
-缓存（可选，`--judge-cache <目录>`）：key = SHA-256（规范化 JSON 数组：`rubricHash`、`snapshotHash`、`judgeVersion`、判据 id、规范化条件文本），避免字段内换行造成碰撞。每个判定存成 `<目录>/<key>.json`，内容只有判定、引用在目标文本里的 `quoteStart` / `quoteEnd`、引用的 SHA-256，以及覆盖这些字段的 `checksum`，**不保存引用原文**；命中时先核对 `checksum`，再从快照 hash 绑定的同一文本还原引用并核对 hash 与逐字引用，证据带 `cached: true`。缓存目录会先归一化；必须是当前用户拥有、组与其他用户不可写的真实目录（不能是符号链接），新建目录权限 0700、条目 0600；读取用目录描述符固定目录身份（`O_DIRECTORY | O_NOFOLLOW`）、非阻塞打开且只接受普通文件；写入在同一目录描述符下用临时文件 + 原子替换，不跟随符号链接，拒绝覆盖 rubric / trace / 评分输出文件。损坏、key 不符、checksum / 区间 / hash 不符的条目会被忽略并重新调用 judge；写入失败是工具错误（退出码 2）。
+缓存（可选，`--judge-cache <目录>`）：key = SHA-256（规范化 JSON 数组：`rubricHash`、`snapshotHash`、`judgeVersion`、判据 id、规范化条件文本），避免字段内换行造成碰撞。每个判定存成 `<目录>/<key>.json`，内容只有判定、引用在目标文本里的 `quoteStart` / `quoteEnd`、引用的 SHA-256，以及覆盖这些字段的 `checksum`，**不保存引用原文**；命中时先核对 `checksum`，再从快照 hash 绑定的同一文本还原引用并核对 hash 与逐字引用，证据带 `cached: true`。缓存目录会先归一化；必须是当前用户拥有、组与其他用户不可写的真实目录（不能是符号链接），新建目录权限 0700、条目 0600；读取用目录描述符固定目录身份（`O_DIRECTORY | O_NOFOLLOW`）、非阻塞打开，条目必须是普通文件、属于当前用户、组与其他用户不可写且只有 1 个硬链接（否则按未命中处理）；写入在同一目录描述符下用临时文件 + 原子替换，不跟随符号链接，拒绝覆盖 rubric / trace / 评分输出文件。损坏、key 不符、checksum / 区间 / hash 不符的条目会被忽略并重新调用 judge；写入失败是工具错误（退出码 2）。
 
 ## `lint-rubric`
 
@@ -231,7 +270,7 @@ uv run python -m clinic_eval score --rubric rubric.json --trace trace.jsonl \
 uv run python -m clinic_eval lint-rubric rubric.json [--case case.json] [--reference-run trace.jsonl] [--baseline previous.json] [--freeze]
 ```
 
-输出 JSON 报告；有问题（`problems` 非空）退出码 1，否则 0；文件读不了、JSON 非法、case/trace 文件格式坏是退出码 2。警告（`warnings`）不影响退出码，也不阻止冻结。报告里的消息与判据 id 先脱敏再输出；rubric 含隐私内容在解析时直接判 `invalid_rubric`。参考运行过不了 `validate` 时只报告 `reference_invalid` 并跳过评分；冻结 rubric 的 hash 不符时只报告 `hash_mismatch` 并跳过评分——这些情况保留结构化 problems、退出码 1，而不是让评分器前置条件抛成工具错误。
+输出 JSON 报告；有问题（`problems` 非空）退出码 1，否则 0；文件读不了、JSON 非法、case/trace 文件格式坏是退出码 2。警告（`warnings`）不影响退出码，也不阻止冻结。报告里的消息与判据 id 先脱敏再输出；rubric 含隐私内容在解析时直接判 `invalid_rubric`。参考运行过不了 `validate` 时报告 `reference_invalid` 并跳过评分（如果该病例也没有成功提交，`reference_not_submitted` 仍会独立报告，因为那条检查不依赖 trace 是否合法）；冻结 rubric 的 hash 不符时只报告 `hash_mismatch` 并跳过评分——这些情况保留结构化 problems、退出码 1，而不是让评分器前置条件抛成工具错误。
 
 检查项：
 
@@ -242,7 +281,7 @@ uv run python -m clinic_eval lint-rubric rubric.json [--case case.json] [--refer
 | 病例 | `case_mismatch` | rubric 与 `--case` 的 `caseId` 不同 |
 | 病例 | `case_reference_mismatch` | `--case` 的 `rubricRef` 指向别的 rubricId |
 | 目录 | `unknown_catalog_reference` | `list_includes` 的 `match` 里身份字段（`tests`/`diagnosis`/`treatments` 的 `name`，`prescriptions` 的 `medication`）不在病例目录里，或不是字符串 |
-| 矛盾 | `contradiction` | 同一 `and` 路径（穿过嵌套 `and` 组展开，不进入 `or` 分支）内：同字段 `field_equals` 要求不同值；`field_equals` 的值不满足同字段的 `field_contains` / `evidence_quote` / `field_regex`；`action_exists` 与 `action_absent` 对同一工具且前者匹配的每条事件必然命中后者的过滤条件 |
+| 矛盾 | `contradiction` | 同一 `and` 路径上的约束不可同时满足：祖先 `and` 的约束会传入每个 `or` 分支，所有分支均不可满足才报告。包括同字段 `field_equals` 要求不同值；`field_equals` 的值不满足同字段的 `field_contains` / `evidence_quote` / `field_regex`；`field_equals` 为空串且同字段有 `llm_judge`（空目标恒不满足）；`action_exists` 的每种默认/指定状态都被一个或多个 `action_absent` 对同一工具及兼容过滤条件覆盖。为防指数展开，展开节点数有预算，预算用完时保守地视为可满足（不误报） |
 | 参考运行 | `reference_invalid` | `--reference-run` 的 trace 过不了 `validate` |
 | 参考运行 | `reference_not_submitted` | 参考运行里该病例没有成功的提交 |
 | 参考运行 | `reference_ungraded` | 参考运行缺快照或快照不合法 |
@@ -255,9 +294,9 @@ uv run python -m clinic_eval lint-rubric rubric.json [--case case.json] [--refer
 | 历史 | `version_not_incremented` | 判据内容改变后 `version` 不等于 baseline 的 `version + 1` |
 | 历史 | `version_changed_without_edit` | 判据内容未变但 `version` 变了 |
 
-`--baseline <previous.json>`：校验 rubric 历史（baseline 必须是已冻结且 hash 通过的 rubric）。同一 `rubricId` 下：判据内容变化时 `version` 必须是 baseline 的 `version + 1`；内容未变时 `version` 不得变；`caseId` 不能更换；不同 `rubricId` 报 `baseline_mismatch`。CI 可以在目标分支取出上一版冻结 rubric 传给 `--baseline`，强制版本递增与已冻结内容不可变。
+`--baseline <previous.json>`：校验 rubric 历史（baseline 必须是已冻结且 hash 通过的 rubric）。判据内容按与规范 hash 一致的方式（规范 JSON，布尔值与数字严格区分，`true` 与 `1` 不同，`1` 与 `1.0` 也按不同 JSON 字面处理）比较。同一 `rubricId` 下：判据内容变化时 `version` 必须是 baseline 的 `version + 1`；内容未变时 `version` 不得变；`caseId` 不能更换；不同 `rubricId` 报 `baseline_mismatch`。CI 可以在目标分支取出上一版冻结 rubric 传给 `--baseline`，强制版本递增与已冻结内容不可变。
 
-`--freeze`：`problems` 为空时把 `frozen: true` 与计算出的 hash 写回 rubric 文件；已冻结且校验通过时不重写（`written: false`）；有 `problems` 时退出码 1、`written: false`、文件不动；lint 期间 rubric 文件被修改或替换时拒绝写回（退出码 2）。推荐的冻结顺序是先用 `--case`、`--reference-run` 与 `--baseline` 跑过，再加 `--freeze`。
+`--freeze`：`problems` 为空时把 `frozen: true` 与计算出的 hash 写回 rubric 文件；已冻结且校验通过时不重写（`written: false`）；有 `problems` 时退出码 1、`written: false`、文件不动；写回在目标锁内进行，临时文件写好后、替换紧前再核对文件身份与内容摘要，lint 期间文件被修改或替换时拒绝写回（退出码 2）。推荐的冻结顺序是先用 `--case`、`--reference-run` 与 `--baseline` 跑过，再加 `--freeze`。
 
 ## `compare`
 
@@ -270,14 +309,14 @@ uv run python -m clinic_eval compare baseline.json current.json [--output delta.
 - **评分结果**（两份 `score` 输出）：总体表（状态、`rawScore`、`finalScore`、`passed`、`criticalMissed`、权重）加逐条判据表（按 id 对齐；`改善` / `退化`）。`rubricHash` 或 `caseId` 不同时给出警告并标记 `comparable: false`，这类对比不是配对比较。
 - **trace 摘要**（两份 `analyze` 输出）：总体指标（事件数、病例数、失败事件数、工程失效总数、完整率、零时长率）、按失效码的计数变化、逐病例数值指标与状态变化；病例集合不同时给出警告。
 
-`--output` 省略时把 Markdown 表打印到 stdout；给出时原子写入并在 stdout 输出 `{"output", "kind", "comparable", "warnings"}`，且 `--output` 不得指向任一输入文件。输入必须自洽：评分结果会核对每条判据的权重、`critical`、`possible`、证据与 `met` 的关系、`totalWeight`、`metWeight`、`criticalMissed`、`rawScore`、`finalScore` 与 `passed`；graded 结果必须带快照 hash 与 `snapshotRef`；同一 `rubricHash` 的两份结果必须一致描述同一 rubricId、版本、病例与判据定义，否则按坏文档拒绝；`missing_snapshot` / `invalid_snapshot` 的判据必须全部未定且证据为空。摘要会核对 `schemaCompleteness` 字段齐全、比例能由整数事件数按 4 位小数舍入得到，以及 `questionCount <= questionAttemptCount == len(questions)`、`testsResulted <= testsOrdered`。不一致或不符合 `score` / `analyze` 结构时按工具错误退出（退出码 2），不会把坏文档当成零分对比。Markdown 单元格转义 `*`、反引号、`~`、词边界 `_`、链接方括号与表格竖线；`criticalMissed` 变化列中的判据 id 同样转义。
+`--output` 省略时把 Markdown 表打印到 stdout；给出时原子写入并在 stdout 输出 `{"output", "kind", "comparable", "warnings"}`，且 `--output` 不得指向任一输入文件。输入必须自洽：评分结果会核对每条判据的权重、`critical`、`possible`、证据与 `met` 的关系、`totalWeight`、`metWeight`、`criticalMissed`、`rawScore`、`finalScore` 与 `passed`；证据按 8 种条件分别校验结构与可推导关系（例如 `action_exists` / `action_absent` 的 `count > 0` / `== 0` 必须与 `met` 一致，`list_includes` 的命中必须带非负 `index`，`llm_judge` 判定需带 `quote` 与 `cached`、错误码限定在已知集合）；未定判据必须含未知证据，`possible: false` 必须含 `target_text_too_long` 证据，`possible: true` 必须含软未知证据；graded 结果必须带快照 hash 与 `snapshotRef`；同一 `rubricHash` 的两份结果必须一致描述同一 rubricId、版本、病例、判据定义，且双方对应判据首条证据的 `kind` 与 `target` 一致，否则按坏文档拒绝；`missing_snapshot` / `invalid_snapshot` 的判据必须全部未定且证据为空。摘要会核对 `schemaCompleteness` 字段齐全、比例能由整数事件数按 4 位小数舍入得到，`questionCount <= questionAttemptCount <= eventCount == len(questions)`，问题记录是 `{ts, question}` 对象，以及 `finalState` 重算的检查数（总数与已出结果数）、诊断列表、处方数、治疗数、嘱托字数；没有快照的病例这些统计必须全为 0 / 空列表。不一致或不符合 `score` / `analyze` 结构时按工具错误退出（退出码 2），不会把坏文档当成零分对比。Markdown 单元格转义方括号 `[` `]`、`*`、反引号、`~`、词边界 `_`、HTML 与表格竖线（链接与图片标记无法成形）；摘要元数据以普通文本展示，不再套反引号代码区间；`criticalMissed` 变化列与警告中的判据 id 同样转义。
 
 ## 已知限制
 
 - 评分一次针对一个 rubric 与一个病例；多样本运行需要逐病例调用 `score`，再由使用方汇总或逐对 `compare`。
 - `field_regex` 的正则由 rubric 作者提供，Python `re` 没有超时；复杂回溯型表达式可能拖慢 lint 与评分。
-- `llm_judge` 的结果取决于外部 judge，本质上不确定；缓存键绑定 rubric hash、快照 hash、judge 版本与判据，改任何一项都会重新调用；条目的 checksum 能发现意外损坏，缓存目录的所有者/权限限制阻止其他用户写入，但同一用户主动篡改缓存不在防护范围内。judge 进程由本地用户信任的命令行启动，不经 shell，但不限制子进程的网络访问或继承的环境变量；超时只终止直接子进程，不清理它再派生的进程。
+- `llm_judge` 的结果取决于外部 judge，本质上不确定；缓存键绑定 rubric hash、快照 hash、judge 版本与判据，改任何一项都会重新调用；条目的 checksum 能发现意外损坏，缓存目录与条目的所有者/权限/硬链接检查阻止其他用户写入或预置缓存，但同一用户主动篡改缓存不在防护范围内（checksum 没有密钥）。judge 进程由本地用户信任的命令行启动，不经 shell，但不限制子进程的网络访问或继承的环境变量；超时只终止直接子进程，不清理它再派生的进程。
 - 证据文本截到 200 字符且先脱敏；需要原文时请查看 trace 与 `chart_snapshot`。
 - 参考运行的可达性只由 `lint-rubric --reference-run` 检查；`score` 不强制 trace 通过 `validate`（缺快照的 trace 会得到 `ungraded` 而不是报错）。
 - 冻结与打分保证的是「内容与文件内记录的 hash 一致」「评分结果绑定 hash」以及「旧结果保留旧 hash」。不带 `--baseline` 时工具没有历史版本记录：作者删掉 `frozen` 与 `hash` 后，即使不加 `version` 也能重新冻结出同版本号的新内容；在仓库里用 `lint-rubric --baseline` 对比上一版冻结 rubric（CI 从目标分支取出）才能强制版本递增。
-- `--freeze` 写回前会重新核对文件身份与内容摘要，但核对与原子替换之间仍有极窄的本机竞态窗口。
+- `--freeze` 与 `score` 覆盖已有结果都在临时文件准备好、原子替换紧前重新核对文件身份与内容摘要，并配合目标锁；核对与原子替换之间仍有极窄的本机竞态窗口。

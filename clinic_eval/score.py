@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from . import PROG
-from .common import emit_json, ensure_distinct_output, is_number, load_json, load_jsonl, new_file_mode
+from .common import emit_json, ensure_distinct_output, is_number, load_jsonl, new_file_mode, parse_json
 from .judge import (
     DEFAULT_TIMEOUT,
     MAX_JUDGE_TEXT,
@@ -40,9 +40,10 @@ from .judge import (
     cache_key,
     verify_verdict,
 )
-from .privacy import masked_slice, safe_mask
+from .privacy import masked_slice, safe_mask, sanitize
 from .rubric import (
     CATEGORIES,
+    CONDITION_KINDS,
     Condition,
     ConditionGroup,
     Criterion,
@@ -54,7 +55,7 @@ from .rubric import (
     load_rubric,
     parse_rubric,
 )
-from .schema import case_id, event_type, is_submission, validate_chart
+from .schema import VALID_STATUS, case_id, event_type, is_submission, validate_chart
 
 SCORE_VERSION = 1
 PASS_THRESHOLD = Fraction(3, 4)
@@ -70,7 +71,7 @@ def _clip(value: Any, limit: int = MAX_EVIDENCE_TEXT) -> Any:
     """Mask sensitive patterns, then shorten; strings only, other scalars pass through."""
     if not isinstance(value, str):
         return value
-    masked = safe_mask(value)
+    masked = safe_mask(sanitize(value))
     return masked if len(masked) <= limit else masked[:limit] + "…"
 
 
@@ -177,6 +178,7 @@ class _Context:
     snapshot_hash: str
     events: list[dict[str, Any]]
     judge: Judge | None
+    judge_version: str | None
     cache: JudgeCache | None
 
 
@@ -184,7 +186,7 @@ def _eval_judge(
     condition: Condition, base: dict[str, Any], ctx: _Context, criterion: Criterion
 ) -> tuple[bool | None, bool, dict[str, Any]]:
     text = ctx.snapshot[condition.target]
-    version = ctx.judge.version if ctx.judge is not None else None
+    version = ctx.judge_version
     shown_version = _clip(version, 100) if version is not None else None
     if len(text) > MAX_JUDGE_TEXT:
         return (
@@ -224,7 +226,18 @@ def _eval_judge(
                 "judgeVersion": None,
             },
         )
-    assert version is not None
+    if version is None:
+        return (
+            None,
+            True,
+            {
+                **base,
+                "met": None,
+                "error": "judge failed",
+                "errorCode": "judge_failed",
+                "judgeVersion": None,
+            },
+        )
     request = {
         "kind": "llm_judge",
         "rubric": {"rubricId": ctx.rubric.rubric_id, "version": ctx.rubric.version, "hash": ctx.rubric.hash},
@@ -319,7 +332,6 @@ def _eval_leaf(condition: Condition, ctx: _Context, criterion: Criterion) -> tup
             {
                 **base,
                 "met": met,
-                "pattern": _clip(condition.params["pattern"]),
                 "match": _clip_span(actual, match.start(), match.end()) if match is not None else None,
             },
         )
@@ -390,7 +402,7 @@ def _eval_node(
                     undecided = True
                 if not child_possible:
                     possible = False
-            return (None if undecided else True), (True if undecided is False else possible)
+            return (None if undecided else True), (True if not undecided else possible)
         undecided = False
         possible = False
         for child in node.items:
@@ -409,6 +421,53 @@ def _eval_node(
     return met, possible
 
 
+def _required_evidence_indices(evidence: list[dict[str, Any]], met: bool | None, possible: bool | None) -> set[int]:
+    """Evidence positions that decide the criterion and must survive truncation."""
+    required: set[int] = set()
+    if met is True:
+        for index, item in enumerate(evidence):
+            if item.get("met") is True:
+                required.add(index)
+                break
+    elif met is False:
+        for index, item in enumerate(evidence):
+            if item.get("met") is False:
+                required.add(index)
+                break
+    else:
+        soft_index: int | None = None
+        hard_index: int | None = None
+        for index, item in enumerate(evidence):
+            if item.get("met") is None:
+                if item.get("errorCode") == "target_text_too_long":
+                    if hard_index is None:
+                        hard_index = index
+                elif soft_index is None:
+                    soft_index = index
+        if possible is False:
+            chosen = hard_index if hard_index is not None else soft_index
+        else:
+            chosen = soft_index if soft_index is not None else hard_index
+        if chosen is not None:
+            required.add(chosen)
+    return required
+
+
+def _select_evidence(evidence: list[dict[str, Any]], met: bool | None, possible: bool | None) -> list[dict[str, Any]]:
+    """Keep the displayed evidence list bounded without dropping the deciding item."""
+    if len(evidence) <= MAX_EVIDENCE_ITEMS:
+        return list(evidence)
+    required = _required_evidence_indices(evidence, met, possible)
+    chosen = sorted(required)
+    for index in range(len(evidence)):
+        if len(chosen) >= MAX_EVIDENCE_ITEMS:
+            break
+        if index not in required:
+            chosen.append(index)
+    chosen.sort()
+    return [evidence[index] for index in chosen[:MAX_EVIDENCE_ITEMS]]
+
+
 def _criterion_entry(
     criterion: Criterion, met: bool | None, possible: bool | None, evidence: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -422,7 +481,7 @@ def _criterion_entry(
         "critical": criterion.critical,
         "met": met,
         "possible": possible,
-        "evidence": evidence[:MAX_EVIDENCE_ITEMS],
+        "evidence": _select_evidence(evidence, met, possible),
     }
     if len(evidence) > MAX_EVIDENCE_ITEMS:
         entry["evidenceTruncated"] = True
@@ -492,14 +551,30 @@ def score_events(
     rubric = _verified_rubric(rubric)
     if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
         raise ValueError("events must be a list of objects")
-    if judge is not None and (not isinstance(getattr(judge, "version", None), str) or not judge.version.strip()):
-        raise ValueError("judge must expose a non-empty version string")
+    judge_version: str | None = None
+    if judge is not None:
+        try:
+            candidate = judge.version
+        except AttributeError:
+            raise ValueError("judge must expose a non-empty version string") from None
+        except Exception:
+            # A dynamic version property that fails makes the judge unavailable
+            # at scoring time; the original exception text is never surfaced.
+            candidate = None
+        else:
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise ValueError("judge must expose a non-empty version string")
+            judge_version = candidate
     if cache is not None and not isinstance(cache, JudgeCache):
         raise ValueError("cache must be a JudgeCache")
     authoritative = [event for event in events if is_authoritative(event)]
     for event in authoritative:
-        if not isinstance(event.get("status"), str):
-            raise ValueError("event status must be a string")
+        event_status = event.get("status")
+        if not isinstance(event_status, str) or event_status not in VALID_STATUS:
+            raise ValueError("event status must be a known status")
+        event_run_id = event.get("runId")
+        if event_run_id is not None and (not isinstance(event_run_id, str) or not event_run_id.strip()):
+            raise ValueError("event runId must be null or a non-empty string")
     run_ids = {value for event in authoritative for value in (event.get("runId"),) if isinstance(value, str) and value}
     if len(run_ids) > 1:
         raise ValueError("mixed runId values in the trace")
@@ -523,7 +598,7 @@ def score_events(
         "criticalMissed": None,
         "totalWeight": total_weight,
         "metWeight": None,
-        "judgeVersion": _clip(judge.version, 100) if judge is not None else None,
+        "judgeVersion": _clip(judge_version, 100) if judge is not None and judge_version is not None else None,
         "criteria": _blank_criteria(rubric),
     }
     if snapshot_event is None:
@@ -538,7 +613,7 @@ def score_events(
         result["reason"] = "invalid_snapshot"
         return result
     result["snapshotHash"] = digest
-    ctx = _Context(rubric, snapshot, digest, evidence_events, judge, cache)
+    ctx = _Context(rubric, snapshot, digest, evidence_events, judge, judge_version, cache)
     criteria_results: list[dict[str, Any]] = []
     undecided = False
     for criterion in rubric.criteria:
@@ -566,6 +641,78 @@ def score_events(
         metWeight=met_weight,
     )
     return result
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_evidence_item(item: dict[str, Any], where: str) -> None:
+    """Check one evidence object against the shape its condition kind produces."""
+    kind = item.get("kind")
+    met = item.get("met")
+    if kind not in CONDITION_KINDS:
+        raise ValueError(f"{where}.kind must be a known condition kind")
+    if kind == "field_equals":
+        if (
+            not isinstance(met, bool)
+            or not isinstance(item.get("expected"), str)
+            or not isinstance(item.get("actual"), str)
+        ):
+            raise ValueError(f"{where} has an invalid field_equals shape")
+    elif kind == "field_contains":
+        if not isinstance(met, bool) or not isinstance(item.get("text"), str):
+            raise ValueError(f"{where} has an invalid field_contains shape")
+    elif kind == "field_regex":
+        if (
+            not isinstance(met, bool)
+            or "match" not in item
+            or not (item.get("match") is None or isinstance(item.get("match"), str))
+        ):
+            raise ValueError(f"{where} has an invalid field_regex shape")
+    elif kind == "evidence_quote":
+        if not isinstance(met, bool) or not isinstance(item.get("quote"), str):
+            raise ValueError(f"{where} has an invalid evidence_quote shape")
+    elif kind == "list_includes":
+        if not isinstance(met, bool) or not isinstance(item.get("match"), dict) or "index" not in item:
+            raise ValueError(f"{where} has an invalid list_includes shape")
+        index = item.get("index")
+        if met is True:
+            if not _is_int(index) or index < 0:
+                raise ValueError(f"{where}: a met list_includes needs a nonnegative index")
+        elif index is not None:
+            raise ValueError(f"{where}: an unmet list_includes must have a null index")
+    elif kind in ("action_exists", "action_absent"):
+        count = item.get("count")
+        if not isinstance(met, bool) or not _is_int(count) or count < 0:
+            raise ValueError(f"{where} has an invalid {kind} shape")
+        expected = count > 0 if kind == "action_exists" else count == 0
+        if met is not expected:
+            raise ValueError(f"{where}: count contradicts met")
+    else:  # llm_judge
+        code = item.get("errorCode")
+        if code is not None and not isinstance(code, str):
+            raise ValueError(f"{where}.errorCode must be a string or absent")
+        if item.get("judgeVersion") is not None and not isinstance(item.get("judgeVersion"), str):
+            raise ValueError(f"{where}.judgeVersion must be a string or null")
+        if met is None:
+            if code not in ("judge_disabled", "judge_failed", "target_text_too_long") or not isinstance(
+                item.get("error"), str
+            ):
+                raise ValueError(f"{where}: an undetermined judge item needs a known errorCode and error")
+        elif isinstance(met, bool):
+            if code == "target_text_empty":
+                if met is not False or not isinstance(item.get("error"), str):
+                    raise ValueError(f"{where}: target_text_empty evidence must be met=false")
+            elif code is None:
+                if not isinstance(item.get("quote"), str) or not isinstance(item.get("cached"), bool):
+                    raise ValueError(f"{where}: judge verdict evidence needs quote and cached")
+                if met and not item["quote"]:
+                    raise ValueError(f"{where}: a met judge verdict needs a non-empty quote")
+            else:
+                raise ValueError(f"{where}: a decided judge verdict must not carry an errorCode")
+        else:
+            raise ValueError(f"{where}.met must be a boolean or null")
 
 
 def check_score_result(document: Any, what: str = "score result") -> None:
@@ -694,6 +841,8 @@ def check_score_result(document: Any, what: str = "score result") -> None:
             raise ValueError(f"{where}.evidence must be a list of evidence objects")
         if len(evidence) > MAX_EVIDENCE_ITEMS:
             raise ValueError(f"{where}.evidence holds more than {MAX_EVIDENCE_ITEMS} items")
+        for evidence_position, item in enumerate(evidence):
+            _check_evidence_item(item, f"{where}.evidence[{evidence_position}]")
         truncated = entry.get("evidenceTruncated")
         if truncated is not None and (truncated is not True or len(evidence) != MAX_EVIDENCE_ITEMS):
             raise ValueError(f"{where}.evidenceTruncated is inconsistent with the evidence list")
@@ -752,15 +901,25 @@ def check_score_result(document: Any, what: str = "score result") -> None:
         possible = entry.get("possible")
         if not isinstance(possible, bool):
             raise ValueError(f"{where}.possible must be a boolean")
-        if isinstance(met, bool):
-            if possible is not met:
-                raise ValueError(f"{where}.possible must match met")
-            if not entry["evidence"]:
-                raise ValueError(f"{where}: a decided criterion needs evidence")
-            if met and not any(item.get("met") is True for item in entry["evidence"]):
-                raise ValueError(f"{where}: a met criterion needs a satisfied evidence item")
-            if not met and not any(item.get("met") is False for item in entry["evidence"]):
-                raise ValueError(f"{where}: an unmet criterion needs a failed evidence item")
+        evidence = entry["evidence"]
+        if met is None:
+            unknown = [item for item in evidence if item.get("met") is None]
+            if not unknown:
+                raise ValueError(f"{where}: an undetermined criterion needs unknown evidence")
+            if possible is False:
+                if not any(item.get("errorCode") == "target_text_too_long" for item in unknown):
+                    raise ValueError(f"{where}: possible=false needs a target_text_too_long evidence item")
+            elif not any(item.get("errorCode") in ("judge_disabled", "judge_failed") for item in unknown):
+                raise ValueError(f"{where}: possible=true needs a soft-unknown evidence item")
+            continue
+        if possible is not met:
+            raise ValueError(f"{where}.possible must match met")
+        if not evidence:
+            raise ValueError(f"{where}: a decided criterion needs evidence")
+        if met and not any(item.get("met") is True for item in evidence):
+            raise ValueError(f"{where}: a met criterion needs a satisfied evidence item")
+        if not met and not any(item.get("met") is False for item in evidence):
+            raise ValueError(f"{where}: an unmet criterion needs a failed evidence item")
 
 
 def _parse_timeout(text: str | None) -> float | None:
@@ -773,8 +932,7 @@ def _parse_timeout(text: str | None) -> float | None:
     return value
 
 
-def _check_output_target(output: Path, rubric: Rubric) -> tuple[int, int] | None:
-    """Return the identity of a compatible existing score result, or None when absent."""
+def _read_output_state(output: Path) -> tuple[tuple[int, int, str], bytes] | None:
     try:
         info = os.lstat(output)
     except FileNotFoundError:
@@ -786,21 +944,47 @@ def _check_output_target(output: Path, rubric: Rubric) -> tuple[int, int] | None
             "refusing to overwrite an existing output that is not a regular file; choose another --output path"
         )
     try:
-        existing = load_json(output)
+        with output.open("rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError("output file changed while inspecting; choose another --output path")
+            data = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ValueError(f"cannot read existing output: {error.strerror or 'error'}") from None
+    state = (info.st_dev, info.st_ino, hashlib.sha256(data).hexdigest())
+    return state, data
+
+
+def _check_output_target(output: Path, rubric: Rubric) -> tuple[int, int, str] | None:
+    """Return the identity and content digest of a compatible existing score result, or None."""
+    loaded = _read_output_state(output)
+    if loaded is None:
+        return None
+    state, data = loaded
+    try:
+        existing = parse_json(data.decode("utf-8-sig"))
         check_score_result(existing)
-    except (OSError, ValueError, RecursionError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise ValueError(
             "refusing to overwrite an existing output that is not a score result; choose another --output path"
         ) from None
-    if existing.get("rubricHash") != rubric.hash:
+    if (
+        existing.get("rubricHash") != rubric.hash
+        or existing.get("rubricVersion") != rubric.version
+        or existing.get("rubricId") != _clip(rubric.rubric_id, 100)
+        or existing.get("caseId") != _clip(rubric.case_id, 200)
+    ):
         raise ValueError(
-            "refusing to overwrite a score result for a different rubric hash; choose another --output path"
+            "refusing to overwrite a score result with a different rubric hash, version, rubric id, or case; "
+            "choose another --output path"
         )
-    return (info.st_dev, info.st_ino)
+    return state
 
 
 @contextlib.contextmanager
-def _output_lock(output: Path) -> Any:
+def output_lock(output: Path) -> Any:
     """Serialize writers of the same normalized output path across processes."""
     try:
         import fcntl
@@ -838,7 +1022,7 @@ def _output_lock(output: Path) -> Any:
             os.close(fd)
 
 
-def _commit_result(output: Path, result: dict[str, Any], identity: tuple[int, int] | None) -> None:
+def _commit_result(output: Path, result: dict[str, Any], identity: tuple[int, int, str] | None) -> None:
     """Write the score result atomically; create exclusively or replace the verified target."""
     data = (json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -859,9 +1043,17 @@ def _commit_result(output: Path, result: dict[str, Any], identity: tuple[int, in
         else:
             try:
                 info = os.lstat(output)
+                if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != identity[:2]:
+                    raise ValueError("output file changed while scoring; refusing to overwrite")
+                with output.open("rb") as current:
+                    opened = os.fstat(current.fileno())
+                    existing = current.read()
+            except FileNotFoundError:
+                raise ValueError("output file changed while scoring; refusing to overwrite") from None
             except OSError:
                 raise ValueError("output file changed while scoring; refusing to overwrite") from None
-            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+            current_state = (opened.st_dev, opened.st_ino, hashlib.sha256(existing).hexdigest())
+            if current_state != identity:
                 raise ValueError("output file changed while scoring; refusing to overwrite")
             shutil.copymode(output, temp_path)
             os.replace(temp_path, output)
@@ -908,12 +1100,12 @@ def main(argv: list[str] | None = None) -> int:
     _check_output_target(output, rubric)
     events = load_jsonl(args.trace)
     result = score_events(rubric, events, judge=judge, cache=cache)
-    with _output_lock(output):
+    with output_lock(output):
         identity = _check_output_target(output, rubric)
         _commit_result(output, result, identity)
     emit_json(
         {
-            "output": str(output),
+            "output": safe_mask(str(raw_output)),
             "status": result["status"],
             "reason": result["reason"],
             "rawScore": result["rawScore"],

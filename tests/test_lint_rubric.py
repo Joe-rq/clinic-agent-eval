@@ -717,5 +717,83 @@ def load_json_text(output: str) -> object:
     return json.loads(output)
 
 
+class R3LintTests(unittest.TestCase):
+    def test_baseline_distinguishes_booleans_from_numbers(self) -> None:
+        base_doc = rubric_document(
+            criterion("c1", conditions=leaf("action_exists", "chart_read", output={"flag": True}))
+        )
+        changed_doc = rubric_document(
+            criterion("c1", conditions=leaf("action_exists", "chart_read", output={"flag": 1}))
+        )
+        self.assertNotEqual(parse_rubric(base_doc).hash, parse_rubric(changed_doc).hash)
+        baseline = parse_rubric(freeze_rubric(base_doc))
+        report = lint_document(changed_doc, baseline=baseline)
+        self.assertIn("version_not_incremented", codes(report))
+        bumped = lint_document({**changed_doc, "version": 2}, baseline=baseline)
+        self.assertTrue(bumped["ok"], bumped)
+        self.assertNotIn("version_changed_without_edit", codes(bumped))
+
+    def test_outer_and_constraints_reach_or_branches(self) -> None:
+        conditions = group(
+            "and",
+            leaf("field_equals", "allergy", value="a"),
+            group("or", leaf("field_equals", "allergy", value="b"), leaf("field_equals", "allergy", value="c")),
+        )
+        report = lint_document(rubric_document(criterion("c1", conditions=conditions)))
+        self.assertIn("contradiction", codes(report))
+        satisfiable = group(
+            "and",
+            leaf("field_equals", "allergy", value="a"),
+            group("or", leaf("field_equals", "allergy", value="a"), leaf("field_equals", "allergy", value="c")),
+        )
+        self.assertTrue(lint_document(rubric_document(criterion("c1", conditions=satisfiable)))["ok"])
+
+    def test_multiple_action_absent_leaves_cover_default_statuses(self) -> None:
+        covered = group(
+            "and",
+            leaf("action_exists", "chart_read"),
+            leaf("action_absent", "chart_read", status="success"),
+            leaf("action_absent", "chart_read", status="partial"),
+        )
+        self.assertIn("contradiction", codes(lint_document(rubric_document(criterion("c1", conditions=covered)))))
+        remaining = group(
+            "and",
+            leaf("action_exists", "chart_read"),
+            leaf("action_absent", "chart_read", status="success"),
+        )
+        self.assertTrue(lint_document(rubric_document(criterion("c1", conditions=remaining)))["ok"])
+
+    def test_empty_field_judge_conflicts_with_empty_equals(self) -> None:
+        conditions = group(
+            "and",
+            leaf("field_equals", "allergy", value=""),
+            leaf("llm_judge", "allergy", prompt="判断是否记录"),
+        )
+        self.assertIn("contradiction", codes(lint_document(rubric_document(criterion("c1", conditions=conditions)))))
+        only_judge = leaf("llm_judge", "allergy", prompt="判断是否记录")
+        self.assertTrue(lint_document(rubric_document(criterion("c1", conditions=only_judge)))["ok"])
+
+
+class R3FreezeTests(unittest.TestCase):
+    def test_freeze_checks_identity_after_temp_preparation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "rubric.json"
+            dump_json(path, rubric_document())
+            changed = rubric_document(criterion("c1", title="并发改过的标题"))
+            original = lint_module.shutil.copymode
+
+            def mutate_after_temp(src: object, dst: object) -> None:
+                path.write_text(lint_module.json.dumps(changed), encoding="utf-8")
+                original(src, dst)  # type: ignore[arg-type]
+
+            with mock.patch.object(lint_module.shutil, "copymode", mutate_after_temp):
+                code, output = run_cli("lint-rubric", str(path), "--freeze")
+            self.assertEqual(code, 2, output)
+            self.assertIn("changed while linting", output)
+            self.assertEqual(load_json(path), changed)
+            self.assertEqual([item.name for item in root.iterdir()], ["rubric.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

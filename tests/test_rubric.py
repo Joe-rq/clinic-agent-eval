@@ -391,5 +391,31 @@ class RubricHashTests(unittest.TestCase):
             parse_rubric({**document, "hash": wrong})
 
 
+class R3RubricPrivacyTests(unittest.TestCase):
+    def test_all_structured_cookie_shapes_are_rejected(self) -> None:
+        token = "synthetic" + "TokenXY"
+        shapes = [
+            {"Cookie": {"sid": token}},
+            {"Set-Cookie": [["sid=" + token]]},
+            {"headers": [["Cookie", token]]},
+            {"headers": [{"name": "Cookie", "value": token}]},
+        ]
+        for shape in shapes:
+            with self.subTest(shape=list(shape)):
+                document = rubric_document(criterion("c1", conditions=leaf("action_exists", "chart_read", input=shape)))
+                with self.assertRaises(ValueError):
+                    parse_rubric(document)
+
+    def test_bearer_after_chinese_text_is_rejected(self) -> None:
+        document = rubric_document(
+            criterion(
+                "c1",
+                conditions=leaf("field_contains", "history", text="认证" + "Bearer " + "synthetic" + "TokenXY"),
+            )
+        )
+        with self.assertRaises(ValueError):
+            parse_rubric(document)
+
+
 if __name__ == "__main__":
     unittest.main()

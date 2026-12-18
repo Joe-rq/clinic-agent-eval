@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from . import PROG
+from .analyze import _clip, _dict_items
 from .common import emit_json, ensure_distinct_output, is_number, load_json, write_text
 from .failures import failure_label
+from .schema import RESULTED
 
 # How a failure was identified, from the most to the least direct evidence.
 SOURCE_LABELS = {"tagged": "显式标签", "error_code": "错误码", "content": "内容", "audit": "审计"}
@@ -37,7 +39,7 @@ def fmt(value: Any) -> str:
     text = re.sub(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", r"\\_", text)
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = text.replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
-    return text.replace("](", "]\\(").replace("][", "]\\[")
+    return text.replace("[", "\\[").replace("]", "\\]")
 
 
 def format_duration(seconds: Any) -> str:
@@ -187,10 +189,47 @@ def check_summary(summary: Any, what: str) -> None:
                 raise ValueError(f"{where}.gapsGe60s: seconds must be a number")
         if case["questionCount"] > case["questionAttemptCount"]:
             raise ValueError(f"{where}: questionCount exceeds questionAttemptCount")
+        if case["questionAttemptCount"] > case["eventCount"]:
+            raise ValueError(f"{where}: questionAttemptCount exceeds eventCount")
         if len(case["questions"]) != case["questionAttemptCount"]:
             raise ValueError(f"{where}: questions does not match questionAttemptCount")
+        for position, question in enumerate(case["questions"]):
+            if (
+                not isinstance(question, dict)
+                or set(question) != {"ts", "question"}
+                or not isinstance(question.get("question"), str)
+                or (question.get("ts") is not None and not isinstance(question.get("ts"), str))
+            ):
+                raise ValueError(f"{where}.questions[{position}] has an invalid record shape")
         if case["testsResulted"] > case["testsOrdered"]:
             raise ValueError(f"{where}: testsResulted exceeds testsOrdered")
+        if final_state is None:
+            if (
+                case["testsOrdered"] != 0
+                or case["testsResulted"] != 0
+                or case["diagnosis"] != []
+                or case["prescriptionCount"] != 0
+                or case["treatmentCount"] != 0
+                or case["instructionsLength"] != 0
+            ):
+                raise ValueError(f"{where}: a case without a snapshot must have zero chart statistics")
+        else:
+            tests = _dict_items(final_state.get("tests"))
+            expected_ordered = len(tests)
+            expected_resulted = sum(item.get("status") == RESULTED for item in tests)
+            if case["testsOrdered"] != expected_ordered or case["testsResulted"] != expected_resulted:
+                raise ValueError(f"{where}: test counts do not match finalState")
+            expected_diagnosis = [_clip(item.get("name")) for item in _dict_items(final_state.get("diagnosis"))]
+            if json.dumps(case["diagnosis"], sort_keys=True, ensure_ascii=False) != json.dumps(
+                expected_diagnosis, sort_keys=True, ensure_ascii=False
+            ):
+                raise ValueError(f"{where}: diagnosis does not match finalState")
+            if case["prescriptionCount"] != len(_dict_items(final_state.get("prescriptions"))):
+                raise ValueError(f"{where}: prescriptionCount does not match finalState")
+            if case["treatmentCount"] != len(_dict_items(final_state.get("treatments"))):
+                raise ValueError(f"{where}: treatmentCount does not match finalState")
+            if case["instructionsLength"] != len(str(final_state.get("instructions") or "")):
+                raise ValueError(f"{where}: instructionsLength does not match finalState")
     failure_counts = summary.get("failureCounts")
     if not isinstance(failure_counts, dict) or not all(
         isinstance(key, str) and _nonneg_int(count) for key, count in failure_counts.items()

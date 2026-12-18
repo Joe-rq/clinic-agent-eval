@@ -243,5 +243,41 @@ class RegressionSixTests(unittest.TestCase):
         self.assertEqual(redact_text(text), "[PATH]")
 
 
+class R3StructuredCookieRedactionTests(unittest.TestCase):
+    def test_structured_cookie_shapes_redact_and_revalidate(self) -> None:
+        token = "synthetic" + "TokenXY"
+        event = envelope(
+            "chart_read",
+            output={
+                "headers": {"Cookie": {"sid": token, "nested": {"id": token}}},
+                "set-cookie": [["sid=" + token], {"name": "Cookie", "value": token}],
+                "pairs": [["Cookie", "sid=" + token]],
+                "objects": [{"key": "Cookie", "value": {"sid": token}}],
+            },
+        )
+        self.assertTrue(validate([event])[0])
+        cleaned = clean_event(event)
+        self.assertNotIn(token, json.dumps(cleaned))
+        self.assertEqual(validate([cleaned])[0], [])
+
+    def test_redacted_cookie_numbers_stay_clean(self) -> None:
+        event = envelope("chart_read", output={"headers": {"Cookie": {"sid": 12345}}})
+        self.assertTrue(validate([event])[0])
+        cleaned = clean_event(event)
+        self.assertEqual(validate([cleaned])[0], [])
+
+    def test_numeric_snapshot_fields_with_sensitive_content_are_refused(self) -> None:
+        total = int("138" + "00138000")
+        cases = [
+            {"treatments": [{"name": "proc-alpha", "frequency": "单次", "total": total}]},
+            {"prescriptions": [{"medication": "med-alpha", "dose": "138" + "00138000"}]},
+        ]
+        for snapshot in cases:
+            with self.subTest(keys=list(snapshot)):
+                event = envelope("chart_snapshot", output=snapshot)
+                with self.assertRaisesRegex(ValueError, "refusing to redact"):
+                    clean_event(event)
+
+
 if __name__ == "__main__":
     unittest.main()

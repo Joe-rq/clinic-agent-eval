@@ -630,5 +630,42 @@ class ValidateCliTests(unittest.TestCase):
             self.assertEqual(run_cli("validate", str(bad))[0], 1)
 
 
+class R3PrivacyShapesTests(unittest.TestCase):
+    def test_structured_cookie_shapes_are_detected(self) -> None:
+        token = "synthetic" + "TokenXY"
+        outputs = [
+            {"Cookie": {"sid": token}},
+            {"Cookie": {"sid": {"nested": token}}},
+            {"Set-Cookie": [["sid=" + token]]},
+            {"headers": {"Cookie": {"sid": token}}},
+            {"headers": [["Cookie", token]]},
+            {"headers": [["Cookie", "sid=" + token]]},
+            {"headers": [{"name": "Cookie", "value": token}]},
+            {"headers": [{"key": "set-cookie", "value": [token]}]},
+        ]
+        for output in outputs:
+            with self.subTest(output=list(output)):
+                errors, _ = validate([envelope("chart_read", output=output)])
+                self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
+
+    def test_placeholder_only_cookie_fields_are_clean(self) -> None:
+        for output in (
+            {"headers": {"Cookie": "[TOKEN]"}},
+            {"Cookie": {"sid": "[TOKEN]_2"}},
+            {"headers": [["Cookie", "[TOKEN]"]]},
+            {"headers": [{"name": "Cookie", "value": {"sid": "[TOKEN]"}}]},
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(validate([envelope("chart_read", output=output)])[0], [])
+
+    def test_bearer_next_to_non_ascii_text_is_detected(self) -> None:
+        token = "synthetic" + "TokenXY"
+        for prefix in ("认证", "认证：", "第一行\n", "（"):
+            text = prefix + "Bearer " + token
+            with self.subTest(prefix=prefix):
+                errors, _ = validate([envelope("chart_read", output={"note": text})])
+                self.assertTrue(any("token/cookie detected at output.note" in error for error in errors), errors)
+
+
 if __name__ == "__main__":
     unittest.main()

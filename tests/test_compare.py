@@ -317,7 +317,7 @@ class CompareCliTests(unittest.TestCase):
         code, printed = run_cli("compare", str(self.base_path), str(self.cur_path), "--output", str(output))
         self.assertEqual(code, 0, printed)
         summary = json.loads(printed)
-        self.assertEqual(summary["output"], str(output))
+        self.assertEqual(summary["output"], "[PATH]")
         self.assertEqual(summary["kind"], "score")
         self.assertTrue(summary["comparable"])
         self.assertEqual(summary["warnings"], 0)
@@ -349,6 +349,102 @@ class CompareCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         code, output = run_cli("compare", str(self.root / "missing.json"), str(self.cur_path))
         self.assertEqual(code, 2)
+
+
+class R3CompareValidationTests(unittest.TestCase):
+    def test_evidence_shape_contradictions_are_rejected(self) -> None:
+        action_rubric = frozen(criterion("c1", conditions=leaf("action_exists", "tests_ordered")))
+        ordered = envelope(
+            "tests_ordered",
+            action="o-1",
+            input={"names": ["test-alpha"]},
+            output={"accepted": [{"index": 0, "name": "test-alpha"}], "rejected": []},
+        )
+        result = score_events(action_rubric, [ordered, *trace(complete())])
+        self.assertTrue(result["criteria"][0]["met"])
+        contradictory = json.loads(json.dumps(result))
+        contradictory["criteria"][0]["evidence"][0]["count"] = 0
+        with self.assertRaisesRegex(ValueError, "count contradicts"):
+            compare_documents(result, contradictory)
+
+        judge_rubric = frozen(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断是否记录咳嗽")))
+        undecided = score_events(judge_rubric, trace(complete()))
+        self.assertEqual(undecided["reason"], "judge_unavailable")
+        self.assertEqual(undecided["criteria"][0]["evidence"][0]["errorCode"], "judge_disabled")
+        forced = json.loads(json.dumps(undecided))
+        forced["criteria"][0]["possible"] = False
+        with self.assertRaises(ValueError):
+            compare_documents(undecided, forced)
+        empty_evidence = json.loads(json.dumps(undecided))
+        empty_evidence["criteria"][0]["evidence"] = []
+        with self.assertRaisesRegex(ValueError, "undetermined criterion needs unknown evidence"):
+            compare_documents(undecided, empty_evidence)
+
+    def test_same_hash_results_cannot_disagree_on_first_evidence(self) -> None:
+        rubric = frozen(
+            criterion("c1", conditions=leaf("field_contains", "history", text="咳嗽")),
+            criterion("c2", conditions=leaf("field_contains", "allergy", text="否认")),
+        )
+        result = score_events(rubric, trace(complete(history="咳嗽两天")))
+        altered = json.loads(json.dumps(result))
+        altered["criteria"][0]["evidence"][0]["target"] = "allergy"
+        with self.assertRaisesRegex(ValueError, "first evaluated condition"):
+            compare_documents(result, altered)
+        altered_kind = json.loads(json.dumps(result))
+        altered_kind["criteria"][0]["evidence"][0] = {
+            "kind": "field_regex",
+            "target": "history",
+            "met": True,
+            "match": "咳嗽",
+        }
+        with self.assertRaisesRegex(ValueError, "first evaluated condition"):
+            compare_documents(result, altered_kind)
+
+    def test_summary_metadata_is_plain_text(self) -> None:
+        baseline = summarize(summary_trace(), metadata={"agent": "agent-`one`", "mode": "tools"})
+        current = summarize(summary_trace(), metadata={"agent": "agent-`one`", "mode": "tools"})
+        _, markdown, _, _ = compare_documents(baseline, current)
+        self.assertIn("- 基线：agent agent-\\`one\\` · 模式 tools · ", markdown)
+        self.assertNotIn("`agent-", markdown)
+
+    def test_summary_question_and_chart_statistics_are_checked(self) -> None:
+        good = summarize(summary_trace())
+
+        bad_attempts = json.loads(json.dumps(good))
+        case = bad_attempts["cases"]["case-1"]
+        case["questionCount"] = case["questionAttemptCount"] = 5
+        case["questions"] = [None] * 5
+        with self.assertRaisesRegex(ValueError, "questionAttemptCount exceeds eventCount"):
+            compare_documents(good, bad_attempts)
+
+        bad_question = json.loads(json.dumps(good))
+        bad_question["cases"]["case-1"]["questions"] = [None]
+        with self.assertRaisesRegex(ValueError, "invalid record shape"):
+            compare_documents(good, bad_question)
+
+        bad_tests = json.loads(json.dumps(good))
+        case = bad_tests["cases"]["case-1"]
+        case["testsOrdered"] = case["testsResulted"] = 42
+        with self.assertRaisesRegex(ValueError, "test counts do not match finalState"):
+            compare_documents(good, bad_tests)
+
+        for key, value, message in (
+            ("diagnosis", ["dx-other"], "diagnosis does not match"),
+            ("prescriptionCount", 1, "prescriptionCount does not match"),
+            ("treatmentCount", 1, "treatmentCount does not match"),
+            ("instructionsLength", 5, "instructionsLength does not match"),
+        ):
+            broken = json.loads(json.dumps(good))
+            broken["cases"]["case-1"][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
+                compare_documents(good, broken)
+
+        no_snapshot = summarize([envelope("chart_read", action="a-1")])
+        compare_documents(no_snapshot, no_snapshot)
+        broken_none = json.loads(json.dumps(no_snapshot))
+        broken_none["cases"]["case-1"]["testsOrdered"] = 1
+        with self.assertRaisesRegex(ValueError, "without a snapshot"):
+            compare_documents(no_snapshot, broken_none)
 
 
 if __name__ == "__main__":

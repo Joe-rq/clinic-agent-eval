@@ -141,16 +141,18 @@
 | 内容 | `validate` | `redact` |
 |---|---|---|
 | 邮箱、手机号（手机号写成 JSON 数值也算） | 判错 | 替换为 `[EMAIL]`、`[PHONE]` |
-| 令牌、Cookie、私钥块 | 判错 | 替换为 `[TOKEN]`（私钥整块替换，不只换头部） |
+| 令牌、Cookie、私钥块 | 判错 | 替换为 `[TOKEN]`（私钥整块替换，不只换头部；结构化 Cookie 对象的每个值、嵌套数组与 header 键值对逐项清理） |
 | 机器相关的绝对路径：盘符路径、UNC 路径（`\\server\share`）、`/Users`、`/home`、`/root`、`/tmp`、`/var`、`/etc`、`/private` 等目录下、`file://` 形式；用户名或目录名带空格的也覆盖 | 判错 | 替换为 `[PATH]` |
 | 身份字段：`demographic`、`patientName`、`realName`、`accountId` | 出现即判错，值为空也一样 | 删除 |
 | 任意深度的 `text` 键 | 判错 | 删除 |
 | 不成对的代理字符 | 判错 | 替换为 U+FFFD |
 | HTML 页面标记 | 判错 | **不处理** |
 
-令牌规则认的是形态：`sk-` 开头的长串（可含 `-` 与 `_`）、`Bearer` 后面的凭据、写成 `name=value` 的 Cookie 头。句子里出现 cookie 一词不算。
+令牌规则认的是形态：`sk-` 开头的长串（可含 `-` 与 `_`）、`Bearer` 后面的凭据（左边界按 ASCII 标识符字符判断，中文、全角标点或换行紧邻 `Bearer` 也能识别）、写成 `name=value` 的 Cookie 头。句子里出现 cookie 一词不算。字段名是 `Cookie` / `Set-Cookie`（大小写不敏感）时，值可以是字符串、对象、嵌套数组，或出现在 `headers` 之类的数组里作为 `[name, value]` 键值对 / `{name, value}` / `{key, value}` 对象：任何非空且不是已脱敏占位符（`[TOKEN]`、`[TOKEN]_2` 等）的叶子都判错，`redact` 会递归清理，清理后再 `validate` 通过。
 
 多条规则命中同一段文字时按最长的那条打码：一段 `Bearer` 凭据里夹着手机号，或 Cookie 头后紧接私钥块，整段都换成占位符，不会只遮住其中一部分。`redact` 给同一类里的不同值编号：`[EMAIL]`、`[EMAIL]_2`……同一个值（哪怕跨事件出现）用同一个占位符，不同病例不会因为脱敏被并成一个。
+
+`redact` 不会悄悄改变快照数字字段的类型：`dose`、`days`、`quantity`、`total`、`remainingSeconds` 里如果出现命中敏感规则的数值或数字字符串（例如手机号形态的 `total`），无法在不破坏字段类型与语义的前提下脱敏，`redact` 直接报错退出（退出码 2），不会写入一个重新 `validate` 会变成 `invalid_snapshot` 的假快照。
 
 `text` 这个键名保留给页面转储，结构化文本各用自己的键名（`question`、`reply`、`instructions`、`error`）。
 

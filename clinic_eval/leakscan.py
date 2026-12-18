@@ -43,7 +43,11 @@ from .privacy import (
     SECRET_FIELD_KEYS,
     SOURCE_HOME_PATH,
     TOKEN,
+    cookie_text_is_masked,
+    cookie_values,
     has_lone_surrogate,
+    header_pairs_contain_secret,
+    header_secret_values,
 )
 
 
@@ -223,6 +227,13 @@ def _mask_path(text: str, all_rules: list[Rule]) -> str:
     return "/".join(_mask(part, all_rules) for part in whole.split("/"))
 
 
+_MACHINE_HASH_FIELD = re.compile(r'("hash"\s*:\s*")([0-9a-f]{64})(")')
+
+
+def _machine_hash_spans(text: str) -> list[tuple[int, int]]:
+    return [(match.start(2), match.end(2)) for match in _MACHINE_HASH_FIELD.finditer(text)]
+
+
 def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
     """One hit per rule ``text`` matches.
 
@@ -230,7 +241,22 @@ def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, 
     the output never repeats what it found, including on CI logs. A match far
     to the right of a long line would not show in the head of the line.
     """
-    names = [rule.name for rule in all_rules if any(_counted(rule, match) for match in _rule_matches(rule, text))]
+    hash_spans = _machine_hash_spans(text)
+
+    def matches_for(rule: Rule) -> list[re.Match[str]]:
+        matches = _rule_matches(rule, text)
+        if rule not in BUILTIN_RULES:
+            return matches
+        # A valid 64-hex ``hash`` field is a machine digest: its digits are not a
+        # phone number. Only the built-in free-text rules are exempt; a denylist
+        # rule can still forbid a digest that matches a private term.
+        return [
+            match
+            for match in matches
+            if not any(start <= match.start() and match.end() <= end for start, end in hash_spans)
+        ]
+
+    names = [rule.name for rule in all_rules if any(_counted(rule, match) for match in matches_for(rule))]
     if not names:
         return []
     masked, first = _mask_spans(text, all_rules)
@@ -311,15 +337,25 @@ def _json_strings(text: str, suffix: str) -> list[tuple[int | None, str]]:
                         # A secret field is scanned as a header only: the same text
                         # scanned on its own would leak in its excerpt under
                         # another rule (an email inside the cookie, say).
-                        parts = child if isinstance(child, list) else [child]
-                        for part in parts:
-                            if isinstance(part, str) and "=" in part:
+                        for part in cookie_values(child):
+                            if not cookie_text_is_masked(part):
                                 found.append((line_no, f"cookie: {part}"))
-                            elif isinstance(part, str):
-                                stack.append(part)
+                        continue
+                    if name == "hash" and isinstance(child, str) and re.fullmatch(r"[0-9a-f]{64}", child):
+                        # Machine-generated digest: a random digit run is not a phone number.
+                        continue
+                    if header_pairs_contain_secret(child):
+                        for part in header_secret_values(child):
+                            if not cookie_text_is_masked(part):
+                                found.append((line_no, f"cookie: {part}"))
                         continue
                     stack.append(child)
             elif isinstance(item, list):
+                if header_pairs_contain_secret(item):
+                    for part in header_secret_values(item):
+                        if not cookie_text_is_masked(part):
+                            found.append((line_no, f"cookie: {part}"))
+                    continue
                 stack.extend(item)
     return found
 

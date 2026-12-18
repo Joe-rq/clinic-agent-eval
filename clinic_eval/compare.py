@@ -16,6 +16,7 @@ from typing import Any
 from . import PROG
 from .common import emit_json, ensure_distinct_output, is_number, load_json, write_text
 from .failures import failure_label
+from .privacy import safe_mask
 from .report import check_summary, fmt
 from .report import delta as delta_text
 from .score import check_score_result
@@ -185,7 +186,7 @@ def _render_summary(baseline: dict[str, Any], current: dict[str, Any]) -> tuple[
     for label, summary in (("基线", baseline), ("本轮", current)):
         metadata = summary.get("metadata") if isinstance(summary.get("metadata"), dict) else {}
         lines.append(
-            f"- {label}：agent `{fmt(metadata.get('agent'))}` · 模式 `{fmt(metadata.get('mode'))}` · "
+            f"- {label}：agent {fmt(metadata.get('agent'))} · 模式 {fmt(metadata.get('mode'))} · "
             f"{summary['caseCount']} 个病例 · {summary['eventCount']} 个事件"
         )
     base_failures = baseline.get("failureCounts") or {}
@@ -277,6 +278,13 @@ def _criteria_signature(document: dict[str, Any]) -> list[tuple[Any, ...]]:
     ]
 
 
+def _first_condition(entry: dict[str, Any]) -> tuple[Any, Any] | None:
+    evidence = entry.get("evidence")
+    if not isinstance(evidence, list) or not evidence or not isinstance(evidence[0], dict):
+        return None
+    return evidence[0].get("kind"), evidence[0].get("target")
+
+
 def _check_same_rubric(baseline: dict[str, Any], current: dict[str, Any]) -> None:
     """Two results with the same rubric hash must describe the same rubric."""
     if baseline["rubricHash"] != current["rubricHash"]:
@@ -286,6 +294,13 @@ def _check_same_rubric(baseline: dict[str, Any], current: dict[str, Any]) -> Non
             raise ValueError(f"score results share a rubricHash but disagree on {key}")
     if _criteria_signature(baseline) != _criteria_signature(current):
         raise ValueError("score results share a rubricHash but disagree on criteria")
+    for before, after in zip(baseline["criteria"], current["criteria"], strict=True):
+        left, right = _first_condition(before), _first_condition(after)
+        if left is not None and right is not None and left != right:
+            raise ValueError(
+                "score results share a rubricHash but disagree on the first evaluated condition "
+                f"of criterion {before['id']!r}"
+            )
 
 
 def compare_documents(baseline: Any, current: Any) -> tuple[str, str, bool, list[str]]:
@@ -323,5 +338,12 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(markdown.encode("utf-8", "backslashreplace").decode("utf-8"))
         return 0
     write_text(args.output, markdown)
-    emit_json({"output": str(args.output), "kind": kind, "comparable": comparable, "warnings": len(warnings)})
+    emit_json(
+        {
+            "output": safe_mask(str(args.output)),
+            "kind": kind,
+            "comparable": comparable,
+            "warnings": len(warnings),
+        }
+    )
     return 0
