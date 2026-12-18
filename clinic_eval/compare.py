@@ -117,9 +117,9 @@ def _render_score(baseline: dict[str, Any], current: dict[str, Any]) -> tuple[st
     lines = ["# 评分对比", ""]
     for label, result in (("基线", baseline), ("本轮", current)):
         lines.append(
-            f"- {label}：rubric `{fmt(result['rubricId'])}` v{result['rubricVersion']} · "
-            f"hash `{result['rubricHash'][:12]}` · 病例 `{fmt(result['caseId'])}` · "
-            f"run `{fmt(result.get('runId'))}` · 状态 `{fmt(result['status'])}`"
+            f"- {label}：rubric {fmt(result['rubricId'])} v{result['rubricVersion']} · "
+            f"hash {result['rubricHash'][:12]} · 病例 {fmt(result['caseId'])} · "
+            f"run {fmt(result.get('runId'))} · 状态 {fmt(result['status'])}"
             + (f"（{fmt(result.get('reason'))}）" if result.get("reason") else "")
         )
     lines += ["", "## 总体", "", "| 指标 | 基线 | 本轮 | 变化 |", "|---|---:|---:|---:|"]
@@ -262,6 +262,32 @@ def _bool_text(value: Any) -> str:
     return "—"
 
 
+def _criteria_signature(document: dict[str, Any]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            entry["id"],
+            entry["title"],
+            entry["category"],
+            entry["clinicalImpact"],
+            entry["taskCentrality"],
+            entry["weight"],
+            entry["critical"],
+        )
+        for entry in document["criteria"]
+    ]
+
+
+def _check_same_rubric(baseline: dict[str, Any], current: dict[str, Any]) -> None:
+    """Two results with the same rubric hash must describe the same rubric."""
+    if baseline["rubricHash"] != current["rubricHash"]:
+        return
+    for key in ("rubricId", "rubricVersion", "caseId"):
+        if baseline[key] != current[key]:
+            raise ValueError(f"score results share a rubricHash but disagree on {key}")
+    if _criteria_signature(baseline) != _criteria_signature(current):
+        raise ValueError("score results share a rubricHash but disagree on criteria")
+
+
 def compare_documents(baseline: Any, current: Any) -> tuple[str, str, bool, list[str]]:
     """Compare two loaded documents; returns ``(kind, markdown, comparable, warnings)``."""
     kind = _kind(baseline, "baseline")
@@ -271,6 +297,7 @@ def compare_documents(baseline: Any, current: Any) -> tuple[str, str, bool, list
     if kind == SCORE_KIND:
         check_score_result(baseline, "baseline")
         check_score_result(current, "current")
+        _check_same_rubric(baseline, current)
         markdown, comparable, warnings = _render_score(baseline, current)
     else:
         check_summary(baseline, "baseline")

@@ -158,6 +158,41 @@ class ScoreCompareTests(unittest.TestCase):
         self.assertFalse(comparable)
         self.assertTrue(any("病例不同" in text for text in warnings))
 
+    def test_same_hash_contradictions_are_rejected(self) -> None:
+        for key, value in (("rubricVersion", 2), ("rubricId", "other"), ("caseId", "other-case")):
+            broken = json.loads(json.dumps(self.current))
+            broken[key] = value
+            with self.assertRaises(ValueError, msg=key):
+                compare_documents(self.baseline, broken)
+        broken = json.loads(json.dumps(self.current))
+        broken["criteria"][0]["title"] = "改过的标题"
+        with self.assertRaises(ValueError):
+            compare_documents(self.baseline, broken)
+        broken = json.loads(json.dumps(self.current))
+        broken["criteria"][0]["id"] = "renamed"
+        with self.assertRaises(ValueError):
+            compare_documents(self.baseline, broken)
+
+    def test_markdown_emphasis_and_backticks_are_escaped(self) -> None:
+        rubric = frozen(
+            criterion(
+                "c1",
+                title="**bold** ~~gone~~ `code` _em_",
+                conditions=leaf("field_equals", "allergy", value="key"),
+            )
+        )
+        baseline = score_events(rubric, trace(complete(allergy="key")))
+        current = score_events(rubric, trace(complete()))
+        kind, markdown, comparable, warnings = compare_documents(baseline, current)
+        self.assertEqual(kind, "score")
+        self.assertTrue(comparable)
+        self.assertNotIn("**bold**", markdown)
+        self.assertNotIn("~~gone~~", markdown)
+        self.assertIn("\\*\\*bold\\*\\*", markdown)
+        self.assertIn("\\~\\~gone\\~\\~", markdown)
+        self.assertIn("\\`code\\`", markdown)
+        self.assertIn("\\_em\\_", markdown)
+
     def test_inconsistent_score_result_is_rejected(self) -> None:
         broken = json.loads(json.dumps(self.current))
         broken["rawScore"] = 0.0
@@ -240,6 +275,23 @@ class SummaryCompareTests(unittest.TestCase):
                 },
             )
         compare_documents(empty, empty)
+        impossible_zero = {
+            **good,
+            "schemaCompleteness": {**good["schemaCompleteness"], "zeroDurationRate": 0.125},
+        }
+        with self.assertRaises(ValueError):
+            compare_documents(good, impossible_zero)
+        impossible_questions = json.loads(json.dumps(good))
+        case = impossible_questions["cases"]["case-1"]
+        case["questionCount"] = 33
+        with self.assertRaises(ValueError):
+            compare_documents(good, impossible_questions)
+        impossible_tests = json.loads(json.dumps(good))
+        case = impossible_tests["cases"]["case-1"]
+        case["testsOrdered"] = 0
+        case["testsResulted"] = 100
+        with self.assertRaises(ValueError):
+            compare_documents(good, impossible_tests)
 
 
 class CompareCliTests(unittest.TestCase):

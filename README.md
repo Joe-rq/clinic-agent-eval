@@ -16,7 +16,7 @@ uv run python -m clinic_eval redact    <trace.jsonl> --output redacted.jsonl
 uv run python -m clinic_eval leak-scan . [--denylist <file>] [--exclude <dir>] [--history]
 uv run python -m clinic_eval serve --case <case.json> --trace <trace.jsonl> [--run-id ...] [--budget-seconds ...]
 uv run python -m clinic_eval score --rubric <rubric.json> --trace <trace.jsonl> [--output score.json] [--judge-cmd ...]
-uv run python -m clinic_eval lint-rubric <rubric.json> [--case <case.json>] [--reference-run <trace.jsonl>] [--freeze]
+uv run python -m clinic_eval lint-rubric <rubric.json> [--case <case.json>] [--reference-run <trace.jsonl>] [--baseline <old.json>] [--freeze]
 uv run python -m clinic_eval compare <baseline.json> <current.json> [--output delta.md]
 uv run python -m unittest discover -s tests -v                  # 单测
 ```

@@ -14,6 +14,7 @@ the server-side event log, never the agent's own account of its work.
 
 from __future__ import annotations
 
+import re
 from typing import Any, NamedTuple
 
 from .common import is_nonnegative_number, is_number
@@ -163,8 +164,19 @@ def budget_exhausted(event: dict[str, Any]) -> bool:
     return isinstance(output, dict) and output.get("timeBudgetExhausted") is True
 
 
-def _is_plain_number(value: Any) -> bool:
+_NUMERIC_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z", re.ASCII)
+
+
+def _is_dose(value: Any) -> bool:
+    """A dose as the clinic archives it: a finite number or a plain decimal string up to 40 chars."""
+    if isinstance(value, str):
+        text = value.strip()
+        return 0 < len(text) <= 40 and _NUMERIC_TEXT.fullmatch(text) is not None
     return is_number(value)
+
+
+def _is_nonnegative(value: Any) -> bool:
+    return is_nonnegative_number(value)
 
 
 def _is_string(value: Any) -> bool:
@@ -191,19 +203,36 @@ _CHART_ITEM_TYPES: dict[str, dict[str, tuple[str, Any]]] = {
     "prescriptions": {
         "medication": ("a string", _is_string),
         "route": ("a string", _is_string),
-        "dose": ("a number or numeric string", lambda value: _is_plain_number(value) or isinstance(value, str)),
+        "dose": ("a number or numeric string", _is_dose),
         "doseUnit": ("a string", _is_string),
         "frequency": ("a string", _is_string),
         "days": ("an integer", _is_integer),
-        "quantity": ("a number", _is_plain_number),
+        "quantity": ("a nonnegative number", _is_nonnegative),
         "quantityUnit": ("a string", _is_string),
     },
     "treatments": {
         "name": ("a string", _is_string),
         "frequency": ("a string", _is_string),
-        "total": ("a number", _is_plain_number),
+        "total": ("a nonnegative number", _is_nonnegative),
     },
 }
+
+
+def chart_item_value_problem(field: str, key: str, value: Any) -> str | None:
+    """Describe why a snapshot list item value is invalid for ``field.key``, or None when valid.
+
+    Shared by snapshot validation and the rubric ``list_includes`` parser so a
+    condition can never require a value no valid snapshot can hold.
+    """
+    if field == "tests" and key == "status":
+        return None if isinstance(value, str) and value in TEST_STATUSES else "resulted or pending"
+    if field == "diagnosis" and key == "certainty":
+        return None if isinstance(value, str) and value in CERTAINTY_VALUES else "confirmed or possible"
+    spec = _CHART_ITEM_TYPES.get(field, {}).get(key)
+    if spec is None:
+        return None
+    expected, check = spec
+    return None if check(value) else expected
 
 
 def _invalid_item_types(chart: dict[str, Any], field: str, position: int, item: dict[str, Any]) -> list[str]:

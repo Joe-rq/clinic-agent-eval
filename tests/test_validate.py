@@ -301,6 +301,44 @@ class ValidateCaseStructureTests(unittest.TestCase):
         self.assertIn("tests[0] has invalid status 'whatever'", joined)
         self.assertIn("diagnosis[0] has invalid certainty 'maybe'", joined)
 
+    def test_snapshot_numeric_rules_match_the_clinic(self) -> None:
+        snapshot = chart(
+            prescriptions=[
+                {
+                    "medication": "med-alpha",
+                    "route": "口服",
+                    "dose": "n/a",
+                    "doseUnit": "片",
+                    "frequency": "每日2次",
+                    "days": 3,
+                    "quantity": 1,
+                    "quantityUnit": "盒",
+                }
+            ],
+            treatments=[{"name": "proc-alpha", "frequency": "单次", "total": -1}],
+        )
+        errors, _ = validate([envelope("chart_snapshot", output=snapshot)])
+        joined = "\n".join(errors)
+        self.assertIn("prescriptions[0].dose must be a number or numeric string", joined)
+        self.assertIn("treatments[0].total must be a nonnegative number", joined)
+        valid = chart(
+            prescriptions=[
+                {
+                    "medication": "med-alpha",
+                    "route": "口服",
+                    "dose": "2.5",
+                    "doseUnit": "片",
+                    "frequency": "每日2次",
+                    "days": 3,
+                    "quantity": 1,
+                    "quantityUnit": "盒",
+                }
+            ],
+            treatments=[{"name": "proc-alpha", "frequency": "单次", "total": 0}],
+        )
+        errors, _ = validate([envelope("chart_snapshot", output=valid)])
+        self.assertEqual(errors, [])
+
     def test_snapshot_item_types(self) -> None:
         snapshot = chart(
             prescriptions=[
@@ -322,9 +360,9 @@ class ValidateCaseStructureTests(unittest.TestCase):
         joined = "\n".join(errors)
         self.assertIn("prescriptions[0].dose must be a number or numeric string", joined)
         self.assertIn("prescriptions[0].days must be an integer", joined)
-        self.assertIn("prescriptions[0].quantity must be a number", joined)
+        self.assertIn("prescriptions[0].quantity must be a nonnegative number", joined)
         self.assertIn("diagnosis[0].name must be a string", joined)
-        self.assertIn("treatments[0].total must be a number", joined)
+        self.assertIn("treatments[0].total must be a nonnegative number", joined)
 
 
 class ValidatePrivacyTests(unittest.TestCase):

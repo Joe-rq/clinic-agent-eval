@@ -21,7 +21,7 @@ from . import PROG
 from .casefile import CaseSpec, load_case
 from .common import dump_json, emit_json, load_jsonl, parse_json
 from .privacy import safe_mask
-from .rubric import Condition, ConditionGroup, Rubric, parse_rubric
+from .rubric import Condition, ConditionGroup, Rubric, canonical_document, load_rubric, parse_rubric
 from .schema import case_id, is_submission
 from .score import DEFAULT_ACTION_STATUSES, is_authoritative, json_contains, score_events
 from .validate import validate
@@ -234,7 +234,19 @@ def _check_reference(
                 "reference_not_submitted", f"reference run has no successful submission for case {rubric.case_id!r}"
             )
         )
-    result = score_events(rubric, events, require_frozen=False)
+    if errors:
+        # A structurally invalid trace is not scored: the validation finding is
+        # the report, not a crash or a tool error from the scorer's preconditions.
+        return
+    if rubric.frozen and not rubric.verified:
+        # A hash mismatch is already reported; scoring an unverified frozen
+        # rubric would turn the lint report into a tool error.
+        return
+    try:
+        result = score_events(rubric, events, require_frozen=False)
+    except (ValueError, TypeError, RecursionError) as error:
+        problems.append(_problem("reference_unscorable", f"reference run could not be scored: {error}"))
+        return
     if result["status"] == "ungraded":
         if result["reason"] in ("missing_snapshot", "invalid_snapshot"):
             problems.append(_problem("reference_ungraded", f"reference run is ungraded ({result['reason']})"))
@@ -249,13 +261,12 @@ def _check_reference(
                     )
                 )
             elif entry["met"] is None:
-                blocked = any(item.get("errorCode") == "target_text_too_long" for item in entry.get("evidence", []))
-                if blocked:
+                if entry.get("possible") is False:
                     problems.append(
                         _problem(
                             "reference_judge_blocked",
-                            f"criterion {entry['id']!r} has an llm_judge condition that can never be evaluated "
-                            "(the target text is too long for a judge)",
+                            f"criterion {entry['id']!r} has a judge condition that can never be satisfied "
+                            "(its target text is too long), so reachability cannot be proven",
                             entry["id"],
                         )
                     )
@@ -279,11 +290,46 @@ def _check_reference(
             )
 
 
+def _check_history(rubric: Rubric, baseline: Rubric, problems: list[dict[str, Any]]) -> None:
+    """Check a frozen rubric against its previous frozen version."""
+    if baseline.rubric_id != rubric.rubric_id:
+        problems.append(
+            _problem(
+                "baseline_mismatch",
+                f"baseline rubricId {baseline.rubric_id!r} does not match rubricId {rubric.rubric_id!r}",
+            )
+        )
+        return
+    if baseline.case_id != rubric.case_id:
+        problems.append(
+            _problem("rubric_history_mismatch", "the same rubricId cannot change its caseId; use a new rubricId")
+        )
+        return
+    before = canonical_document(baseline)["criteria"]
+    after = canonical_document(rubric)["criteria"]
+    if after == before:
+        if rubric.version != baseline.version:
+            problems.append(
+                _problem(
+                    "version_changed_without_edit",
+                    f"criteria did not change; version must stay {baseline.version}",
+                )
+            )
+    elif rubric.version != baseline.version + 1:
+        problems.append(
+            _problem(
+                "version_not_incremented",
+                f"criteria changed; version must be {baseline.version + 1} after baseline version {baseline.version}",
+            )
+        )
+
+
 def lint_document(
     document: Any,
     *,
     case: CaseSpec | None = None,
     reference_events: list[dict[str, Any]] | None = None,
+    baseline: Rubric | None = None,
 ) -> dict[str, Any]:
     """Lint a rubric document (as loaded from JSON) and return the report."""
     problems: list[dict[str, Any]] = []
@@ -337,6 +383,8 @@ def lint_document(
                 )
             )
         _check_catalog_refs(rubric, case, problems)
+    if baseline is not None:
+        _check_history(rubric, baseline, problems)
     if reference_events is not None:
         _check_reference(rubric, reference_events, problems, warnings)
     report["ok"] = not problems
@@ -345,12 +393,9 @@ def lint_document(
 
 def _read_stable(path: Path) -> tuple[Any, tuple[int, int, str]]:
     """Read and parse the rubric file once, returning (document, identity + content digest)."""
-    try:
-        with path.open("rb") as handle:
-            info = os.fstat(handle.fileno())
-            raw = handle.read()
-    except OSError:
-        raise
+    with path.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        raw = handle.read()
     try:
         document = parse_json(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
@@ -373,12 +418,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("rubric", type=Path)
     parser.add_argument("--case", type=Path, help="CaseSpec JSON to check ids and catalog references against")
     parser.add_argument("--reference-run", type=Path, help="Trace JSONL that must satisfy every criterion")
+    parser.add_argument("--baseline", type=Path, help="Previous frozen rubric JSON to check version/history against")
     parser.add_argument("--freeze", action="store_true", help="Record frozen: true and the content hash when clean")
     args = parser.parse_args(argv)
     document, initial_state = _read_stable(args.rubric)
     case = load_case(args.case) if args.case is not None else None
     events = load_jsonl(args.reference_run) if args.reference_run is not None else None
-    report = lint_document(document, case=case, reference_events=events)
+    baseline = load_rubric(args.baseline, verify_hash=True, require_frozen=True) if args.baseline is not None else None
+    report = lint_document(document, case=case, reference_events=events, baseline=baseline)
     if args.freeze:
         written = False
         if report["ok"] and not report["frozen"] and isinstance(document, dict):

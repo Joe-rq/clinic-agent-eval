@@ -31,6 +31,7 @@ from .schema import (
     LIST_ITEM_KEYS,
     RUN_TOOLS,
     VALID_STATUS,
+    chart_item_value_problem,
 )
 
 CATEGORIES = (
@@ -279,7 +280,11 @@ def _parse_list_leaf(target: str, params: Any, where: str) -> Condition:
         raise _fail(f"{where}.params.match", f"unknown fields {unknown} for {target}")
     normalized: dict[str, Any] = {}
     for key, value in match.items():
-        normalized[key] = _scalar(value, f"{where}.params.match.{key}")
+        scalar = _scalar(value, f"{where}.params.match.{key}")
+        problem = chart_item_value_problem(target, key, scalar)
+        if problem is not None:
+            raise _fail(f"{where}.params.match.{key}", f"must be {problem}, not {_shown(value)}")
+        normalized[key] = scalar
     return Condition("list_includes", target, {"match": normalized})
 
 
@@ -441,7 +446,13 @@ def parse_rubric(document: Any, *, verify_hash: bool = True, require_frozen: boo
     """
     if not isinstance(document, dict):
         raise _fail("rubric", "must be an object")
-    problem = document_private_problem(document, "rubric")
+    candidate_hash = document.get("hash")
+    scan_document = document
+    if isinstance(candidate_hash, str) and _HASH_RE.fullmatch(candidate_hash):
+        # A well-formed SHA-256 is machine output; its hex may coincidentally
+        # contain a phone-number-like digit run. A bad shape is still scanned.
+        scan_document = {key: value for key, value in document.items() if key != "hash"}
+    problem = document_private_problem(scan_document, "rubric")
     if problem is not None:
         raise ValueError(problem)
     unknown = sorted(set(document) - RUBRIC_KEYS)

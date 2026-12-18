@@ -9,7 +9,7 @@ from clinic_eval.rubric import (
     criterion_weight,
     parse_rubric,
 )
-from helpers import EMAIL_LIKE, PERSONAL_PATH_LIKE, criterion, group, leaf, rubric_document
+from helpers import EMAIL_LIKE, PERSONAL_PATH_LIKE, criterion, freeze_rubric, group, leaf, rubric_document
 
 
 class RubricParseTests(unittest.TestCase):
@@ -217,6 +217,68 @@ class RubricParseTests(unittest.TestCase):
         parse_rubric(
             rubric_document(criterion("c1", conditions=leaf("list_includes", "diagnosis", match={"name": "dx"})))
         )
+
+    def test_list_match_values_must_fit_snapshot_types(self) -> None:
+        cases = [
+            leaf("list_includes", "diagnosis", match={"certainty": "maybe"}),
+            leaf("list_includes", "tests", match={"status": "mistyped"}),
+            leaf("list_includes", "tests", match={"result": 5}),
+            leaf("list_includes", "treatments", match={"total": True}),
+            leaf("list_includes", "treatments", match={"total": -1}),
+            leaf("list_includes", "prescriptions", match={"days": 3.0}),
+            leaf("list_includes", "prescriptions", match={"dose": "n/a"}),
+        ]
+        for condition in cases:
+            with self.assertRaises(ValueError, msg=condition):
+                parse_rubric(rubric_document(criterion("c1", conditions=condition)))
+        parse_rubric(
+            rubric_document(criterion("c1", conditions=leaf("list_includes", "prescriptions", match={"dose": "2.5"})))
+        )
+        parse_rubric(
+            rubric_document(
+                criterion("c1", conditions=leaf("list_includes", "tests", match={"status": "resulted", "result": None}))
+            )
+        )
+
+    def test_rubric_rejects_structured_secret_fields(self) -> None:
+        cookie = "sid=" + "a" * 12
+        rejects = [
+            rubric_document(
+                criterion(
+                    "c1",
+                    conditions=leaf("action_exists", "chart_read", input={"headers": {"Cookie": cookie}}),
+                )
+            ),
+            rubric_document(
+                criterion(
+                    "c1",
+                    conditions=leaf("action_exists", "chart_read", input={"headers": {"set-cookie": [cookie]}}),
+                )
+            ),
+            rubric_document(
+                criterion(
+                    "c1",
+                    conditions=leaf("action_exists", "chart_read", input={"demographic": "x"}),
+                )
+            ),
+        ]
+        for document in rejects:
+            with self.assertRaises(ValueError, msg=document):
+                parse_rubric(document)
+
+    def test_machine_hash_with_phone_like_digits_is_accepted(self) -> None:
+        from clinic_eval.privacy import PHONE
+
+        for version in range(1, 2000):
+            document = rubric_document(version=version)
+            digest = parse_rubric(document).hash
+            if PHONE.search(digest) is not None:
+                frozen = freeze_rubric(document)
+                parsed = parse_rubric(frozen, require_frozen=True)
+                self.assertTrue(parsed.verified)
+                self.assertEqual(parsed.hash, digest)
+                return
+        self.skipTest("no small version produced a phone-like hash")
 
     def test_action_condition_validation(self) -> None:
         for target in ("not_a_tool", "run_started", "run_completed"):

@@ -218,11 +218,21 @@ def private_content(text: str) -> list[str]:
     return kinds
 
 
+def secret_field_value(key: Any, item: Any) -> bool:
+    """True when a Cookie / Set-Cookie field holds a credential-like ``name=value`` value."""
+    if str(key).lower() not in SECRET_FIELD_KEYS:
+        return False
+    parts = item if isinstance(item, list) else [item]
+    return any(isinstance(part, str) and "=" in part for part in parts)
+
+
 def document_private_problem(document: Any, root: str = "document") -> str | None:
     """Describe the first private content in a JSON document, or return None.
 
-    Keys, string values and numbers written as text are all checked with
-    :func:`private_content`. The description never repeats the offending value.
+    Keys, string values and numbers written as text are checked with
+    :func:`private_content`; structured Cookie / Set-Cookie fields and identity
+    keys are checked like trace privacy. The description never repeats the
+    offending value.
     """
     stack: list[tuple[Any, str]] = [(document, root)]
     while stack:
@@ -241,6 +251,10 @@ def document_private_problem(document: Any, root: str = "document") -> str | Non
                     kinds = private_content(key)
                     if kinds:
                         return f"{where}: a key contains {kinds[0]}"
+                    if key in IDENTITY_KEYS:
+                        return f"{where}: a key contains identity"
+                if secret_field_value(key, value):
+                    return f"{where}: contains token"
                 stack.append((value, f"{where}.{key}" if isinstance(key, str) else where))
         elif isinstance(item, list):
             for index, value in enumerate(item):
@@ -281,10 +295,8 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
                 location = prefix + (name if len(name) <= 60 else name[:60] + "…")
                 if key in IDENTITY_KEYS:
                     note("identity", location)
-                if str(key).lower() in SECRET_FIELD_KEYS:
-                    parts = item if isinstance(item, list) else [item]
-                    if any(isinstance(part, str) and "=" in part for part in parts):
-                        note("token", location)
+                if secret_field_value(key, item):
+                    note("token", location)
                 scan(str(key), location)
                 walk(item, location)
         elif isinstance(value, list):

@@ -3,13 +3,18 @@
 Scoring is deterministic by default. A rubric criterion may ask for an
 ``llm_judge`` condition; the scorer then calls a judge supplied by the caller.
 The only built-in adapter runs an external command without a shell: one JSON
-request on stdin, one JSON verdict on stdout. The verdict must rest on a quote
-that appears verbatim in the target text, or it is rejected and the result is
-``ungraded``. Nothing is cached unless a cache directory is given, and the
-cache key binds the rubric hash, the snapshot hash and the judge version.
+request on stdin, one JSON verdict on stdout. A positive verdict must rest on
+a quote that appears verbatim in the target text (a negative verdict may quote
+nothing), or it is rejected and the result is ``ungraded``. Nothing is cached
+unless a cache directory is given, and the cache key binds the rubric hash,
+the snapshot hash, the judge version, the criterion and the condition.
 
-The cache never stores the quoted text: an entry holds the verdict and the
-quote's span and SHA-256 in the target text, which the snapshot hash binds.
+The cache never stores the quoted text: an entry holds the verdict, the
+quote's span and SHA-256 in the target text, and a checksum over the entry.
+Cache directories must be real directories owned by the current user and not
+writable by others; entries are created ``0600`` in a directory created
+``0700``; reads and writes do not follow symbolic links or accept non-regular
+files, and never overwrite a protected input or output path.
 """
 
 from __future__ import annotations
@@ -39,8 +44,10 @@ MAX_CACHE_ENTRY = 65_536
 MAX_QUOTE = 2000
 _KEY_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-_DIR_FD_SUPPORTED = os.open in os.supports_dir_fd and os.replace in os.supports_dir_fd and os.stat in os.supports_dir_fd
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+# os.replace is not listed in os.supports_dir_fd although its POSIX implementation
+# accepts dir fds; os.rename is what the capability table tracks.
+_DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open, os.stat, os.unlink, os.rename))
 
 
 class JudgeError(Exception):
@@ -60,9 +67,8 @@ class Judge(Protocol):
 def verify_verdict(response: Any, text: str) -> dict[str, Any]:
     """Check a judge verdict and return ``{"met", "quote"}``; raise ``JudgeError`` otherwise.
 
-    A verdict that says the condition is met must quote the target text
-    verbatim. A verdict that says it is not met may quote nothing, or a
-    verbatim excerpt as its basis.
+    A positive verdict must quote the target text verbatim and non-empty. A
+    negative verdict may quote nothing, or a verbatim excerpt as its basis.
     """
     if not isinstance(response, dict) or set(response) != {"met", "quote"}:
         raise JudgeError("verdict must be an object with exactly met and quote")
@@ -84,9 +90,10 @@ def verify_verdict(response: Any, text: str) -> dict[str, Any]:
 class SubprocessJudge:
     """Run an external command as the judge: JSON request on stdin, JSON verdict on stdout.
 
-    stdout is read with a hard byte cap and the process is killed when it
-    overflows or times out; stderr is discarded. The output is bounded in
-    memory and on disk (no temporary files are used).
+    stdout is read incrementally with a hard byte cap; the process is killed
+    when the output overflows or the timeout passes. stderr is discarded. No
+    temporary files are used, so neither a noisy nor a stuck judge can grow
+    memory or disk without bound.
     """
 
     def __init__(self, argv: list[str], version: str, timeout: float = DEFAULT_TIMEOUT) -> None:
@@ -127,49 +134,55 @@ class SubprocessJudge:
         collected = bytearray()
         lock = threading.Lock()
         overflow = threading.Event()
+        writer_failed = threading.Event()
+        writer_done = threading.Event()
+        reader_done = threading.Event()
 
         def drain() -> None:
             stream = process.stdout
-            if stream is None:
-                return
             try:
-                while True:
-                    chunk = stream.read(65536)
+                while stream is not None:
+                    with lock:
+                        remaining = MAX_JUDGE_OUTPUT - len(collected)
+                    chunk = stream.read1(min(65_536, remaining + 1))
                     if not chunk:
                         break
                     with lock:
-                        room = MAX_JUDGE_OUTPUT - len(collected)
-                        if len(chunk) > room:
+                        if len(chunk) > MAX_JUDGE_OUTPUT - len(collected):
                             overflow.set()
                             break
                         collected.extend(chunk)
             except (OSError, ValueError):
                 pass
             finally:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-            if overflow.is_set():
-                try:
-                    process.kill()
-                except OSError:
-                    pass
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                if overflow.is_set():
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                reader_done.set()
 
         def feed() -> None:
             stream = process.stdin
             if stream is None:
+                writer_done.set()
                 return
             try:
                 stream.write(payload)
                 stream.flush()
             except (OSError, ValueError):
-                pass
+                writer_failed.set()
             finally:
                 try:
                     stream.close()
                 except OSError:
                     pass
+                writer_done.set()
 
         writer = threading.Thread(target=feed, daemon=True)
         reader = threading.Thread(target=drain, daemon=True)
@@ -188,22 +201,18 @@ class SubprocessJudge:
                 process.wait(timeout=5)
             except (subprocess.TimeoutExpired, OSError):
                 pass
-        writer.join(timeout=1.0)
-        reader.join(timeout=1.0 if timed_out else 2.0)
+        writer.join(timeout=0.1 if timed_out else 0.5)
+        reader.join(timeout=0.1 if timed_out else 0.5)
         if timed_out:
             raise JudgeError("judge timed out")
         if overflow.is_set():
             raise JudgeError("judge response is too large")
-        if reader.is_alive():
-            raise JudgeError("judge output did not close")
-        for stream in (process.stdout, process.stdin):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
         if process.returncode != 0:
             raise JudgeError(f"judge exited with status {process.returncode}")
+        if not reader_done.is_set():
+            raise JudgeError("judge output did not close")
+        if not writer_done.is_set() or writer_failed.is_set():
+            raise JudgeError("judge did not receive the full request")
         with lock:
             raw = bytes(collected)
         try:
@@ -227,14 +236,36 @@ def cache_key(rubric_hash: str, snapshot_hash: str, judge_version: str, criterio
     return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
+def _directory_is_safe(info: os.stat_result) -> bool:
+    """A real directory owned by this user, not writable by group or others."""
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    getuid = getattr(os, "geteuid", None)
+    if getuid is not None:
+        if info.st_uid != getuid():
+            return False
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            return False
+    return True
+
+
 def _read_entry(directory: Path, name: str) -> bytes | None:
-    """Read one regular file from the cache directory without blocking or following links."""
+    """Read one regular file from a safe cache directory without blocking or following links."""
+    try:
+        info = os.lstat(directory)
+    except OSError:
+        return None
+    if not _directory_is_safe(info):
+        return None
     if _DIR_FD_SUPPORTED:
         try:
             dir_fd = os.open(directory, _DIR_FLAGS)
         except OSError:
             return None
         try:
+            opened = os.fstat(dir_fd)
+            if not _directory_is_safe(opened) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                return None
             try:
                 fd = os.open(name, _READ_FLAGS, dir_fd=dir_fd)
             except OSError:
@@ -272,18 +303,25 @@ def _read_fd(fd: int) -> bytes | None:
             pass
 
 
+def _entry_checksum(entry: dict[str, Any]) -> str:
+    payload = {key: entry[key] for key in ("key", "met", "quoteStart", "quoteEnd", "quoteHash")}
+    text = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
 class JudgeCache:
     """A directory of judge verdicts, one strict JSON file per cache key.
 
-    Entries store only the verdict, the quote's span in the target text and
-    the quote's SHA-256, never the quoted text itself. Files are created
-    ``0600`` in a directory created ``0700``; reads and writes do not follow
-    symbolic links, refuse non-regular files, and never overwrite a protected
-    input or output path.
+    Entries store only the verdict, the quote's span in the target text, the
+    quote's SHA-256 and a checksum over those fields, never the quoted text
+    itself. Files are created ``0600`` in a directory created ``0700``; only a
+    real directory owned by the current user and not writable by others is
+    used; reads and writes do not follow symbolic links, refuse non-regular
+    files, and never overwrite a protected input or output path.
     """
 
     def __init__(self, directory: Path | str, protected: Iterable[Path | str] = ()) -> None:
-        self.directory = Path(directory)
+        self.directory = Path(os.path.normpath(os.path.abspath(directory)))
         self.protected = tuple(Path(item) for item in protected)
 
     def _name(self, key: str) -> str:
@@ -311,7 +349,16 @@ class JudgeCache:
             entry = parse_json(raw, max_depth=8)
         except (ValueError, RecursionError):
             return None
-        if not isinstance(entry, dict) or set(entry) != {"key", "met", "quoteStart", "quoteEnd", "quoteHash"}:
+        expected_keys = {"key", "met", "quoteStart", "quoteEnd", "quoteHash", "checksum"}
+        if not isinstance(entry, dict) or set(entry) != expected_keys:
+            return None
+        checksum = entry.get("checksum")
+        if not isinstance(checksum, str) or _KEY_RE.fullmatch(checksum) is None:
+            return None
+        try:
+            if _entry_checksum(entry) != checksum:
+                return None
+        except (KeyError, TypeError, ValueError):
             return None
         if entry.get("key") != key or not isinstance(entry.get("met"), bool):
             return None
@@ -350,35 +397,74 @@ class JudgeCache:
             end: int | None = start + len(quote)
         else:
             start = end = digest = None
-        entry = {
+        entry: dict[str, Any] = {
             "key": key,
             "met": checked["met"],
             "quoteStart": start,
             "quoteEnd": end,
             "quoteHash": digest,
         }
+        entry["checksum"] = _entry_checksum(entry)
         data = (json.dumps(entry, indent=2, allow_nan=False) + "\n").encode("utf-8")
         self._write(name, data)
 
+    def _ensure_directory(self) -> os.stat_result:
+        directory = self.directory
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            info = None
+        except OSError as error:
+            raise ValueError(f"cannot inspect judge cache directory: {error.strerror or 'error'}") from None
+        if info is None:
+            try:
+                os.makedirs(directory, mode=0o700, exist_ok=False)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise ValueError(f"cannot create judge cache directory: {error.strerror or 'error'}") from None
+            else:
+                try:
+                    os.chmod(directory, 0o700)
+                except OSError as error:
+                    raise ValueError(
+                        f"cannot set judge cache directory permissions: {error.strerror or 'error'}"
+                    ) from None
+            try:
+                info = os.lstat(directory)
+            except OSError:
+                raise ValueError("judge cache directory disappeared") from None
+        if not _directory_is_safe(info):
+            raise ValueError(
+                "judge cache directory must be a real directory owned by this user and not writable by others"
+            )
+        return info
+
     def _write(self, name: str, data: bytes) -> None:
         self._check_protected(name)
-        existed = self.directory.exists()
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if not existed:
-            try:
-                os.chmod(self.directory, 0o700)
-            except OSError:
-                pass
+        info = self._ensure_directory()
         if _DIR_FD_SUPPORTED:
-            self._write_atomic_dir_fd(name, data)
-        else:
-            self._write_atomic_path(name, data)
-
-    def _write_atomic_dir_fd(self, name: str, data: bytes) -> None:
+            try:
+                dir_fd = os.open(self.directory, _DIR_FLAGS)
+            except OSError:
+                raise ValueError("judge cache directory could not be opened safely") from None
+            try:
+                opened = os.fstat(dir_fd)
+                if not _directory_is_safe(opened) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise ValueError("judge cache directory changed while opening")
+                self._write_dir_fd(dir_fd, name, data)
+            finally:
+                os.close(dir_fd)
+            return
         try:
-            dir_fd = os.open(self.directory, _DIR_FLAGS)
-        except OSError as error:
-            raise ValueError(f"cannot open judge cache directory: {error.strerror or 'error'}") from None
+            again = os.lstat(self.directory)
+        except OSError:
+            raise ValueError("judge cache directory changed while opening") from None
+        if not _directory_is_safe(again) or (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("judge cache directory changed while opening")
+        self._write_path(name, data)
+
+    def _write_dir_fd(self, dir_fd: int, name: str, data: bytes) -> None:
         temp_name = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
         temp_created = False
         try:
@@ -416,9 +502,8 @@ class JudgeCache:
                     os.unlink(temp_name, dir_fd=dir_fd)
                 except OSError:
                     pass
-            os.close(dir_fd)
 
-    def _write_atomic_path(self, name: str, data: bytes) -> None:
+    def _write_path(self, name: str, data: bytes) -> None:
         target = self.directory / name
         try:
             info = os.lstat(target)

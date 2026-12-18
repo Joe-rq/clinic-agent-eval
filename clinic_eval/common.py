@@ -151,7 +151,7 @@ def write_text(path: Path | str, text: str) -> Path:
         if target.exists():
             shutil.copymode(target, temporary)
         else:
-            temporary.chmod(_new_file_mode())
+            temporary.chmod(new_file_mode())
         os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -159,7 +159,7 @@ def write_text(path: Path | str, text: str) -> Path:
     return target
 
 
-def _new_file_mode() -> int:
+def new_file_mode() -> int:
     """The mode a plain open() would give a new file: 0666 without the umask bits."""
     umask = os.umask(0)
     os.umask(umask)

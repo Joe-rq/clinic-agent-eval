@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +17,7 @@ from clinic_eval.common import dump_json, load_json, write_jsonl
 from clinic_eval.judge import JudgeCache, JudgeError, SubprocessJudge, cache_key, verify_verdict
 from clinic_eval.privacy import masked_slice
 from clinic_eval.rubric import condition_key, parse_rubric
-from clinic_eval.score import check_score_result, json_contains, score_events, snapshot_hash
+from clinic_eval.score import _commit_result, check_score_result, json_contains, score_events, snapshot_hash
 from helpers import (
     EMAIL_LIKE,
     PERSONAL_PATH_LIKE,
@@ -641,7 +643,39 @@ class JudgeLogicTests(unittest.TestCase):
             self.assertEqual(result["criteria"][0]["evidence"][0]["errorCode"], "judge_failed")
         judge = FakeJudge(error=JudgeError("judge timed out"))
         result = score_events(rubric, trace_with(complete()), judge=judge)
-        self.assertIn("timed out", result["criteria"][0]["evidence"][0]["error"])
+        self.assertEqual(result["criteria"][0]["evidence"][0]["error"], "judge failed")
+
+    def test_empty_target_is_decided_false_without_calling_judge(self) -> None:
+        rubric = self.judge_rubric(leaf("llm_judge", "history", prompt="判断"))
+        judge = FakeJudge({"met": True, "quote": "x"})
+        result = score_events(rubric, trace_with(complete(history="")), judge=judge)
+        self.assertEqual(result["status"], "graded")
+        self.assertFalse(result["criteria"][0]["met"])
+        self.assertFalse(result["criteria"][0]["possible"])
+        self.assertEqual(result["criteria"][0]["evidence"][0]["errorCode"], "target_text_empty")
+        self.assertEqual(judge.calls, 0)
+        without = score_events(rubric, trace_with(complete(history="")))
+        self.assertFalse(without["criteria"][0]["met"])
+
+    def test_judge_exception_with_broken_str_is_contained(self) -> None:
+        class BrokenError(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("cannot stringify")
+
+        rubric = self.judge_rubric(leaf("llm_judge", "history", prompt="判断"))
+        result = score_events(rubric, trace_with(complete()), judge=FakeJudge(error=BrokenError()))
+        self.assertEqual(result["status"], "ungraded")
+        self.assertEqual(result["reason"], "judge_unavailable")
+        self.assertEqual(result["criteria"][0]["evidence"][0]["errorCode"], "judge_failed")
+
+    def test_possible_distinguishes_soft_and_hard_unknowns(self) -> None:
+        rubric = self.judge_rubric(leaf("llm_judge", "history", prompt="判断"))
+        soft = score_events(rubric, trace_with(complete()))
+        self.assertIsNone(soft["criteria"][0]["met"])
+        self.assertTrue(soft["criteria"][0]["possible"])
+        hard = score_events(rubric, trace_with(complete(history="x" * 100_001)))
+        self.assertIsNone(hard["criteria"][0]["met"])
+        self.assertFalse(hard["criteria"][0]["possible"])
 
     def test_judge_not_met_with_empty_or_verbatim_quote(self) -> None:
         rubric = self.judge_rubric(leaf("llm_judge", "history", prompt="判断"))
@@ -704,7 +738,7 @@ class JudgeCacheTests(unittest.TestCase):
             entry_text = files[0].read_text(encoding="utf-8")
             self.assertNotIn("咳嗽", entry_text)
             entry = json.loads(entry_text)
-            self.assertEqual(set(entry), {"key", "met", "quoteStart", "quoteEnd", "quoteHash"})
+            self.assertEqual(set(entry), {"key", "met", "quoteStart", "quoteEnd", "quoteHash", "checksum"})
             self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
 
@@ -820,6 +854,39 @@ class JudgeCacheTests(unittest.TestCase):
                 guarded.put(protected_key, {"met": True, "quote": "咳嗽"}, "咳嗽两天")
             self.assertEqual(protected.read_text(encoding="utf-8"), "{}")
 
+    def test_cache_directory_and_checksum_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real"
+            real.mkdir(mode=0o700)
+            link = root / "link"
+            os.symlink(real, link)
+            linked = JudgeCache(link)
+            self.assertIsNone(linked.get("a" * 64, "咳嗽两天"))
+            with self.assertRaises(ValueError):
+                linked.put("a" * 64, {"met": True, "quote": "咳嗽"}, "咳嗽两天")
+            self.assertEqual(list(real.iterdir()), [])
+
+            open_dir = root / "open"
+            open_dir.mkdir(mode=0o777)
+            os.chmod(open_dir, 0o777)
+            shared = JudgeCache(open_dir)
+            self.assertIsNone(shared.get("a" * 64, "咳嗽两天"))
+            with self.assertRaises(ValueError):
+                shared.put("a" * 64, {"met": True, "quote": "咳嗽"}, "咳嗽两天")
+
+            normalized = JudgeCache(root / "missing" / ".." / "cache")
+            self.assertEqual(normalized.directory, root / "cache")
+            key = "d" * 64
+            normalized.put(key, {"met": False, "quote": "咳嗽"}, "咳嗽两天")
+            self.assertFalse((root / "missing").exists())
+            self.assertEqual(normalized.get(key, "咳嗽两天"), {"met": False, "quote": "咳嗽"})
+            path = normalized.directory / f"{key}.json"
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            entry["met"] = True
+            path.write_text(json.dumps(entry), encoding="utf-8")
+            self.assertIsNone(normalized.get(key, "咳嗽两天"))
+
     def test_cache_key_binds_all_parts(self) -> None:
         base = cache_key("a" * 64, "b" * 64, "v1", "c1", "cond")
         self.assertEqual(len(base), 64)
@@ -883,6 +950,37 @@ class SubprocessJudgeTests(unittest.TestCase):
         judge = SubprocessJudge([sys.executable, "-c", "pass"], "fake-v1")
         with self.assertRaises(JudgeError):
             judge.judge({"text": "咳嗽" + chr(0xD800)})
+
+    def test_subprocess_rejects_request_not_fully_sent(self) -> None:
+        script = (
+            "import json, sys\nsys.stdin.close()\nprint(json.dumps({'met': False, 'quote': ''}))\nsys.stdout.flush()\n"
+        )
+        judge = SubprocessJudge([sys.executable, "-c", script], "fake-v1", timeout=10)
+        with self.assertRaises(JudgeError) as raised:
+            judge.judge({"text": "x" * 100_000})
+        self.assertIn("did not receive", str(raised.exception))
+
+    def test_subprocess_kills_promptly_on_overflow(self) -> None:
+        script = "import sys, time\nsys.stdout.write('x' * 65537)\nsys.stdout.flush()\ntime.sleep(5)\n"
+        judge = SubprocessJudge([sys.executable, "-c", script], "fake-v1", timeout=5)
+        started = time.monotonic()
+        with self.assertRaises(JudgeError) as raised:
+            judge.judge({"text": "咳嗽两天"})
+        self.assertIn("too large", str(raised.exception))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_subprocess_does_not_block_on_inherited_pipes(self) -> None:
+        script = (
+            "import json, subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], stdout=subprocess.DEVNULL)\n"
+            "print(json.dumps({'met': False, 'quote': ''}))\n"
+            "sys.stdout.flush()\n"
+        )
+        judge = SubprocessJudge([sys.executable, "-c", script], "fake-v1", timeout=10)
+        started = time.monotonic()
+        with self.assertRaises(JudgeError):
+            judge.judge({"text": "x" * 100_000})
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_subprocess_construction_validation(self) -> None:
         with self.assertRaises(ValueError):
@@ -1035,6 +1133,33 @@ class PreconditionTests(unittest.TestCase):
         self.assertFalse(unchecked.verified)
         with self.assertRaises(ValueError):
             score_events(unchecked, trace_with(complete()))
+        forged = replace(unchecked, verified=True)
+        with self.assertRaises(ValueError):
+            score_events(forged, trace_with(complete()))
+
+    def test_nested_param_mutation_is_rejected(self) -> None:
+        frozen = parse_rubric(
+            freeze_rubric(
+                rubric_document(criterion("c1", conditions=leaf("field_equals", "allergy", value="否认药物过敏史")))
+            )
+        )
+        condition = frozen.criteria[0].conditions.items[0]
+        condition.params["value"] = "别的"  # type: ignore[index]
+        with self.assertRaises(ValueError):
+            score_events(frozen, trace_with(complete()))
+
+    def test_malformed_event_status_is_rejected(self) -> None:
+        frozen = parse_rubric(freeze_rubric(rubric_document()))
+        bad = envelope(
+            "tests_ordered",
+            action="o-1",
+            input={"names": ["test-alpha"]},
+            output={"accepted": [], "rejected": []},
+            status=[],
+        )
+        events = [bad, *trace_with(complete())]
+        with self.assertRaises(ValueError):
+            score_events(frozen, events)
 
     def test_snapshot_hash_is_canonical(self) -> None:
         first = {"a": 1, "b": [1, 2]}
@@ -1122,11 +1247,60 @@ class CheckScoreResultTests(unittest.TestCase):
                 **doc,
                 "criteria": [{**doc["criteria"][0], "evidence": [{"kind": "field_equals", "target": "allergy"}]}],
             },
+            lambda doc: {
+                **doc,
+                "criteria": [{key: value for key, value in doc["criteria"][0].items() if key != "met"}],
+            },
+            lambda doc: {
+                **doc,
+                "criteria": [{key: value for key, value in doc["criteria"][0].items() if key != "possible"}],
+            },
         ]
         for mutate in mutations:
             document = json.loads(json.dumps(self.result))
             with self.assertRaises(ValueError, msg=str(mutate)):
                 check_score_result(mutate(document))
+
+    def test_evidence_and_possible_consistency(self) -> None:
+        document = json.loads(json.dumps(self.result))
+        broken = json.loads(json.dumps(document))
+        broken["criteria"][0]["evidence"][0]["met"] = False
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
+        broken = json.loads(json.dumps(document))
+        broken["criteria"][0]["possible"] = False
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
+        broken = json.loads(json.dumps(document))
+        broken["criteria"][0]["evidenceTruncated"] = True
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
+        frozen = parse_rubric(freeze_rubric(rubric_document()))
+        missing = score_events(frozen, [])
+        broken = json.loads(json.dumps(missing))
+        broken["criteria"][0]["met"] = True
+        broken["criteria"][0]["possible"] = True
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
+        broken = json.loads(json.dumps(missing))
+        broken["criteria"][0]["evidence"] = [{"kind": "field_equals", "target": "allergy", "met": None}]
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
+        invalid = score_events(
+            frozen,
+            [
+                envelope("chart_snapshot", action="snap-1", output={}),
+                envelope(
+                    "case_submitted",
+                    action="sub-1",
+                    output={"timeBudgetExhausted": False, "remainingSeconds": 1},
+                ),
+            ],
+        )
+        broken = json.loads(json.dumps(invalid))
+        broken["snapshotRef"] = None
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
 
     def test_ungraded_snapshot_and_reason_consistency(self) -> None:
         frozen = parse_rubric(freeze_rubric(rubric_document()))
@@ -1160,6 +1334,18 @@ class CheckScoreResultTests(unittest.TestCase):
         check_score_result(undecided)
         with self.assertRaises(ValueError):
             check_score_result({**undecided, "snapshotHash": None})
+
+
+class DocumentationExampleTests(unittest.TestCase):
+    def test_documentation_json_examples_are_valid(self) -> None:
+        text = (Path(__file__).resolve().parent.parent / "docs" / "rubric-and-scoring.md").read_text(encoding="utf-8")
+        blocks = re.findall(r"```json\n(.*?)```", text, re.S)
+        self.assertGreaterEqual(len(blocks), 2)
+        parse_rubric(json.loads(blocks[0]))
+        score_doc = next(json.loads(block) for block in blocks if '"scoreVersion"' in block)
+        score_doc["rubricHash"] = "a" * 64
+        score_doc["snapshotHash"] = "b" * 64
+        check_score_result(score_doc)
 
 
 class ScoreCliTests(unittest.TestCase):
@@ -1214,6 +1400,39 @@ class ScoreCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("not a score result", output)
         self.assertEqual(corrupt.read_text(encoding="utf-8"), "not json")
+
+    def test_cli_normalizes_output_path_before_overwrite_check(self) -> None:
+        v1 = self.write_rubric(freeze_rubric(rubric_document(criterion("c1"))), "v1.json")
+        output = self.root / "score.json"
+        code, printed = run_cli("score", "--rubric", str(v1), "--trace", str(self.trace), "--output", str(output))
+        self.assertEqual(code, 0, printed)
+        before = output.read_bytes()
+        v2 = self.write_rubric(freeze_rubric(rubric_document(criterion("c1", title="第二版"), version=2)), "v2.json")
+        tricky = self.root / "missing" / ".." / "score.json"
+        code, printed = run_cli("score", "--rubric", str(v2), "--trace", str(self.trace), "--output", str(tricky))
+        self.assertEqual(code, 2)
+        self.assertIn("different rubric hash", printed)
+        self.assertEqual(output.read_bytes(), before)
+        self.assertFalse((self.root / "missing").exists())
+
+    def test_commit_refuses_concurrent_creation_and_changed_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "score.json"
+            output.write_text("original", encoding="utf-8")
+            with self.assertRaises(ValueError) as raised:
+                _commit_result(output, {"a": 1}, None)
+            self.assertIn("appeared", str(raised.exception))
+            self.assertEqual(output.read_text(encoding="utf-8"), "original")
+            info = os.lstat(output)
+            replacement = root / "replacement"
+            replacement.write_text("replaced", encoding="utf-8")
+            os.replace(replacement, output)
+            with self.assertRaises(ValueError) as raised:
+                _commit_result(output, {"a": 1}, (info.st_dev, info.st_ino))
+            self.assertIn("changed", str(raised.exception))
+            self.assertEqual(output.read_text(encoding="utf-8"), "replaced")
+            self.assertEqual([path.name for path in root.iterdir()], ["score.json"])
 
     def test_cli_output_must_differ_from_inputs(self) -> None:
         rubric = self.write_rubric(freeze_rubric(rubric_document(criterion("c1"))))

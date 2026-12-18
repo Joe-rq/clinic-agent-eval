@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -29,9 +30,14 @@ def fmt(value: Any) -> str:
         value = json.dumps(value, ensure_ascii=False)
     # Backslashes first: otherwise a literal ``\|`` would let the ``|`` split the cell.
     text = str(value).replace("\\", "\\\\")
+    # Escape Markdown punctuation so a cell renders as text: emphasis, code
+    # spans and strikethrough cannot take shape. Underscores are escaped only
+    # at word boundaries (intraword ``_`` never starts emphasis in Markdown).
+    text = text.replace("`", "\\`").replace("*", "\\*").replace("~", "\\~")
+    text = re.sub(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", r"\\_", text)
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = text.replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
-    return text.replace("](", "]\\(")
+    return text.replace("](", "]\\(").replace("][", "]\\[")
 
 
 def format_duration(seconds: Any) -> str:
@@ -179,6 +185,12 @@ def check_summary(summary: Any, what: str) -> None:
         for gap in case["gapsGe60s"]:
             if not is_number(gap.get("seconds")):
                 raise ValueError(f"{where}.gapsGe60s: seconds must be a number")
+        if case["questionCount"] > case["questionAttemptCount"]:
+            raise ValueError(f"{where}: questionCount exceeds questionAttemptCount")
+        if len(case["questions"]) != case["questionAttemptCount"]:
+            raise ValueError(f"{where}: questions does not match questionAttemptCount")
+        if case["testsResulted"] > case["testsOrdered"]:
+            raise ValueError(f"{where}: testsResulted exceeds testsOrdered")
     failure_counts = summary.get("failureCounts")
     if not isinstance(failure_counts, dict) or not all(
         isinstance(key, str) and _nonneg_int(count) for key, count in failure_counts.items()
@@ -201,9 +213,21 @@ def check_summary(summary: Any, what: str) -> None:
         elif not is_number(value) or not 0 <= value <= 1:
             raise ValueError(f"{what}: schemaCompleteness.{key} must be a ratio between 0 and 1")
     if summary["eventCount"] > 0:
-        expected = round(completeness["completeEvents"] / summary["eventCount"], 4)
+        try:
+            expected = round(completeness["completeEvents"] / summary["eventCount"], 4)
+            zero_rate = completeness["zeroDurationRate"]
+            zero_count = round(zero_rate * summary["eventCount"])
+            zero_ok = (
+                0 <= zero_count <= summary["eventCount"] and round(zero_count / summary["eventCount"], 4) == zero_rate
+            )
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError(f"{what}: schemaCompleteness counts cannot be checked") from None
         if not is_number(completeness["completeness"]) or completeness["completeness"] != expected:
             raise ValueError(f"{what}: schemaCompleteness.completeness does not match completeEvents/eventCount")
+        if not zero_ok:
+            raise ValueError(
+                f"{what}: schemaCompleteness.zeroDurationRate cannot come from {summary['eventCount']} events"
+            )
     if "runFailures" not in summary:
         raise ValueError(f"{what}: runFailures is missing")
     _check_records(summary["runFailures"], f"{what}: runFailures", ("failureId", "tool", "source"))

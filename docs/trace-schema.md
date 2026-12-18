@@ -74,7 +74,7 @@
 | `chiefComplaint`、`history`、`pastHistory`、`familyHistory`、`allergy`、`physicalExam`、`instructions` | 字符串 | 文本字段，可为空 |
 | `tests` | 列表 | 每项 `{name, status, result}`；`name` 字符串，`status` 只能是 `resulted` 或 `pending`，`result` 为字符串或 `null` |
 | `diagnosis` | 列表 | 每项 `{name, certainty}`；`name` 字符串，`certainty` 只能是 `confirmed` 或 `possible` |
-| `prescriptions` | 列表 | 每项 `{medication, route, dose, doseUnit, frequency, days, quantity, quantityUnit}`；`dose` 是数字或字符串，`days` 是整数，`quantity` 是数字，其余为字符串 |
+| `prescriptions` | 列表 | 每项 `{medication, route, dose, doseUnit, frequency, days, quantity, quantityUnit}`；`dose` 是数字或十进制数字字符串（≤40 字符），`days` 是整数，`quantity` 是非负数字，其余为字符串 |
 | `treatments` | 列表 | 每项 `{name, frequency, total}`；`name`、`frequency` 为字符串，`total` 是非负数字 |
 | `remainingSeconds` | 数值或 `null` | 快照时刻的剩余时间预算 |
 | `timeBudgetExhausted` | 布尔 | 是否因预算耗尽被提交 |

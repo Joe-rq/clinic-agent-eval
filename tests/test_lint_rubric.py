@@ -134,7 +134,6 @@ class CaseLintTests(unittest.TestCase):
             criterion("c-rx", conditions=leaf("list_includes", "prescriptions", match={"medication": "med-missing"})),
             criterion("c-test", conditions=leaf("list_includes", "tests", match={"name": "test-missing"})),
             criterion("c-treat", conditions=leaf("list_includes", "treatments", match={"name": "proc-missing"})),
-            criterion("c-type", conditions=leaf("list_includes", "diagnosis", match={"name": 5})),
         ]
         for entry in cases:
             document = rubric_document(caseId="case-demo", criteria=[entry])
@@ -142,6 +141,11 @@ class CaseLintTests(unittest.TestCase):
             self.assertFalse(report["ok"], entry)
             self.assertEqual(codes(report), ["unknown_catalog_reference"], entry)
             self.assertEqual(report["problems"][0]["criterionId"], entry["id"])
+        bad_type = rubric_document(
+            caseId="case-demo",
+            criteria=[criterion("c-type", conditions=leaf("list_includes", "diagnosis", match={"name": 5}))],
+        )
+        self.assertEqual(codes(lint_document(bad_type, case=case)), ["invalid_rubric"])
 
 
 class ContradictionTests(unittest.TestCase):
@@ -282,7 +286,7 @@ class ReferenceLintTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(codes(report), ["reference_not_submitted"])
 
-    def test_reference_run_missing_snapshot_and_invalid(self) -> None:
+    def test_reference_run_missing_snapshot_is_invalid_without_scoring(self) -> None:
         events = [
             envelope("run_started", case_id=None, action="run-0", input={"caseIds": ["case-1"]}),
             envelope("question_asked", action="q-1", input={"question": "哪里不舒服？"}),
@@ -290,8 +294,83 @@ class ReferenceLintTests(unittest.TestCase):
         ]
         report = lint_document(rubric_document(), reference_events=events)
         self.assertFalse(report["ok"])
+        self.assertEqual(codes(report), ["reference_invalid"])
+
+    def test_reference_with_mixed_run_ids_or_bad_status_reports_invalid(self) -> None:
+        mixed = ref_trace()
+        mixed[1]["runId"] = "other-run"
+        report = lint_document(rubric_document(), reference_events=mixed)
+        self.assertFalse(report["ok"])
+        self.assertEqual(codes(report), ["reference_invalid"])
+        bad_status = ref_trace()
+        bad_status[1]["status"] = []
+        report = lint_document(rubric_document(), reference_events=bad_status)
+        self.assertFalse(report["ok"])
         self.assertIn("reference_invalid", codes(report))
-        self.assertIn("reference_ungraded", codes(report))
+
+    def test_deep_and_truncated_judge_trees(self) -> None:
+        long_history = complete(history="x" * 100_001)
+        inner = group(
+            "and",
+            *[leaf("field_equals", "allergy", value="否认药物过敏史") for _ in range(49)],
+            leaf("llm_judge", "history", prompt="判断"),
+        )
+        deep = group("and", leaf("field_equals", "allergy", value="否认药物过敏史"), inner)
+        report = lint_document(
+            rubric_document(criterion("c1", conditions=deep)),
+            reference_events=ref_trace(long_history),
+        )
+        self.assertFalse(report["ok"])
+        self.assertEqual(codes(report), ["reference_judge_blocked"])
+        self.assertEqual(report["warnings"], [])
+
+        alternative = group(
+            "or",
+            leaf("llm_judge", "history", prompt="判断"),
+            leaf("llm_judge", "allergy", prompt="判断"),
+        )
+        report = lint_document(
+            rubric_document(criterion("c1", conditions=alternative)),
+            reference_events=ref_trace(long_history),
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(codes(report, "warnings"), ["reference_judge_unverified"])
+
+        shielded = group(
+            "and",
+            group(
+                "or",
+                leaf("llm_judge", "history", prompt="判断"),
+                leaf("field_equals", "allergy", value="否认药物过敏史"),
+            ),
+            leaf("llm_judge", "allergy", prompt="判断"),
+        )
+        report = lint_document(
+            rubric_document(criterion("c1", conditions=shielded)),
+            reference_events=ref_trace(long_history),
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(codes(report, "warnings"), ["reference_judge_unverified"])
+
+    def test_empty_target_judge_fails_reference(self) -> None:
+        document = rubric_document(criterion("c1", conditions=leaf("llm_judge", "history", prompt="是否记录了咳嗽")))
+        report = lint_document(document, reference_events=ref_trace(complete(history="")))
+        self.assertFalse(report["ok"])
+        self.assertEqual(codes(report), ["reference_unmet"])
+
+    def test_history_baseline_checks_version_and_immutability(self) -> None:
+        baseline = parse_rubric(freeze_rubric(rubric_document()))
+        self.assertTrue(lint_document(rubric_document(), baseline=baseline)["ok"])
+        edited_v2 = rubric_document(criterion("c1", title="第二版"), version=2)
+        self.assertTrue(lint_document(edited_v2, baseline=baseline)["ok"])
+        edited_v1 = rubric_document(criterion("c1", title="第二版"), version=1)
+        self.assertEqual(codes(lint_document(edited_v1, baseline=baseline)), ["version_not_incremented"])
+        bumped = rubric_document(version=2)
+        self.assertEqual(codes(lint_document(bumped, baseline=baseline)), ["version_changed_without_edit"])
+        moved = rubric_document(caseId="case-2", version=2)
+        self.assertEqual(codes(lint_document(moved, baseline=baseline)), ["rubric_history_mismatch"])
+        other_id = rubric_document(rubricId="other", version=2)
+        self.assertEqual(codes(lint_document(other_id, baseline=baseline)), ["baseline_mismatch"])
 
     def test_reference_run_for_other_case(self) -> None:
         report = lint_document(rubric_document(caseId="case-other"), reference_events=ref_trace())
@@ -507,6 +586,30 @@ class LintCliTests(unittest.TestCase):
         code, output = run_cli("lint-rubric", str(rubric), "--case", str(case_path))
         self.assertEqual(code, 1, output)
         self.assertIn("unknown_catalog_reference", output)
+
+    def test_lint_reports_hash_mismatch_and_invalid_reference_without_exit_two(self) -> None:
+        frozen = freeze_rubric(rubric_document())
+        frozen["criteria"][0]["title"] = "改过的标题"
+        path = self.write("tampered.json", frozen)
+        reference = self.root / "reference.jsonl"
+        write_jsonl(reference, ref_trace())
+        code, output = run_cli("lint-rubric", str(path), "--reference-run", str(reference))
+        self.assertEqual(code, 1, output)
+        report = load_json_text(output)
+        self.assertEqual([item["code"] for item in report["problems"]], ["hash_mismatch"])
+
+    def test_lint_baseline_cli(self) -> None:
+        baseline = self.write("baseline.json", freeze_rubric(rubric_document()))
+        edited_v1 = self.write("edited-v1.json", rubric_document(criterion("c1", title="第二版"), version=1))
+        edited_v2 = self.write("edited-v2.json", rubric_document(criterion("c1", title="第二版"), version=2))
+        code, output = run_cli("lint-rubric", str(edited_v1), "--baseline", str(baseline))
+        self.assertEqual(code, 1, output)
+        self.assertIn("version_not_incremented", output)
+        code, output = run_cli("lint-rubric", str(edited_v2), "--baseline", str(baseline))
+        self.assertEqual(code, 0, output)
+        unfrozen = self.write("unfrozen.json", rubric_document())
+        code, output = run_cli("lint-rubric", str(edited_v2), "--baseline", str(unfrozen))
+        self.assertEqual(code, 2, output)
 
     def test_freeze_refuses_when_file_changes_during_lint(self) -> None:
         path = self.write("rubric.json", rubric_document())
