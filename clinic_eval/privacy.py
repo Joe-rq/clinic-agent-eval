@@ -218,110 +218,72 @@ def private_content(text: str) -> list[str]:
     return kinds
 
 
-def cookie_values(value: Any) -> list[str]:
-    """Flatten a Cookie / Set-Cookie field of any JSON shape into ``name=value`` texts.
-
-    Strings are kept as written; nested arrays are flattened; objects turn each
-    leaf into ``key=value`` when the leaf does not already carry ``=``.
-    """
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        found: list[str] = []
-        for item in value:
-            found.extend(cookie_values(item))
-        return found
-    if isinstance(value, dict):
-        found = []
-        for key, item in value.items():
-            if isinstance(item, (dict, list)):
-                found.extend(cookie_values(item))
-            elif item is not None and not isinstance(item, bool):
-                text = str(item)
-                found.append(text if "=" in text else f"{key}={text}")
-        return found
-    if value is None or isinstance(value, bool):
-        return []
-    return [str(value)]
-
-
 _COOKIE_PLACEHOLDER = re.compile(r"\[(?:EMAIL|PHONE|TOKEN|PATH|MASKED)\](?:_\d+)?\Z")
 
 
-def cookie_text_is_masked(text: str) -> bool:
-    """True when every cookie pair in ``text`` has an empty or placeholder value."""
-    stripped = text.strip()
-    if not stripped:
-        return True
-    for part in stripped.split(";"):
-        segment = part.strip()
-        if not segment:
-            continue
-        value = segment.split("=", 1)[1].strip() if "=" in segment else segment
-        if value and _COOKIE_PLACEHOLDER.fullmatch(value) is None:
-            return False
-    return True
+def _is_placeholder_text(text: str) -> bool:
+    return _COOKIE_PLACEHOLDER.fullmatch(text.strip()) is not None
 
 
-def _cookie_has_content(value: Any) -> bool:
-    """True when a structured Cookie field still carries a non-placeholder value."""
+def cookie_value_has_content(value: Any) -> bool:
+    """True when a structured Cookie / Set-Cookie value has a non-placeholder leaf.
+
+    In a structured field (object, nested array, header pair) every string is a
+    standalone credential value, not a ``name=value`` header line: only an
+    empty string or a complete fixed placeholder is safe. Any non-null scalar,
+    including a boolean or number, is content.
+    """
     if isinstance(value, str):
-        return not cookie_text_is_masked(value)
-    if isinstance(value, list):
-        return any(_cookie_has_content(item) for item in value)
+        stripped = value.strip()
+        return bool(stripped) and not _is_placeholder_text(stripped)
+    if isinstance(value, (list, tuple)):
+        return any(cookie_value_has_content(item) for item in value)
     if isinstance(value, dict):
-        return any(_cookie_has_content(item) for item in value.values())
+        return any(cookie_value_has_content(item) for item in value.values())
     return value is not None
 
 
+def is_cookie_field(key: Any) -> bool:
+    """True for a ``Cookie`` / ``Set-Cookie`` field name (case-insensitive)."""
+    return isinstance(key, str) and key.lower() in SECRET_FIELD_KEYS
+
+
+def cookie_pair_list_name(value: Any) -> str | None:
+    """The cookie header name when ``value`` itself is a ``[name, value, ...]`` pair."""
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) >= 2
+        and isinstance(value[0], str)
+        and value[0].lower() in SECRET_FIELD_KEYS
+    ):
+        return value[0]
+    return None
+
+
+def cookie_pair_dict_name(value: Any) -> str | None:
+    """The cookie header name when ``value`` itself is a ``{name/key, value}`` pair object."""
+    if not isinstance(value, dict) or "value" not in value:
+        return None
+    for field_name in ("name", "key"):
+        name = value.get(field_name)
+        if isinstance(name, str) and name.lower() in SECRET_FIELD_KEYS:
+            return name
+    return None
+
+
 def secret_field_value(key: Any, item: Any) -> bool:
-    """True when a Cookie / Set-Cookie field holds any credential content, in any JSON shape."""
-    if str(key).lower() not in SECRET_FIELD_KEYS:
-        return False
-    return _cookie_has_content(item)
-
-
-def header_secret_values(value: Any) -> list[str]:
-    """Cookie texts inside header containers (pair arrays or name/value objects)."""
-    found: list[str] = []
-    if not isinstance(value, list):
-        return found
-    for item in value:
-        if isinstance(item, (list, tuple)):
-            if (
-                len(item) >= 2
-                and isinstance(item[0], str)
-                and item[0].lower() in SECRET_FIELD_KEYS
-                and _cookie_has_content(item[1])
-            ):
-                found.extend(cookie_values(item[1]))
-            else:
-                found.extend(header_secret_values(item))
-        elif isinstance(item, dict):
-            name = item.get("name") if isinstance(item.get("name"), str) else item.get("key")
-            if isinstance(name, str) and name.lower() in SECRET_FIELD_KEYS and _cookie_has_content(item.get("value")):
-                found.extend(cookie_values(item.get("value")))
-            for child in item.values():
-                found.extend(header_secret_values(child))
-    return found
-
-
-def header_pairs_contain_secret(value: Any) -> bool:
-    """True for header containers holding a Cookie / Set-Cookie pair.
-
-    Recognizes ``[["Cookie", "sid=..."]]`` (and tuples), ``{"name": "Cookie",
-    "value": ...}`` / ``{"key": ..., "value": ...}`` objects, and nested lists.
-    """
-    return bool(header_secret_values(value))
+    """True when a Cookie / Set-Cookie field holds any non-placeholder content."""
+    return is_cookie_field(key) and cookie_value_has_content(item)
 
 
 def document_private_problem(document: Any, root: str = "document") -> str | None:
     """Describe the first private content in a JSON document, or return None.
 
     Keys, string values and numbers written as text are checked with
-    :func:`private_content`; structured Cookie / Set-Cookie fields and identity
-    keys are checked like trace privacy. The description never repeats the
-    offending value.
+    :func:`private_content`; structured Cookie / Set-Cookie fields (any JSON
+    shape, including header pair arrays and ``{name, value}`` objects) and
+    identity keys are checked like trace privacy. The description never
+    repeats the offending value.
     """
     stack: list[tuple[Any, str]] = [(document, root)]
     while stack:
@@ -335,6 +297,8 @@ def document_private_problem(document: Any, root: str = "document") -> str | Non
             if kinds:
                 return f"{where}: contains {kinds[0]}"
         elif isinstance(item, dict):
+            if cookie_pair_dict_name(item) is not None and cookie_value_has_content(item.get("value")):
+                return f"{where}: contains token"
             for key, value in item.items():
                 if isinstance(key, str):
                     kinds = private_content(key)
@@ -342,11 +306,11 @@ def document_private_problem(document: Any, root: str = "document") -> str | Non
                         return f"{where}: a key contains {kinds[0]}"
                     if key in IDENTITY_KEYS:
                         return f"{where}: a key contains identity"
-                if secret_field_value(key, value) or header_pairs_contain_secret(value):
+                if secret_field_value(key, value):
                     return f"{where}: contains token"
                 stack.append((value, f"{where}.{key}" if isinstance(key, str) else where))
         elif isinstance(item, list):
-            if header_pairs_contain_secret(item):
+            if cookie_pair_list_name(item) is not None and cookie_value_has_content(item[1]):
                 return f"{where}: contains token"
             for index, value in enumerate(item):
                 stack.append((value, f"{where}[{index}]"))
@@ -379,6 +343,8 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
             prefix = f"{path}." if path else ""
             if RAW_TEXT_KEY in value:
                 note("raw_text", prefix + RAW_TEXT_KEY)
+            if cookie_pair_dict_name(value) is not None and cookie_value_has_content(value.get("value")):
+                note("token", path)
             for key, item in value.items():
                 # A key can itself be sensitive: every path below names it masked,
                 # shortened and made printable, never raw.
@@ -386,12 +352,12 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
                 location = prefix + (name if len(name) <= 60 else name[:60] + "…")
                 if key in IDENTITY_KEYS:
                     note("identity", location)
-                if secret_field_value(key, item) or header_pairs_contain_secret(item):
+                if secret_field_value(key, item):
                     note("token", location)
                 scan(str(key), location)
                 walk(item, location)
         elif isinstance(value, list):
-            if header_pairs_contain_secret(value):
+            if cookie_pair_list_name(value) is not None and cookie_value_has_content(value[1]):
                 note("token", path)
             for index, item in enumerate(value):
                 walk(item, f"{path}[{index}]")

@@ -417,5 +417,23 @@ class R3RubricPrivacyTests(unittest.TestCase):
             parse_rubric(document)
 
 
+class R4RubricPrivacyTests(unittest.TestCase):
+    def test_base64_padding_and_bare_header_pairs_are_rejected(self) -> None:
+        token = "demo" + "VALUE="
+        plain = "synthetic" + "TokenXY"
+        shapes = [
+            {"Cookie": {"sid": token}},
+            {"headers": [["Cookie", token]]},
+            {"headers": ["Cookie", plain]},
+            {"headers": {"name": "Cookie", "value": plain}},
+            {"headers": [{"name": "Cookie", "value": True}]},
+        ]
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                document = rubric_document(criterion("c1", conditions=leaf("action_exists", "chart_read", input=shape)))
+                with self.assertRaises(ValueError):
+                    parse_rubric(document)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -148,11 +148,11 @@
 | 不成对的代理字符 | 判错 | 替换为 U+FFFD |
 | HTML 页面标记 | 判错 | **不处理** |
 
-令牌规则认的是形态：`sk-` 开头的长串（可含 `-` 与 `_`）、`Bearer` 后面的凭据（左边界按 ASCII 标识符字符判断，中文、全角标点或换行紧邻 `Bearer` 也能识别）、写成 `name=value` 的 Cookie 头。句子里出现 cookie 一词不算。字段名是 `Cookie` / `Set-Cookie`（大小写不敏感）时，值可以是字符串、对象、嵌套数组，或出现在 `headers` 之类的数组里作为 `[name, value]` 键值对 / `{name, value}` / `{key, value}` 对象：任何非空且不是已脱敏占位符（`[TOKEN]`、`[TOKEN]_2` 等）的叶子都判错，`redact` 会递归清理，清理后再 `validate` 通过。
+令牌规则认的是形态：`sk-` 开头的长串（可含 `-` 与 `_`）、`Bearer` 后面的凭据（左边界按 ASCII 标识符字符判断，中文、全角标点或换行紧邻 `Bearer` 也能识别）、写成 `name=value` 的 Cookie 头。句子里出现 cookie 一词不算。字段名是 `Cookie` / `Set-Cookie`（大小写不敏感）时，值可以是字符串、对象、嵌套数组，或出现在 `headers` 之类的数组里作为 `[name, value]` 键值对 / `{name, value}` / `{key, value}` 对象（包括当前节点本身就是这类键值对，不要求再包一层数组）：每个字符串叶子在结构化字段里按独立凭据值处理，只有空串或完整占位符（`[TOKEN]`、`[TOKEN]_2` 等）才豁免，不会把带 `=` 填充的值误当作已脱敏的 `name=value`；布尔值和数字也算凭据内容。`redact` 会递归清理（对象键同样脱敏，身份键与 `text` 键删除），清理后再 `validate` 通过。
 
 多条规则命中同一段文字时按最长的那条打码：一段 `Bearer` 凭据里夹着手机号，或 Cookie 头后紧接私钥块，整段都换成占位符，不会只遮住其中一部分。`redact` 给同一类里的不同值编号：`[EMAIL]`、`[EMAIL]_2`……同一个值（哪怕跨事件出现）用同一个占位符，不同病例不会因为脱敏被并成一个。
 
-`redact` 不会悄悄改变快照数字字段的类型：`dose`、`days`、`quantity`、`total`、`remainingSeconds` 里如果出现命中敏感规则的数值或数字字符串（例如手机号形态的 `total`），无法在不破坏字段类型与语义的前提下脱敏，`redact` 直接报错退出（退出码 2），不会写入一个重新 `validate` 会变成 `invalid_snapshot` 的假快照。
+`redact` 不会悄悄改变快照数字字段的类型：仅对 `chart_snapshot` 事件的快照输出启用保护——`remainingSeconds`、处方行的 `dose`/`days`/`quantity` 与治疗行的 `total` 里如果出现命中敏感规则的数值或数字字符串（例如手机号形态的 `total`），无法在不破坏字段类型与语义的前提下脱敏，`redact` 直接报错退出（退出码 2），不会写入一个重新 `validate` 会变成 `invalid_snapshot` 的假快照；其它事件或其它路径下同名键（如 `chart_read` 输出里的 `total`）仍按普通字段脱敏，不触发拒绝。
 
 `text` 这个键名保留给页面转储，结构化文本各用自己的键名（`question`、`reply`、`instructions`、`error`）。
 

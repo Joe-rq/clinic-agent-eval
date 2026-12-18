@@ -337,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.output is None:
         sys.stdout.write(markdown.encode("utf-8", "backslashreplace").decode("utf-8"))
         return 0
+    if args.output.is_symlink():
+        raise ValueError("--output must not be a symbolic link")
+    ensure_distinct_output(args.output, args.baseline, args.current)
     write_text(args.output, markdown)
     emit_json(
         {

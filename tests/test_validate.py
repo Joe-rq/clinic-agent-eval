@@ -667,5 +667,28 @@ class R3PrivacyShapesTests(unittest.TestCase):
                 self.assertTrue(any("token/cookie detected at output.note" in error for error in errors), errors)
 
 
+class R4PrivacyShapeTests(unittest.TestCase):
+    def test_base64_padding_cookie_value_is_not_treated_as_masked(self) -> None:
+        token = "demo" + "VALUE="
+        errors, _ = validate([envelope("chart_read", output={"Cookie": {"sid": token}})])
+        self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
+        errors, _ = validate([envelope("chart_read", output={"headers": [["Cookie", token]]})])
+        self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
+
+    def test_bare_header_pairs_and_boolean_values_are_detected(self) -> None:
+        token = "synthetic" + "TokenXY"
+        outputs = [
+            {"headers": ["Cookie", token]},
+            {"headers": {"name": "Cookie", "value": token}},
+            {"headers": [{"name": "Cookie", "value": True}]},
+            {"headers": [{"key": "Set-Cookie", "value": False}]},
+            {"headers": ["Set-Cookie", 42]},
+        ]
+        for output in outputs:
+            with self.subTest(output=output):
+                errors, _ = validate([envelope("chart_read", output=output)])
+                self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -793,6 +794,59 @@ class R3FreezeTests(unittest.TestCase):
             self.assertIn("changed while linting", output)
             self.assertEqual(load_json(path), changed)
             self.assertEqual([item.name for item in root.iterdir()], ["rubric.json"])
+
+
+class R4LintTests(unittest.TestCase):
+    def test_multiple_or_groups_must_have_a_common_branch(self) -> None:
+        impossible = group(
+            "and",
+            group("or", leaf("field_equals", "allergy", value="A"), leaf("field_equals", "allergy", value="B")),
+            group("or", leaf("field_equals", "allergy", value="C"), leaf("field_equals", "allergy", value="D")),
+        )
+        report = lint_document(rubric_document(criterion("c1", conditions=impossible)))
+        self.assertIn("contradiction", codes(report))
+        satisfiable = group(
+            "and",
+            group("or", leaf("field_equals", "allergy", value="A"), leaf("field_equals", "allergy", value="B")),
+            group("or", leaf("field_equals", "allergy", value="B"), leaf("field_equals", "allergy", value="C")),
+        )
+        self.assertTrue(lint_document(rubric_document(criterion("c1", conditions=satisfiable)))["ok"])
+
+    def test_action_absent_chart_snapshot_cannot_be_satisfied_when_graded(self) -> None:
+        default = leaf("action_absent", "chart_snapshot")
+        self.assertIn("contradiction", codes(lint_document(rubric_document(criterion("c1", conditions=default)))))
+        with_success = leaf("action_absent", "chart_snapshot", status=["failed", "success"])
+        self.assertIn("contradiction", codes(lint_document(rubric_document(criterion("c1", conditions=with_success)))))
+        only_failed = leaf("action_absent", "chart_snapshot", status="failed")
+        self.assertTrue(lint_document(rubric_document(criterion("c1", conditions=only_failed)))["ok"])
+
+
+class R4FreezeSymlinkTests(unittest.TestCase):
+    def test_freeze_refuses_retargeted_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "first.json"
+            second = root / "second.json"
+            link = root / "rubric.json"
+            first_doc = rubric_document()
+            second_doc = rubric_document(criterion("c1", title="第二份"))
+            dump_json(first, first_doc)
+            dump_json(second, second_doc)
+            os.symlink(first, link)
+            original = lint_module.shutil.copymode
+
+            def retarget(src: object, dst: object) -> None:
+                original(src, dst)  # type: ignore[arg-type]
+                link.unlink()
+                os.symlink(second, link)
+
+            with mock.patch.object(lint_module.shutil, "copymode", retarget):
+                code, output = run_cli("lint-rubric", str(link), "--freeze")
+            self.assertEqual(code, 2, output)
+            self.assertIn("changed while linting", output)
+            self.assertEqual(load_json(first), first_doc)
+            self.assertEqual(load_json(second), second_doc)
+            self.assertEqual(sorted(item.name for item in root.iterdir()), ["first.json", "rubric.json", "second.json"])
 
 
 if __name__ == "__main__":

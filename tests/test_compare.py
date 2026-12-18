@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from clinic_eval.analyze import summarize
 from clinic_eval.common import dump_json
@@ -15,6 +17,7 @@ from helpers import (
     criterion,
     envelope,
     freeze_rubric,
+    group,
     leaf,
     run_cli,
     ts,
@@ -445,6 +448,87 @@ class R3CompareValidationTests(unittest.TestCase):
         broken_none["cases"]["case-1"]["testsOrdered"] = 1
         with self.assertRaisesRegex(ValueError, "without a snapshot"):
             compare_documents(no_snapshot, broken_none)
+
+
+class R4CompareTests(unittest.TestCase):
+    def test_short_circuit_contradicting_result_is_rejected(self) -> None:
+        rubric = frozen(
+            criterion(
+                "c1",
+                conditions=group(
+                    "and",
+                    leaf("field_equals", "allergy", value="否认药物过敏史"),
+                    leaf("field_contains", "allergy", text="已核对"),
+                ),
+            )
+        )
+        result = score_events(rubric, trace(complete()))
+        self.assertFalse(result["criteria"][0]["met"])
+        self.assertEqual([item["met"] for item in result["criteria"][0]["evidence"]], [True, False])
+        forged = json.loads(json.dumps(result))
+        forged["criteria"][0]["met"] = True
+        forged["criteria"][0]["possible"] = True
+        forged["metWeight"] = result["totalWeight"]
+        forged["rawScore"] = 1.0
+        forged["finalScore"] = 1.0
+        forged["passed"] = True
+        with self.assertRaisesRegex(ValueError, "last evaluated evidence item contradicts met"):
+            compare_documents(result, forged)
+
+    def test_summary_event_minimum_and_nonempty_final_state(self) -> None:
+        good = summarize(summary_trace())
+        too_few = json.loads(json.dumps(good))
+        too_few["cases"]["case-1"]["eventCount"] = 1
+        with self.assertRaisesRegex(ValueError, "eventCount is too small"):
+            compare_documents(good, too_few)
+        empty_state = json.loads(json.dumps(good))
+        empty_state["cases"]["case-1"]["finalState"] = {}
+        with self.assertRaisesRegex(ValueError, "finalState must not be empty"):
+            compare_documents(good, empty_state)
+
+    def test_analyze_summary_with_null_question_input_is_comparable(self) -> None:
+        events = [
+            *summary_trace(),
+            envelope(
+                "question_asked",
+                action="q-2",
+                status="failed",
+                errorCode="INVALID_INPUT",
+                input={"question": None},
+                output={"reply": ""},
+            ),
+        ]
+        summary = summarize(events)
+        question = summary["cases"]["case-1"]["questions"][1]
+        self.assertEqual(question["question"], "")
+        kind, _, comparable, _ = compare_documents(summary, summary)
+        self.assertEqual((kind, comparable), ("summary", True))
+        self.assertIn(question["ts"], (None, question["ts"]))
+        self.assertIsInstance(question["ts"], str)
+
+
+class R4CompareCliTests(unittest.TestCase):
+    def test_output_swapped_to_symlink_during_render_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base.json"
+            cur = root / "cur.json"
+            out = root / "delta.md"
+            dump_json(base, summarize(summary_trace()))
+            dump_json(cur, summarize(summary_trace()))
+            original = compare_documents
+            original_bytes = base.read_bytes()
+
+            def swap(baseline: object, current: object) -> tuple[str, str, bool, list[str]]:
+                result = original(baseline, current)
+                os.symlink(base, out)
+                return result
+
+            with mock.patch("clinic_eval.compare.compare_documents", side_effect=swap):
+                code, printed = run_cli("compare", str(base), str(cur), "--output", str(out))
+            self.assertEqual(code, 2, printed)
+            self.assertEqual(base.read_bytes(), original_bytes)
+            self.assertTrue(out.is_symlink())
 
 
 if __name__ == "__main__":

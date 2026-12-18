@@ -279,5 +279,74 @@ class R3StructuredCookieRedactionTests(unittest.TestCase):
                     clean_event(event)
 
 
+class R4RedactionTests(unittest.TestCase):
+    def test_base64_padding_and_header_pair_shapes_redact_cleanly(self) -> None:
+        token = "demo" + "VALUE="
+        outputs = [
+            {"Cookie": {"sid": token}},
+            {"headers": ["Cookie", token]},
+            {"headers": {"name": "Cookie", "value": token}},
+            {"headers": [{"name": "Cookie", "value": True}]},
+        ]
+        for output in outputs:
+            with self.subTest(output=list(output)):
+                event = envelope("chart_read", output=output)
+                self.assertTrue(validate([event])[0])
+                cleaned = clean_event(event)
+                self.assertNotIn(token, json.dumps(cleaned))
+                self.assertEqual(validate([cleaned])[0], [])
+
+    def test_header_objects_use_generic_key_cleanup(self) -> None:
+        token = "synthetic" + "TokenXY"
+        event = envelope(
+            "chart_read",
+            output={
+                "headers": [
+                    {
+                        "name": "Cookie",
+                        "value": "sid=" + "abc",
+                        "patientName": "Demo",
+                        "text": "X",
+                        "Cookie": token,
+                    }
+                ]
+            },
+        )
+        self.assertTrue(validate([event])[0])
+        cleaned = clean_event(event)
+        header = cleaned["output"]["headers"][0]
+        self.assertNotIn("patientName", header)
+        self.assertNotIn("text", header)
+        self.assertNotEqual(header["value"], "sid=" + "abc")
+        self.assertNotEqual(header["Cookie"], token)
+        self.assertNotIn("Demo", json.dumps(cleaned))
+        self.assertEqual(validate([cleaned])[0], [])
+
+    def test_cookie_objects_drop_identity_and_text_keys(self) -> None:
+        event = envelope(
+            "chart_read",
+            output={"Cookie": {"sid": "abc", "patientName": "Demo", "text": "raw", "nested": {"realName": "X"}}},
+        )
+        cleaned = clean_event(event)
+        dumped = json.dumps(cleaned, ensure_ascii=False)
+        self.assertNotIn("patientName", dumped)
+        self.assertNotIn("realName", dumped)
+        self.assertNotIn("raw", dumped)
+        self.assertEqual(validate([cleaned])[0], [])
+
+    def test_numeric_guard_is_scoped_to_chart_snapshots(self) -> None:
+        event = envelope("chart_read", output={"total": {"note": EMAIL_LIKE}})
+        cleaned = clean_event(event)
+        self.assertNotIn(EMAIL_LIKE, json.dumps(cleaned))
+        self.assertEqual(validate([cleaned])[0], [])
+        snapshot = {
+            "remainingSeconds": 100,
+            "prescriptions": [],
+            "treatments": [{"name": "p", "total": int("138" + "00138000")}],
+        }
+        with self.assertRaisesRegex(ValueError, "refusing to redact"):
+            clean_event(envelope("chart_snapshot", output=snapshot))
+
+
 if __name__ == "__main__":
     unittest.main()

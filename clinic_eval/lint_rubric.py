@@ -79,6 +79,15 @@ def _pattern_implies(stronger: Any, weaker: Any) -> bool:
 
 def _constraints_consistent(constraints: list[Condition]) -> bool:
     """False when the ANDed constraints are definitely unsatisfiable."""
+    for leaf in constraints:
+        # Every case that can be graded has a successful chart_snapshot event
+        # with empty input and a snapshot output; forbidding all of them makes
+        # the criterion unsatisfiable in every scorable run.
+        if leaf.kind == "action_absent" and leaf.target == "chart_snapshot" and "success" in _statuses(leaf.params):
+            input_pattern = leaf.params.get("input")
+            output_pattern = leaf.params.get("output")
+            if input_pattern in (None, {}) and output_pattern in (None, {}):
+                return False
     equals: dict[str, set[str]] = {}
     contains: dict[str, list[str]] = {}
     regexes: dict[str, list[tuple[Any, str]]] = {}
@@ -141,24 +150,45 @@ def _and_parts(node: ConditionGroup) -> tuple[list[Condition], list[ConditionGro
     return leaves, ors
 
 
-def _node_satisfiable(node: Condition | ConditionGroup, inherited: list[Condition], budget: list[int]) -> bool:
+_UNKNOWN_MODEL = object()
+
+
+def _find_model(
+    node: Condition | ConditionGroup, inherited: list[Condition], budget: list[int]
+) -> list[Condition] | None | object:
+    """Find one consistent constraint set, ``None`` when unsatisfiable, or unknown on budget exhaustion."""
     budget[0] -= 1
     if budget[0] <= 0:
-        return True  # conservative: stop expanding large trees instead of reporting a false contradiction
+        return _UNKNOWN_MODEL
     if isinstance(node, Condition):
-        return _constraints_consistent([*inherited, node])
+        combined = [*inherited, node]
+        return combined if _constraints_consistent(combined) else None
     if node.op == "and":
         leaves, ors = _and_parts(node)
         combined = [*inherited, *leaves]
         if not _constraints_consistent(combined):
-            return False
-        return all(_node_satisfiable(branch, combined, budget) for branch in ors)
-    return any(_node_satisfiable(child, inherited, budget) for child in node.items)
+            return None
+        for branch in ors:
+            model = _find_model(branch, combined, budget)
+            if model is None:
+                return None
+            if model is _UNKNOWN_MODEL:
+                return _UNKNOWN_MODEL
+            assert isinstance(model, list)
+            combined = model
+            if not _constraints_consistent(combined):
+                return None
+        return combined
+    for child in node.items:
+        model = _find_model(child, inherited, budget)
+        if model is not None:
+            return model
+    return None
 
 
 def _criterion_satisfiable(conditions: ConditionGroup) -> bool:
     """Whether the condition tree has at least one satisfiable path (bounded search)."""
-    return _node_satisfiable(conditions, [], [2000])
+    return _find_model(conditions, [], [2000]) is not None
 
 
 def _check_catalog_refs(rubric: Rubric, case: CaseSpec, problems: list[dict[str, Any]]) -> None:
@@ -402,8 +432,9 @@ def _file_state(path: Path) -> tuple[int, int, str] | None:
 def _commit_frozen(path: Path, document: dict[str, Any], initial_state: tuple[int, int, str]) -> None:
     """Write the frozen rubric atomically after a final identity/digest check right before replace."""
     data = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
-    target = path.resolve() if path.is_symlink() else path
+    target = path.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
+    parent_info = os.stat(target.parent)
     handle = tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False)
     temp_path = Path(handle.name)
     cleanup = True
@@ -414,7 +445,15 @@ def _commit_frozen(path: Path, document: dict[str, Any], initial_state: tuple[in
             shutil.copymode(target, temp_path)
         except OSError:
             pass
-        if _file_state(path) != initial_state:
+        if path.resolve() != target:
+            raise ValueError("rubric file changed while linting; refusing to freeze")
+        try:
+            current_parent = os.stat(target.parent)
+        except OSError:
+            raise ValueError("rubric file changed while linting; refusing to freeze") from None
+        if (current_parent.st_dev, current_parent.st_ino) != (parent_info.st_dev, parent_info.st_ino):
+            raise ValueError("rubric file changed while linting; refusing to freeze")
+        if _file_state(target) != initial_state:
             raise ValueError("rubric file changed while linting; refusing to freeze")
         os.replace(temp_path, target)
         cleanup = False

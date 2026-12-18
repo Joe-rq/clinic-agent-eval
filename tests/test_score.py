@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from clinic_eval import judge as judge_module
+from clinic_eval import score as score_module
 from clinic_eval.common import dump_json, load_json, write_jsonl
 from clinic_eval.compare import compare_documents
 from clinic_eval.judge import JudgeCache, JudgeError, SubprocessJudge, cache_key, verify_verdict
@@ -1771,7 +1773,8 @@ class R3JudgeProcessAndCacheTests(unittest.TestCase):
             self.assertEqual(judge.calls, 1)
             path = next(directory.iterdir())
             os.chmod(path, 0o666)
-            score_events(rubric, events, judge=judge, cache=cache)
+            with self.assertRaisesRegex(ValueError, "not safe"):
+                score_events(rubric, events, judge=judge, cache=cache)
             self.assertEqual(judge.calls, 2)
 
     def test_reader_failure_is_not_accepted(self) -> None:
@@ -1923,6 +1926,318 @@ class R3EvidenceShapeTests(unittest.TestCase):
         del broken["criteria"][0]["evidence"][0]["match"]
         with self.assertRaisesRegex(ValueError, "field_regex"):
             check_score_result(broken)
+
+
+class R4EvidenceAndJudgeTests(unittest.TestCase):
+    def test_nested_or_truncation_keeps_the_deciding_true_evidence(self) -> None:
+        false_block = group("or", *[leaf("field_equals", "allergy", value=f"n-{i}") for i in range(48)])
+        conditions = group(
+            "or",
+            group(
+                "and",
+                leaf("field_equals", "allergy", value="否认药物过敏史"),
+                leaf("field_equals", "allergy", value="wrong"),
+            ),
+            false_block,
+            leaf("field_contains", "history", text="咳嗽"),
+        )
+        rubric = make_rubric(criterion("c1", conditions=conditions))
+        result = score_events(rubric, trace_with(complete(history="两天前开始咳嗽")))
+        entry = result["criteria"][0]
+        self.assertTrue(entry["met"])
+        self.assertEqual(len(entry["evidence"]), 50)
+        self.assertTrue(entry.get("evidenceTruncated"))
+        self.assertEqual(entry["evidence"][-1]["kind"], "field_contains")
+        self.assertEqual(entry["evidence"][-1]["target"], "history")
+        self.assertIs(entry["evidence"][-1]["met"], True)
+        check_score_result(result)
+        compare_documents(result, result)
+
+    def test_nested_and_ignores_soft_unknown_inside_failed_subtree(self) -> None:
+        false_leaves = [leaf("field_equals", "allergy", value=f"n-{i}") for i in range(49)]
+        conditions = group(
+            "and",
+            group("or", leaf("llm_judge", "history", prompt="判断"), *false_leaves),
+            leaf("field_contains", "history", text="不存在"),
+        )
+        rubric = make_rubric(criterion("c1", conditions=conditions))
+        result = score_events(rubric, trace_with(complete(history="两天前开始咳嗽")))
+        entry = result["criteria"][0]
+        self.assertFalse(entry["met"])
+        self.assertEqual(len(entry["evidence"]), 50)
+        self.assertEqual(entry["evidence"][-1]["kind"], "field_contains")
+        self.assertIs(entry["evidence"][-1]["met"], False)
+        check_score_result(result)
+
+    def test_deterministic_evidence_content_is_checked(self) -> None:
+        cases: list[tuple[str, dict, dict, str]] = []
+
+        equals_rubric = make_rubric(criterion("c1"))
+        equals_result = score_events(equals_rubric, trace_with(complete()))
+        cases.append(("field_equals", equals_rubric, equals_result, "expected == actual"))
+
+        regex_rubric = make_rubric(criterion("c1", conditions=leaf("field_regex", "history", pattern="咳嗽")))
+        regex_result = score_events(regex_rubric, trace_with(complete(history="咳嗽两天")))
+        cases.append(("field_regex", regex_rubric, regex_result, "field_regex"))
+
+        contains_rubric = make_rubric(criterion("c1", conditions=leaf("field_contains", "history", text="咳嗽")))
+        contains_result = score_events(contains_rubric, trace_with(complete(history="咳嗽两天")))
+        cases.append(("field_contains", contains_rubric, contains_result, "field_contains"))
+
+        list_rubric = make_rubric(
+            criterion("c1", conditions=leaf("list_includes", "diagnosis", match={"name": "dx-alpha"}))
+        )
+        list_result = score_events(
+            list_rubric, trace_with(complete(diagnosis=[{"name": "dx-alpha", "certainty": "confirmed"}]))
+        )
+        cases.append(("list_includes", list_rubric, list_result, "unknown field"))
+
+        quote_rubric = make_rubric(criterion("c1", conditions=leaf("evidence_quote", "history", quote="咳嗽")))
+        quote_result = score_events(quote_rubric, trace_with(complete(history="咳嗽两天")))
+        cases.append(("evidence_quote", quote_rubric, quote_result, "evidence_quote"))
+
+        for kind, _rubric, result, _message in cases:
+            with self.subTest(kind=kind):
+                broken = json.loads(json.dumps(result))
+                item = broken["criteria"][0]["evidence"][0]
+                if kind == "field_equals":
+                    item["expected"] = "不同的值"
+                elif kind == "field_regex":
+                    item["match"] = None
+                elif kind == "field_contains":
+                    item["text"] = ""
+                elif kind == "list_includes":
+                    item["match"] = {"hello": []}
+                else:
+                    item["quote"] = ""
+                with self.assertRaisesRegex(ValueError, _message):
+                    check_score_result(broken)
+
+        broken = json.loads(json.dumps(contains_result))
+        broken["criteria"][0]["evidence"][0]["target"] = "run_completed"
+        with self.assertRaisesRegex(ValueError, "chart text field"):
+            check_score_result(broken)
+        broken = json.loads(json.dumps(regex_result))
+        broken["criteria"][0]["evidence"][0]["pattern"] = "咳嗽"
+        with self.assertRaisesRegex(ValueError, "field_regex"):
+            check_score_result(broken)
+
+    def test_llm_judge_evidence_version_and_fields_are_consistent(self) -> None:
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        judge = FakeJudge({"met": True, "quote": "咳嗽"})
+        result = score_events(rubric, trace_with(complete(history="咳嗽两天")), judge=judge)
+        broken = json.loads(json.dumps(result))
+        broken["judgeVersion"] = None
+        with self.assertRaisesRegex(ValueError, "does not match the result"):
+            check_score_result(broken)
+        broken = json.loads(json.dumps(result))
+        broken["criteria"][0]["evidence"][0]["errorCode"] = "judge_disabled"
+        broken["criteria"][0]["evidence"][0]["judgeVersion"] = "j2"
+        broken["criteria"][0]["evidence"][0]["cached"] = True
+        broken["criteria"][0]["evidence"][0]["quote"] = "咳嗽"
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
+        disabled_rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        disabled = score_events(disabled_rubric, trace_with(complete(history="咳嗽两天")))
+        broken = json.loads(json.dumps(disabled))
+        broken["criteria"][0]["evidence"][0]["judgeVersion"] = "j2"
+        with self.assertRaises(ValueError):
+            check_score_result(broken)
+        broken = json.loads(json.dumps(disabled))
+        broken["criteria"][0]["evidence"][0]["error"] = "not fixed"
+        with self.assertRaisesRegex(ValueError, "fixed text"):
+            check_score_result(broken)
+
+    def test_attribute_error_from_version_property_is_isolated(self) -> None:
+        class BrokenJudge:
+            @property
+            def version(self) -> str:
+                raise AttributeError("internal dependency missing")
+
+            def judge(self, request: dict) -> object:
+                raise AssertionError("must not be called")
+
+        rubric = make_rubric(criterion("c1", conditions=leaf("llm_judge", "history", prompt="判断")))
+        result = score_events(rubric, trace_with(complete(history="咳嗽两天")), judge=BrokenJudge())
+        self.assertEqual(result["reason"], "judge_unavailable")
+        self.assertEqual(result["criteria"][0]["evidence"][0]["errorCode"], "judge_failed")
+        self.assertNotIn("internal dependency missing", json.dumps(result))
+        check_score_result(result)
+
+    def test_deadline_is_not_extended_after_io_completes(self) -> None:
+        class FakeKey:
+            def __init__(self, data: str) -> None:
+                self.data = data
+
+        class FakeSelector:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def register(self, fd: int, events: int, data: str) -> None:
+                pass
+
+            def select(self, timeout: float) -> list[tuple[FakeKey, None]]:
+                self.calls += 1
+                if self.calls == 1:
+                    return [(FakeKey("read"), None), (FakeKey("write"), None)]
+                return [(FakeKey("read"), None)]
+
+            def unregister(self, fd: int) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class FakeStream:
+            def __init__(self, fd: int) -> None:
+                self.fd = fd
+                self.closed = False
+
+            def fileno(self) -> int:
+                return self.fd
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.stdout = FakeStream(10)
+                self.stdin = FakeStream(11)
+                self.returncode: int | None = None
+                self.killed = False
+                self.wait_timeouts: list[float | None] = []
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def kill(self) -> None:
+                self.killed = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_timeouts.append(timeout)
+                if self.returncode is None:
+                    self.returncode = -9
+                return self.returncode
+
+        process = FakeProcess()
+        judge = SubprocessJudge([sys.executable, "-c", "pass"], "fake-v1", timeout=0.01)
+        clock = iter([0.0, 0.0, 0.005, 0.011])
+        with (
+            mock.patch.object(judge_module.os, "set_blocking"),
+            mock.patch.object(judge_module.os, "read", side_effect=[b'{"met": false, "quote": ""}', b""]),
+            mock.patch.object(judge_module.os, "write", return_value=10_000),
+            mock.patch("selectors.DefaultSelector", FakeSelector),
+            mock.patch.object(judge_module.time, "monotonic", side_effect=lambda: next(clock)),
+        ):
+            with self.assertRaisesRegex(JudgeError, "timed out"):
+                judge._communicate_posix(process, b"payload")
+        self.assertTrue(process.killed)
+        self.assertEqual(process.wait_timeouts, [5])
+
+    def test_selector_setup_failures_kill_and_close_the_process(self) -> None:
+        def attempt(failure: str) -> list[subprocess.Popen[bytes]]:
+            real_popen = judge_module.subprocess.Popen
+            started: list[subprocess.Popen[bytes]] = []
+
+            def fake_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                process = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+                started.append(process)
+                return process
+
+            class BadSelector:
+                def register(self, *args: object) -> None:
+                    raise OSError("register failed")
+
+                def close(self) -> None:
+                    pass
+
+            if failure == "selector":
+                selector_patch = mock.patch("selectors.DefaultSelector", side_effect=OSError("no selector"))
+            else:
+                selector_patch = mock.patch("selectors.DefaultSelector", BadSelector)
+            judge = SubprocessJudge([sys.executable, "-c", "import time; time.sleep(5)"], "v1", timeout=5)
+            with mock.patch.object(judge_module.subprocess, "Popen", fake_popen), selector_patch:
+                with self.assertRaises(JudgeError):
+                    judge.judge({"text": "咳嗽两天"})
+            return started
+
+        for failure in ("selector", "register"):
+            with self.subTest(failure=failure):
+                started = attempt(failure)
+                self.assertEqual(len(started), 1)
+                process = started[0]
+                self.assertIsNotNone(process.poll())
+                self.assertTrue(process.stdout.closed if process.stdout else False)
+                self.assertTrue(process.stdin.closed if process.stdin else False)
+
+
+class R4CacheAndOutputTests(unittest.TestCase):
+    def test_cache_write_refuses_unsafe_existing_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "cache"
+            cache = JudgeCache(directory)
+            key = "f" * 64
+            cache.put(key, {"met": False, "quote": ""}, "咳嗽两天")
+            path = directory / f"{key}.json"
+            original = path.read_bytes()
+            os.chmod(path, 0o666)
+            with self.assertRaisesRegex(ValueError, "not safe"):
+                cache.put(key, {"met": True, "quote": "咳嗽"}, "咳嗽两天")
+            self.assertEqual(path.read_bytes(), original)
+            os.chmod(path, 0o600)
+            link = Path(tmp) / "linked.json"
+            os.link(path, link)
+            with self.assertRaisesRegex(ValueError, "not safe"):
+                cache.put(key, {"met": True, "quote": "咳嗽"}, "咳嗽两天")
+            link.unlink()
+            info = os.stat(path)
+            with mock.patch.object(judge_module.os, "geteuid", return_value=os.geteuid() + 1):
+                self.assertFalse(judge_module._entry_stat_is_safe(info))
+            self.assertTrue(judge_module._entry_stat_is_safe(info))
+            os.chmod(path, 0o644)
+            self.assertTrue(judge_module._entry_stat_is_safe(info))
+
+    def test_directory_creation_race_never_chmods_a_symlink_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / "victim"
+            victim.mkdir()
+            os.chmod(victim, 0o755)
+            directory = root / "cache"
+            cache = JudgeCache(directory)
+
+            def fake_makedirs(path: object, mode: int = 0o777, exist_ok: bool = False) -> None:
+                os.symlink(victim, Path(str(path)))
+
+            with mock.patch.object(judge_module.os, "makedirs", fake_makedirs):
+                with self.assertRaises(ValueError):
+                    cache.put("a" * 64, {"met": False, "quote": ""}, "咳嗽两天")
+            self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o755)
+            self.assertTrue(directory.is_symlink())
+
+    def test_cli_refuses_to_overwrite_result_appearing_during_scoring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rubric = root / "rubric.json"
+            trace = root / "trace.jsonl"
+            output = root / "score.json"
+            dump_json(rubric, freeze_rubric(rubric_document(criterion("c1"))))
+            write_jsonl(trace, trace_with(complete()))
+            original = score_module.score_events
+
+            def competing(*args: object, **kwargs: object) -> dict:
+                result = original(*args, **kwargs)
+                dump_json(output, result)
+                return result  # type: ignore[return-value]
+
+            with mock.patch.object(score_module, "score_events", side_effect=competing):
+                code, printed = run_cli(
+                    "score", "--rubric", str(rubric), "--trace", str(trace), "--output", str(output)
+                )
+            self.assertEqual(code, 2, printed)
+            self.assertIn("changed while scoring", printed)
+            self.assertTrue(output.is_file())
+            check_score_result(load_json(output))
 
 
 if __name__ == "__main__":

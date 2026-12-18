@@ -142,12 +142,19 @@ class SubprocessJudge:
         return self._communicate(process, payload)
 
     def _communicate(self, process: subprocess.Popen[bytes], payload: bytes) -> Any:
-        if os.name == "posix":
-            return self._communicate_posix(process, payload)
-        return self._communicate_threads(process, payload)
+        try:
+            if os.name == "posix":
+                return self._communicate_posix(process, payload)
+            return self._communicate_threads(process, payload)
+        except BaseException:
+            # Any setup, I/O or parsing failure must leave no judge process behind.
+            self._kill(process)
+            raise
 
     @staticmethod
     def _kill(process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is not None:
+            return
         try:
             process.kill()
         except OSError:
@@ -170,34 +177,39 @@ class SubprocessJudge:
 
     def _communicate_posix(self, process: subprocess.Popen[bytes], payload: bytes) -> Any:
         """Drive stdin/stdout non-blocking through a selector with one absolute deadline."""
-        import selectors
-
         stdout, stdin = process.stdout, process.stdin
-        if stdout is None or stdin is None:
-            self._kill(process)
-            raise JudgeError("judge pipes are unavailable")
-        fd_out, fd_in = stdout.fileno(), stdin.fileno()
+        selector = None
         try:
-            os.set_blocking(fd_in, False)
-            os.set_blocking(fd_out, False)
-        except OSError:
-            self._kill(process)
-            raise JudgeError("cannot configure judge pipes") from None
-        selector = selectors.DefaultSelector()
-        collected = bytearray()
-        offset = 0
-        writing = bool(payload)
-        reading = True
-        reader_failed = False
-        writer_failed = False
-        overflow = False
-        timed_out = False
-        deadline = time.monotonic() + self.timeout
-        try:
-            selector.register(fd_out, selectors.EVENT_READ, "read")
-            if writing:
-                selector.register(fd_in, selectors.EVENT_WRITE, "write")
-            else:
+            try:
+                import selectors
+
+                selector = selectors.DefaultSelector()
+            except (ImportError, OSError):
+                raise JudgeError("cannot initialize judge selector") from None
+            if stdout is None or stdin is None:
+                raise JudgeError("judge pipes are unavailable")
+            fd_out, fd_in = stdout.fileno(), stdin.fileno()
+            try:
+                os.set_blocking(fd_in, False)
+                os.set_blocking(fd_out, False)
+            except OSError:
+                raise JudgeError("cannot configure judge pipes") from None
+            collected = bytearray()
+            offset = 0
+            writing = bool(payload)
+            reading = True
+            reader_failed = False
+            writer_failed = False
+            overflow = False
+            timed_out = False
+            deadline = time.monotonic() + self.timeout
+            try:
+                selector.register(fd_out, selectors.EVENT_READ, "read")
+                if writing:
+                    selector.register(fd_in, selectors.EVENT_WRITE, "write")
+            except (OSError, ValueError):
+                raise JudgeError("cannot register judge pipes") from None
+            if not writing:
                 try:
                     stdin.close()
                 except OSError:
@@ -278,38 +290,50 @@ class SubprocessJudge:
                                 pass
                 if overflow:
                     break
+            if overflow or timed_out:
+                self._kill(process)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    self._kill(process)
+                elif process.poll() is None:
+                    try:
+                        process.wait(timeout=remaining)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        self._kill(process)
+                if not timed_out and time.monotonic() >= deadline:
+                    timed_out = True
+                    self._kill(process)
+            if timed_out:
+                raise JudgeError("judge timed out")
+            if overflow:
+                raise JudgeError("judge response is too large")
+            if reader_failed:
+                raise JudgeError("judge output could not be read")
+            if process.returncode != 0:
+                raise JudgeError(f"judge exited with status {process.returncode}")
+            if reading:
+                raise JudgeError("judge output did not close")
+            if writing or writer_failed:
+                raise JudgeError("judge did not receive the full request")
+            return self._finish(bytes(collected))
+        except BaseException:
+            self._kill(process)
+            raise
         finally:
-            try:
-                selector.close()
-            except OSError:
-                pass
+            if selector is not None:
+                try:
+                    selector.close()
+                except OSError:
+                    pass
             for stream in (stdout, stdin):
                 try:
-                    if not stream.closed:
+                    if stream is not None and not stream.closed:
                         stream.close()
                 except OSError:
                     pass
-        if overflow or timed_out:
-            self._kill(process)
-        elif process.poll() is None:
-            try:
-                process.wait(timeout=max(0.05, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                self._kill(process)
-        if timed_out:
-            raise JudgeError("judge timed out")
-        if overflow:
-            raise JudgeError("judge response is too large")
-        if reader_failed:
-            raise JudgeError("judge output could not be read")
-        if process.returncode != 0:
-            raise JudgeError(f"judge exited with status {process.returncode}")
-        if reading:
-            raise JudgeError("judge output did not close")
-        if writing or writer_failed:
-            raise JudgeError("judge did not receive the full request")
-        return self._finish(bytes(collected))
 
     def _communicate_threads(self, process: subprocess.Popen[bytes], payload: bytes) -> Any:
         """Non-POSIX fallback: bounded number of possibly leaked daemon threads."""
@@ -460,15 +484,24 @@ def _read_entry(directory: Path, name: str) -> bytes | None:
     return _read_fd(fd)
 
 
+def _entry_stat_is_safe(info: os.stat_result, *, check_size: bool = False) -> bool:
+    """A regular file owned by this user, not group/other writable and not hard-linked."""
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return False
+    if check_size and info.st_size > MAX_CACHE_ENTRY:
+        return False
+    getuid = getattr(os, "geteuid", None)
+    if getuid is not None:
+        if info.st_uid != getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+            return False
+    return True
+
+
 def _read_fd(fd: int) -> bytes | None:
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CACHE_ENTRY or info.st_nlink != 1:
+        if not _entry_stat_is_safe(info, check_size=True):
             return None
-        getuid = getattr(os, "geteuid", None)
-        if getuid is not None:
-            if info.st_uid != getuid() or stat.S_IMODE(info.st_mode) & 0o022:
-                return None
         data = bytearray()
         while len(data) <= MAX_CACHE_ENTRY:
             chunk = os.read(fd, min(65_536, MAX_CACHE_ENTRY + 1 - len(data)))
@@ -609,11 +642,37 @@ class JudgeCache:
                 raise ValueError(f"cannot create judge cache directory: {error.strerror or 'error'}") from None
             else:
                 try:
-                    os.chmod(directory, 0o700)
+                    fd = os.open(directory, _DIR_FLAGS)
                 except OSError as error:
                     raise ValueError(
                         f"cannot set judge cache directory permissions: {error.strerror or 'error'}"
                     ) from None
+                try:
+                    info = os.fstat(fd)
+                    if not _directory_is_safe(info):
+                        raise ValueError(
+                            "judge cache directory must be a real directory owned by this user "
+                            "and not writable by others"
+                        )
+                    try:
+                        os.fchmod(fd, 0o700)
+                    except OSError as error:
+                        raise ValueError(
+                            f"cannot set judge cache directory permissions: {error.strerror or 'error'}"
+                        ) from None
+                    info = os.fstat(fd)
+                finally:
+                    os.close(fd)
+                if not _directory_is_safe(info):
+                    raise ValueError(
+                        "judge cache directory must be a real directory owned by this user and not writable by others"
+                    )
+                try:
+                    current = os.lstat(directory)
+                except OSError:
+                    raise ValueError("judge cache directory disappeared") from None
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    raise ValueError("judge cache directory changed while opening")
             try:
                 info = os.lstat(directory)
             except OSError:
@@ -660,6 +719,8 @@ class JudgeCache:
                 raise ValueError(f"cannot inspect judge cache entry: {error.strerror or 'error'}") from None
             if existing is not None and not stat.S_ISREG(existing.st_mode):
                 raise ValueError("refusing to write judge cache entry: the path is not a regular file")
+            if existing is not None and not _entry_stat_is_safe(existing):
+                raise ValueError("refusing to write judge cache entry: an existing entry is not safe")
             fd = os.open(
                 temp_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -697,6 +758,8 @@ class JudgeCache:
             raise ValueError(f"cannot inspect judge cache entry: {error.strerror or 'error'}") from None
         if info is not None and not stat.S_ISREG(info.st_mode):
             raise ValueError("refusing to write judge cache entry: the path is not a regular file")
+        if info is not None and not _entry_stat_is_safe(info):
+            raise ValueError("refusing to write judge cache entry: an existing entry is not safe")
         try:
             fd, temp = tempfile.mkstemp(dir=self.directory, prefix=f".{name}.", suffix=".tmp")
         except OSError as error:

@@ -181,6 +181,8 @@ def check_summary(summary: Any, what: str) -> None:
             raise ValueError(f"{where}.finalState must be an object or null")
         if (final_state is not None) != case["hasSnapshot"]:
             raise ValueError(f"{where}.hasSnapshot does not match finalState")
+        if final_state is not None and not final_state:
+            raise ValueError(f"{where}.finalState must not be empty")
         _check_records(case.get("failures"), f"{where}.failures", ("failureId", "tool", "source"))
         _check_records(case.get("planStateMismatches"), f"{where}.planStateMismatches", ("field",))
         _check_records(case.get("gapsGe60s"), f"{where}.gapsGe60s", ("from", "to"))
@@ -191,6 +193,9 @@ def check_summary(summary: Any, what: str) -> None:
             raise ValueError(f"{where}: questionCount exceeds questionAttemptCount")
         if case["questionAttemptCount"] > case["eventCount"]:
             raise ValueError(f"{where}: questionAttemptCount exceeds eventCount")
+        minimum_events = case["questionAttemptCount"] + int(case["submitted"]) + int(case["hasSnapshot"])
+        if minimum_events > case["eventCount"]:
+            raise ValueError(f"{where}: eventCount is too small for the questions, submission, and snapshot")
         if len(case["questions"]) != case["questionAttemptCount"]:
             raise ValueError(f"{where}: questions does not match questionAttemptCount")
         for position, question in enumerate(case["questions"]):
