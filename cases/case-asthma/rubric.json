@@ -227,7 +227,7 @@
     },
     {
       "id": "c-instructions",
-      "title": "嘱托包含沙丁胺醇与急诊警示",
+      "title": "嘱托包含沙丁胺醇与急诊/就医警示",
       "clinicalImpact": 2,
       "taskCentrality": 2,
       "category": "communication",
@@ -315,5 +315,5 @@
     }
   ],
   "frozen": true,
-  "hash": "7244e62dd9b17e8f66cc4579b7b892c83a5802bc2271a119a0fdc1190a6842eb"
+  "hash": "4a54876ca514efa3f3203ce905557532ff3b5c93c3b0bdbbdda8a5f09f6b97da"
 }

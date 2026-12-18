@@ -93,7 +93,12 @@ def run_reference(
     try:
         host, port = server.server_address
         adapter = HttpAdapter(f"http://{host}:{port}/", mode=mode)
-        responses = run_steps(adapter, steps)
+        try:
+            responses = run_steps(adapter, steps)
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"{type(error).__name__} during reference steps; trace may be left at {target}"
+            ) from None
     finally:
         server.shutdown()
         server.server_close()
@@ -105,7 +110,7 @@ def run_reference(
                 f"trace was left at {target}; choose a new path or remove it before retrying"
             )
     return {
-        "output": str(target),
+        "output": safe_mask(str(target)),
         "caseId": case.case_id,
         "mode": mode,
         "runId": session.run_id,

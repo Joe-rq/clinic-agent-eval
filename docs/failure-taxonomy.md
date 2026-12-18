@@ -81,7 +81,7 @@ E09、E12、E13、E14 没有内容提示。它们各有自己的错误码，harn
 
 记录诊疗本身在哪里失手。**不从 trace 猜，也不由 `analyze` 自动打分**：它来自 rubric 评分。每条 rubric 判据声明自己的 `category`（`clinic_eval/rubric.py` 的 `CATEGORIES`，10 个取值之一）以及 `clinicalImpact` / `taskCentrality` 两条 0–3 轴；`score` 输出的 `criteria[]` 保留每条判据的 `category`、`critical`、`met`、`possible` 与证据，顶层给出 `criticalMissed`、`rawScore`、`finalScore`、`passed`。`met: false` 的判据就是临床轴上的失效点；`critical: true` 且未满足的判据另列在 `criticalMissed`。
 
-五族是阅读结果时的**归并口径**（参考公开方法 ClinicianBench 的分类；它只是公开方法出处，不是本仓的来源平台或数据来源），不是 rubric 里的另一个字段。`category` 有 10 个值，按下面的对应关系可以归到五族：
+五族是阅读结果时的**归并口径**（参考公开方法 ClinicianBench 的分类；它只是公开方法出处，不是本仓的来源平台或数据来源），不是 rubric 里的另一个字段，也不是严格的一对一映射：`category` 是 rubric 作者给判据标的主题，同一 `category` 可以出现在不同临床环节（例如 `communication` 既用于问诊也用于嘱托）。`category` 有 10 个值，按下面的粗略对应关系可以归到五族；需要精确归因时以 `score` 输出的 `criteria[].category` 与 `met` 为准，五族表只作阅读辅助：
 
 | 族 | 含义 | 对应 `category` | 典型表现 |
 |---|---|---|---|

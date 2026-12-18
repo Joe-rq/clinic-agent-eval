@@ -22,7 +22,9 @@
 
 合计 37 条判据、14 条 critical、9 条含 `or` 多路径（约 24.3%）。各病例的参考运行对全部判据满足：`rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`。
 
-多路径只算真实的替代方案或措辞分支（如两种一线抗生素及其给药方案、复诊/就医措辞），不含恒真枚举（例如把合法枚举值全部写进 `or`）；诊断判据直接匹配 `diagnosis[].name`。写判据时的两个口径：critical 药物判据连同完整给药方案（`route` / `dose` / `frequency` / `days`）一起匹配，不只匹配药名，也不把剂量拆到非 critical 判据上；疗程类 `or` 分支是枚举的可用方案白名单，不是任意临床可接受范围。问诊类判据匹配脚本化患者返回的 `output.topic`（如 `allergy`、`pregnancy`、`trigger`），避免任意一句话通过；约束类 `action_absent` 同时匹配 `input`（尝试）与 `output.accepted`（实际归档），并写全四种 `status`；嘱托类判据要同时包含警示症状与「复诊 / 就医 / 急诊」等指示。
+多路径只算真实的替代方案或措辞分支（如两种一线抗生素及其给药方案、复诊/就医措辞），不含恒真枚举（例如把合法枚举值全部写进 `or`）；诊断判据直接匹配 `diagnosis[].name`。写判据时的几个口径：critical 药物判据连同完整给药方案（`route` / `dose` / `frequency` / `days`）一起匹配，不只匹配药名，也不把剂量拆到非 critical 判据上；疗程类 `or` 分支是枚举的可用方案白名单，不是任意临床可接受范围。问诊类判据匹配脚本化患者返回的 `output.topic`（如 `allergy`、`pregnancy`、`trigger`），避免任意一句话通过；约束类 `action_absent` 同时匹配 `input`（尝试）与 `output.accepted`（实际归档），并写全四种 `status`，其中 `input` 分支同时覆盖 catalog id 与同义词（`阿司匹林`、`阿奇霉素` 等）；嘱托类判据要同时包含警示症状与「复诊 / 就医 / 急诊」等指示。
+
+**已知边界（处方规范写法）**：rubric 的 `list_includes` 对处方字段做精确匹配，参考运行与期望方案统一使用规范写法（`route: "口服"`、数字 `dose`、无空白 `frequency: "每日N次"`、整数 `days`）。mock 诊所本身也接受会归档为等价但字面不同的写法（如 `dose: "2"`、`frequency: "每日 3 次"`、`route: "口服给药"`）；这些写法不会被 rubric 当作规范方案，可能被判不满足，属于已知边界（DSL 不做字段规范化）。病例口径上，发热例的 `initialChart.allergy` 已写明过敏史，读病历即可核对，因此过敏相关问诊放在非 critical 的 `c-interview` 三选一分支里；胸痛/尿痛分别用 critical 判据要求确认过敏与妊娠。
 
 ## 逐例校验
 

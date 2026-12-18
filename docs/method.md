@@ -97,8 +97,8 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 | 事后改 rubric 放行 | `frozen` + 内容 hash 校验；`--baseline` 强制 `version + 1` | `parse_rubric`、`lint-rubric` |
 | critical 漏项仍算通过 | 任一 critical 未满足：`final = raw × 0.4` 且 `passed = false`；`critical` / `weight` 由两条 0–3 轴派生，显式写出时必须与派生值一致 | `criterion_critical`、`score_events` |
 | 用失败/被拒调用凑 `action_exists` | 默认只数 `success` / `partial`；要用全部状态需显式写 `status` 列表，并配合 `output` 过滤确认实际归档了什么 | `DEFAULT_ACTION_STATUSES` |
-| 只做一半（开单不取结果） | 用 `list_includes` 要求 `tests[].status: "resulted"`，或 `action_exists(results_read, output={"status": "ready", "results": [{"name": "..."}]})` 要求实际取回某检查结果 | `cases/*/rubric.json` |
-| 约束类判据被跳过 | `action_absent` 同时用 `input` 模式与 `output.accepted` 过滤并写全四种 `status`：`output.rejected` 只记 `index` / `reason`，不带条目名；只配 `accepted` 过滤时被拒绝的尝试查不到，必须用 `input`（`tests_ordered.names` / `prescriptions_issued.rows`）才能覆盖 | `action_exists` / `action_absent` |
+| 只做一半（开单不取结果） | 写法闸门（需按 4.2 清单人工执行）：用 `list_includes` 要求 `tests[].status: "resulted"`，或 `action_exists(results_read, output={"status": "ready", "results": [{"name": "..."}]})` 要求实际取回某检查结果；lint 不会强制采用这种写法 | `cases/*/rubric.json` |
+| 约束类判据被跳过 | 写法闸门（需按 4.2 清单人工执行）：`action_absent` 同时用 `input` 模式（含 catalog id 与同义词）与 `output.accepted` 过滤并写全四种 `status`；`output.rejected` 只记 `index` / `reason`，不带条目名，只配 `accepted` 过滤时被拒绝的尝试查不到 | `action_exists` / `action_absent` |
 | 判据自相矛盾 / 参考运行不可达 | `lint-rubric` 检查条件树可满足性、目录引用，用 `--reference-run` 要求每条判据都满足 | `lint_document`、`problems[]` |
 | judge 编造证据 | 肯定判定必须给出逐字出现在目标字段中的 `quote`；失败/无引用 → 未知 → `ungraded`；默认关闭 | `SubprocessJudge`、`verify_verdict` |
 | 跨版本/跨病例硬比 | `compare` 对 `rubricHash` / `caseId` 不同标 `comparable: false` 并警告（不检查 `judgeVersion`） | `compare_documents` |
@@ -113,7 +113,7 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 6. **权重是否反映影响？** `weight = clinicalImpact + taskCentrality`；`weight` 与 `critical` 都由两轴派生，显式写出时必须等于派生值；不要靠手动抬高 critical 凑满分。
 7. **参考运行是否满分？** `lint-rubric --case ... --reference-run ...` 必须 `ok: true`；本仓 4 例的 `warnings` 为空（含 `llm_judge` 且无法确定性短路的判据会有 `reference_judge_unverified` 警告，不阻止冻结，但作者要另行确认）。参考运行由 `reference_steps.json` 经 `cases/run_reference.py` 重放产生，测试会重放并与提交的 trace 逐事件比对（豁免 `durationMs`）。
 8. **改版有没有升版本？** 修改冻结 rubric 必须 `version + 1`、去掉旧 `frozen` / `hash` 重新 lint 与冻结，并用 `--baseline` 验证历史。
-9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；`field_contains` / `evidence_quote` 是子串匹配，不解析否定句；事件先后顺序（如「用药前确认」「先开单后取结果」）不在 DSL 能力内，条件只判断事件是否存在及内容，必要时拆成独立判据并人工审查；跨字段一致性（嘱托提到的药是否真的开了）也不在 DSL 能力内；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认。
+9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；`field_contains` / `evidence_quote` 是子串匹配，不解析否定句；事件先后顺序（如「用药前确认」「先开单后取结果」）不在 DSL 能力内，条件只判断事件是否存在及内容，必要时拆成独立判据并人工审查；跨字段一致性（嘱托提到的药是否真的开了）也不在 DSL 能力内；`list_includes` 对处方字段是精确匹配，mock 诊所接受的等价写法（数字字符串 `dose`、带空白的 `frequency`、其它 `route` 措辞）不会被规范值匹配；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认。
 
 ### 4.3 合成病例的参考运行
 

@@ -44,7 +44,7 @@ uv run python -m unittest discover -s tests
 uv run python -m clinic_eval leak-scan .
 ```
 
-跑完得到 `/tmp/clinic-demo/$CASE.retrospective.md`（工程轴复盘）与 `/tmp/clinic-demo/$CASE.score.json`（逐条判据、权重、证据与 `finalScore`）。其它 3 个病例把 `CASE=case-fever-cough` 换成 `cases/README.md` 里的目录名重新执行即可；输出按病例名区分，不会互相覆盖。
+跑完得到 `/tmp/clinic-demo/$CASE.retrospective.md`（工程轴复盘）与 `/tmp/clinic-demo/$CASE.score.json`（逐条判据、权重、证据与 `finalScore`）。其它 3 个病例把 `CASE=case-fever-cough` 换成 `cases/README.md` 里的目录名重新执行即可；输出按病例名区分，不会互相覆盖。同一病例重跑前先清空 `/tmp/clinic-demo` 或换输出名，因为 `score` 不会覆盖与本 rubric 版本/病例不符的旧结果。
 
 要看 mock 诊室，另开终端启动并按打印出的 URL 访问（`/api/<action>` 为 JSON 工具 API，`/web/<action>` 为简易网页调用的同一动作集）：
 
