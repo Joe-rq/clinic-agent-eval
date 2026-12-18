@@ -4,7 +4,7 @@
 
 ---
 
-> 状态：建设中。trace 工具链已到位；mock 诊室、rubric 评分器与合成病例在后续 PR 陆续补齐，README 最后统一重写。
+> 状态：建设中。trace 工具链与 mock 诊室已到位；rubric 评分器与合成病例在后续 PR 陆续补齐，README 最后统一重写。
 
 ## 现在可以运行
 
@@ -14,6 +14,7 @@ uv run python -m clinic_eval analyze   <trace.jsonl> [--metadata run.json]      
 uv run python -m clinic_eval report    <summary.json> --output report.md [--baseline <baseline.json>]
 uv run python -m clinic_eval redact    <trace.jsonl> --output redacted.jsonl
 uv run python -m clinic_eval leak-scan . [--denylist <file>] [--exclude <dir>] [--history]
+uv run python -m clinic_eval serve --case <case.json> --trace <trace.jsonl> [--run-id ...] [--budget-seconds ...]
 uv run python -m unittest discover -s tests -v                  # 单测
 ```
 
@@ -34,4 +35,5 @@ uv run python -m unittest discover -s tests -v                  # 单测
 ## 文档
 
 - [Trace Schema v1](docs/trace-schema.md)
+- [Mock Clinic（合成病例会话引擎）](docs/mock-clinic.md)
 - [双轴失效分类](docs/failure-taxonomy.md)

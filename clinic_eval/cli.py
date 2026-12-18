@@ -20,6 +20,7 @@ from .leakscan import main as leakscan_main
 from .privacy import mask_text
 from .redact import main as redact_main
 from .report import main as report_main
+from .serve import main as serve_main
 from .validate import main as validate_main
 
 COMMANDS = {
@@ -27,6 +28,7 @@ COMMANDS = {
     "leak-scan": leakscan_main,
     "redact": redact_main,
     "report": report_main,
+    "serve": serve_main,
     "validate": validate_main,
 }
 
