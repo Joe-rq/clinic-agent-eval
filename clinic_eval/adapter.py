@@ -19,6 +19,8 @@ import urllib.request
 from collections.abc import Iterable
 from typing import Any
 
+from .common import parse_json
+
 ADAPTER_METHODS = frozenset(
     {
         "read_chart",
@@ -67,14 +69,15 @@ class HttpAdapter:
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             raise AdapterError(f"{action}: {type(error).__name__}") from None
         try:
-            result = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            result = parse_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
             raise AdapterError(f"{action}: response is not JSON") from None
         if (
             not isinstance(result, dict)
-            or not isinstance(result.get("status"), str)
-            or not (result.get("errorCode") is None or isinstance(result.get("errorCode"), str))
-            or not isinstance(result.get("output"), dict)
+            or not {"status", "errorCode", "output"} <= result.keys()
+            or not isinstance(result["status"], str)
+            or not (result["errorCode"] is None or isinstance(result["errorCode"], str))
+            or not isinstance(result["output"], dict)
         ):
             raise AdapterError(f"{action}: malformed response")
         return result

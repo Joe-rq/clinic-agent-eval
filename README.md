@@ -1,6 +1,6 @@
 # clinic-agent-eval
 
-**English summary:** A self-contained, rubric-graded evaluation harness for clinical consultation agents. It ships a mock clinic (tool API and a simple web page driven by one session engine), server-authoritative traces with a mandatory final chart snapshot, a weighted rubric format with critical-criterion gating, a two-axis failure taxonomy (harness + clinical), and reproducible synthetic cases. Standard library only. `evaluation.rankable=false`: it is a method demo and regression harness, not a leaderboard.
+**English summary:** A self-contained evaluation harness for clinical consultation agents (in progress). Shipped so far: server-authoritative traces with a mandatory final chart snapshot, a trace validator/analyzer/reporter/redactor and leak scanner, and a mock clinic (tool API plus a simple web page driven by one session engine). A weighted rubric format with critical-criterion gating, a clinical-axis grader, the two-axis failure taxonomy and reproducible synthetic cases arrive in later parts. Standard library only. `evaluation.rankable=false`: it is a method demo and regression harness, not a leaderboard.
 
 ---
 

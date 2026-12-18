@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
+import stat
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, Decimal
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -57,9 +60,14 @@ _TREATMENT_KEYS = ("name", "frequency", "total")
 MAX_EVENTS = 2000
 MAX_QUESTION_CHARS = 1000
 MAX_PAYLOAD_DEPTH = MAX_DEPTH - 8
-MAX_DOSE = 1_000_000.0
+MAX_DOSE = Fraction(1_000_000)
 MAX_DAYS = 3650
 MAX_QUANTITY = 1_000_000
+MAX_ROWS = 200
+MAX_CHART_ROWS = 1000
+MAX_INSTRUCTIONS_CHARS = 4000
+MAX_QUERY_CHARS = 500
+MAX_ROW_TEXT = 200
 
 
 def _utc_now() -> datetime:
@@ -71,26 +79,30 @@ def _format_ts(moment: datetime) -> str:
     return text[:-6] + "Z" if text.endswith("+00:00") else text
 
 
-def _as_number(value: Any) -> float | None:
-    """A dose or amount as a finite float, from a number or a plain numeric string."""
+def _number_fraction(value: Any) -> Fraction | None:
+    """An exact fraction from a number or a plain numeric string; None when it is not one."""
     if isinstance(value, bool):
         return None
     try:
         if isinstance(value, (int, float)):
-            number = float(value)
+            number = Decimal(str(value))
         elif isinstance(value, str) and _NUMERIC.fullmatch(value.strip()):
-            number = float(value.strip())
+            number = Decimal(value.strip())
         else:
             return None
-    except OverflowError:
+    except (InvalidOperation, ValueError):
         return None
-    return number if is_number(number) else None
+    if not number.is_finite():
+        return None
+    return Fraction(number)
 
 
 def _scalar(value: Any) -> Any:
-    """A JSON scalar kept as it is; containers become None in recorded inputs."""
-    if value is None or isinstance(value, (str, int, float, bool)):
+    """A JSON scalar kept as it is; containers and non-finite floats become None."""
+    if value is None or isinstance(value, (str, int, bool)):
         return value
+    if isinstance(value, float):
+        return value if is_number(value) else None
     return None
 
 
@@ -137,11 +149,15 @@ class Session:
         budget = case.time_budget_seconds if budget_seconds is None else budget_seconds
         if not is_number(budget) or budget <= 0:
             raise ValueError("time budget must be a positive number")
+        if private_content(str(budget)):
+            raise ValueError("time budget contains private content")
         self.case = case
         self.run_id = run_id
         self.budget = float(budget)
+        self.budget_us = int(round(Decimal(str(budget)) * 1_000_000))
         self._clock = clock or _utc_now
         self._trace_path: Path | None = None
+        self._trace_dir_id: tuple[int, int] | None = None
         if trace_path is not None:
             # ``missing/../x`` names x: normalize before the existence check.
             self._trace_path = Path(os.path.normpath(os.path.abspath(trace_path)))
@@ -157,10 +173,25 @@ class Session:
         self._chart["instructions"] = ""
         for field in CHART_LIST_FIELDS:
             self._chart[field] = []
-        self._ordered_at: dict[str, datetime] = {}
+        self._ordered_at: dict[str, int] = {}
         self._started_at: datetime | None = None
         if start:
             self.start()
+
+    @property
+    def trace_path(self) -> str | None:
+        """The normalized path of the trace file, or None for an in-memory session."""
+        return str(self._trace_path) if self._trace_path is not None else None
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        """A copy of the events written so far."""
+        with self._lock:
+            return copy.deepcopy(self._events)
+
+    @property
+    def submitted(self) -> bool:
+        return self._submitted
 
     def start(self) -> None:
         """Claim the trace file (exclusive create) and record ``run_started``."""
@@ -174,6 +205,8 @@ class Session:
                 except FileExistsError:
                     raise ValueError("trace file already exists") from None
                 os.close(handle)
+                parent = os.stat(self._trace_path.parent)
+                self._trace_dir_id = (parent.st_dev, parent.st_ino)
             now = self._tick()
             self._started_at = now
             try:
@@ -189,19 +222,10 @@ class Session:
                 )
             except BaseException:
                 self._started_at = None
+                self._trace_dir_id = None
                 if self._trace_path is not None and not self._events:
                     self._trace_path.unlink(missing_ok=True)
                 raise
-
-    @property
-    def events(self) -> list[dict[str, Any]]:
-        """A copy of the events written so far."""
-        with self._lock:
-            return copy.deepcopy(self._events)
-
-    @property
-    def submitted(self) -> bool:
-        return self._submitted
 
     def _tick(self) -> datetime:
         moment = self._clock()
@@ -218,9 +242,10 @@ class Session:
         return max(0, (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds)
 
     def _budget(self, now: datetime) -> tuple[float, bool]:
-        raw = self.budget - self._elapsed_us(now) / 1_000_000
-        remaining = 0.0 if raw <= 0 else round(raw, 3)
-        return remaining, raw <= 0 or remaining <= 0
+        remaining_us = self.budget_us - self._elapsed_us(now)
+        if remaining_us <= 0:
+            return 0.0, True
+        return round(remaining_us / 1_000_000, 6), False
 
     def _chart_view(self, now: datetime) -> dict[str, Any]:
         view: dict[str, Any] = {field: self._chart[field] for field in CHART_TEXT_FIELDS}
@@ -257,14 +282,26 @@ class Session:
             "errorCode": error_code,
         }
 
+    def _write_trace(self, events: list[dict[str, Any]]) -> None:
+        """Rewrite the trace file, refusing a path that changed under the session."""
+        if self._trace_path is None:
+            return
+        try:
+            parent = os.stat(self._trace_path.parent)
+            if self._trace_dir_id is not None and (parent.st_dev, parent.st_ino) != self._trace_dir_id:
+                raise OSError("trace directory changed")
+            status = os.lstat(self._trace_path)
+            if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+                raise OSError("trace path is not a regular file")
+            text = "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in events)
+            write_text(self._trace_path, text)
+        except (OSError, ValueError) as error:
+            raise OSError(str(error)) from None
+
     def _append_events(self, new_events: list[dict[str, Any]]) -> None:
         """Write the new events to disk first, then publish them in memory."""
         candidate = self._events + new_events
-        if self._trace_path is not None:
-            write_text(
-                self._trace_path,
-                "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in candidate),
-            )
+        self._write_trace(candidate)
         self._events = candidate
 
     def _record(
@@ -279,10 +316,15 @@ class Session:
         t0: float,
         case_id: Any = _DEFAULT_CASE,
     ) -> dict[str, Any]:
+        saved = self._next_action
         event = self._make_event(
             tool, input_payload, output_payload, status, error_code, now=now, t0=t0, case_id=case_id
         )
-        self._append_events([event])
+        try:
+            self._append_events([event])
+        except BaseException:
+            self._next_action = saved
+            raise
         return event
 
     def invoke(self, action: str, payload: Any = None) -> dict[str, Any]:
@@ -291,22 +333,23 @@ class Session:
             tool = TOOL_ALIASES.get(action) if isinstance(action, str) else None
             if tool is None:
                 return {"status": "failed", "errorCode": "UNKNOWN_TOOL", "output": {}}
-            if self._started_at is None:
-                self.start()
-            if len(self._events) >= MAX_EVENTS:
-                return {"status": "failed", "errorCode": "SESSION_LIMIT", "output": {}}
-            now = self._tick()
-            t0 = time.monotonic()
-            if self._submitted:
-                event = self._record("error", {"tool": tool}, {}, "failed", "CASE_SUBMITTED", now=now, t0=t0)
-                return _response(event)
-            if not isinstance(payload, dict) or nesting_depth(payload) > MAX_PAYLOAD_DEPTH:
-                event = self._record(tool, {}, {}, "failed", "INVALID_PAYLOAD", now=now, t0=t0)
-                return _response(event)
-            if privacy_problems(payload):
-                event = self._record("error", {"tool": tool}, {}, "failed", "PRIVACY_REJECTED", now=now, t0=t0)
-                return _response(event)
             try:
+                if self._started_at is None:
+                    self.start()
+                needed = 3 if tool == "case_submitted" else 1
+                if len(self._events) + needed > MAX_EVENTS:
+                    return {"status": "failed", "errorCode": "SESSION_LIMIT", "output": {}}
+                now = self._tick()
+                t0 = time.monotonic()
+                if self._submitted:
+                    event = self._record("error", {"tool": tool}, {}, "failed", "CASE_SUBMITTED", now=now, t0=t0)
+                    return _response(event)
+                if not isinstance(payload, dict) or nesting_depth(payload) > MAX_PAYLOAD_DEPTH:
+                    event = self._record(tool, {}, {}, "failed", "INVALID_PAYLOAD", now=now, t0=t0)
+                    return _response(event)
+                if privacy_problems(payload):
+                    event = self._record("error", {"tool": tool}, {}, "failed", "PRIVACY_REJECTED", now=now, t0=t0)
+                    return _response(event)
                 if tool == "case_submitted":
                     return self._submit(now, t0)
                 return self._HANDLERS[tool](self, payload, now, t0)
@@ -334,7 +377,7 @@ class Session:
 
     def _catalog_search(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
         kind, query = payload.get("kind"), payload.get("query", "")
-        if kind not in CATALOG_KINDS or not isinstance(query, str):
+        if kind not in CATALOG_KINDS or not isinstance(query, str) or len(query) > MAX_QUERY_CHARS:
             event = self._record("catalog_search", {}, {}, "failed", "INVALID_INPUT", now=now, t0=t0)
             return _response(event)
         output = {"kind": kind, "query": query, "items": self.case.catalog_search(kind, query)}
@@ -343,10 +386,11 @@ class Session:
 
     def _tests_ordered(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
         names = payload.get("names")
-        if not isinstance(names, list):
+        if not isinstance(names, list) or len(names) > MAX_ROWS:
             event = self._record("tests_ordered", {}, {}, "failed", "INVALID_INPUT", now=now, t0=t0)
             return _response(event)
         existing = {item["name"] for item in self._chart["tests"]}
+        capacity = MAX_CHART_ROWS - len(self._chart["tests"])
         catalog_names = {item.name for item in self.case.catalog.get("tests", ())}
         accepted: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
@@ -358,6 +402,8 @@ class Session:
                 rejected.append({"index": index, "reason": "already ordered"})
             elif name not in catalog_names:
                 rejected.append({"index": index, "reason": "unknown test"})
+            elif len(new_tests) >= capacity:
+                rejected.append({"index": index, "reason": "chart full"})
             else:
                 existing.add(name)
                 new_tests.append(name)
@@ -366,12 +412,14 @@ class Session:
         status, code = _status_for(len(accepted), len(rejected))
         recorded = {"names": [name if isinstance(name, str) else None for name in names]}
         event = self._record("tests_ordered", recorded, output, status, code, now=now, t0=t0)
+        ordered_us = self._elapsed_us(now)
         for name in new_tests:
             self._chart["tests"].append({"name": name, "status": "pending", "result": None})
-            self._ordered_at[name] = now
+            self._ordered_at[name] = ordered_us
         return _response(event)
 
     def _results_read(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
+        elapsed_us = self._elapsed_us(now)
         newly_ready: list[dict[str, Any]] = []
         results: list[dict[str, Any]] = []
         pending: list[str] = []
@@ -381,8 +429,7 @@ class Session:
             if status == "pending":
                 ordered = self._ordered_at.get(item["name"])
                 outcome = self.case.results[item["name"]]
-                delay = timedelta(microseconds=round(outcome.delay_ms * 1000))
-                if ordered is not None and now - ordered >= delay:
+                if ordered is not None and elapsed_us - ordered >= outcome.delay_us:
                     status, result = "resulted", outcome.text
                     newly_ready.append({"name": item["name"], "result": result})
             if status == "resulted":
@@ -401,12 +448,16 @@ class Session:
     def _diagnosis_saved(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
         items = payload.get("items")
         known = {item.name for item in self.case.catalog.get("diagnoses", ())}
-        valid = isinstance(items, list) and all(
-            isinstance(item, dict)
-            and isinstance(item.get("name"), str)
-            and item["name"] in known
-            and item.get("certainty") in CERTAINTY_VALUES
-            for item in items
+        valid = (
+            isinstance(items, list)
+            and len(items) <= MAX_ROWS
+            and all(
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and item["name"] in known
+                and item.get("certainty") in CERTAINTY_VALUES
+                for item in items
+            )
         )
         if not valid:
             event = self._record("diagnosis_saved", {}, {}, "failed", "INVALID_DIAGNOSIS", now=now, t0=t0)
@@ -420,27 +471,31 @@ class Session:
 
     def _prescriptions_issued(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
         rows = payload.get("rows")
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or len(rows) > MAX_ROWS:
             event = self._record("prescriptions_issued", {}, {}, "failed", "INVALID_INPUT", now=now, t0=t0)
             return _response(event)
         medications: dict[str, CatalogItem] = {item.name: item for item in self.case.catalog.get("medications", ())}
+        capacity = MAX_CHART_ROWS - len(self._chart["prescriptions"])
         accepted: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
         archived_rows: list[dict[str, Any]] = []
         for index, row in enumerate(rows):
             reason = self._prescription_problem(row, medications)
+            if reason is None and len(archived_rows) >= capacity:
+                reason = "chart full"
+            if reason is None:
+                assert isinstance(row, dict)
+                try:
+                    archived = self._archive_prescription(row, medications[row["medication"]])
+                except (ArithmeticError, ValueError):
+                    reason = "invalid dose"
+                else:
+                    if archived["quantity"] > MAX_QUANTITY:
+                        reason = "quantity too large"
             if reason is not None:
                 rejected.append({"index": index, "reason": reason})
                 continue
             assert isinstance(row, dict)
-            try:
-                archived = self._archive_prescription(row, medications[row["medication"]])
-            except (ArithmeticError, ValueError):
-                rejected.append({"index": index, "reason": "invalid dose"})
-                continue
-            if archived["quantity"] > MAX_QUANTITY:
-                rejected.append({"index": index, "reason": "quantity too large"})
-                continue
             archived_rows.append(archived)
             accepted.append({"index": index, "row": copy.deepcopy(archived)})
         output = {"accepted": accepted, "rejected": rejected}
@@ -457,17 +512,22 @@ class Session:
         medication = row.get("medication")
         if not isinstance(medication, str) or medication not in medications:
             return "unknown medication"
-        dose = _as_number(row.get("dose"))
+        dose = _number_fraction(row.get("dose"))
         if dose is None or dose <= 0 or dose > MAX_DOSE:
             return "invalid dose"
         days = row.get("days")
         if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_DAYS:
             return "invalid days"
         frequency = row.get("frequency", "每日1次")
-        if not isinstance(frequency, str) or not frequency.strip() or doses_per_day(frequency) is None:
+        if (
+            not isinstance(frequency, str)
+            or not frequency.strip()
+            or len(frequency) > MAX_ROW_TEXT
+            or doses_per_day(frequency) is None
+        ):
             return "invalid frequency"
         route = row.get("route", "口服")
-        if not isinstance(route, str) or not route.strip():
+        if not isinstance(route, str) or not route.strip() or len(route) > MAX_ROW_TEXT:
             return "invalid route"
         return None
 
@@ -475,17 +535,12 @@ class Session:
     def _archive_prescription(row: dict[str, Any], item: CatalogItem) -> dict[str, Any]:
         frequency = row.get("frequency", "每日1次")
         doses = doses_per_day(frequency)
-        if doses is None:
-            raise ValueError("invalid frequency")
-        dose_text = str(row["dose"]).strip()
-        units = (
-            Decimal(dose_text)
-            * Decimal(doses)
-            * Decimal(row["days"])
-            * Decimal(str(item.extra.get("unitsPerDose", 1.0)))
-        )
-        pack = Decimal(str(item.extra.get("packSize", 1.0)))
-        quantity = max(1, int((units / pack).to_integral_value(rounding=ROUND_CEILING)))
+        dose = _number_fraction(row["dose"])
+        if doses is None or dose is None:
+            raise ValueError("invalid prescription")
+        units_per_dose = Fraction(Decimal(str(item.extra.get("unitsPerDose", 1))))
+        pack = Fraction(Decimal(str(item.extra.get("packSize", 1))))
+        quantity = max(1, math.ceil(dose * doses * row["days"] * units_per_dose / pack))
         return {
             "medication": row["medication"],
             "route": row.get("route", "口服"),
@@ -499,15 +554,18 @@ class Session:
 
     def _treatments_issued(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
         items = payload.get("items")
-        if not isinstance(items, list):
+        if not isinstance(items, list) or len(items) > MAX_ROWS:
             event = self._record("treatments_issued", {}, {}, "failed", "INVALID_INPUT", now=now, t0=t0)
             return _response(event)
         known = {item.name for item in self.case.catalog.get("treatments", ())}
+        capacity = MAX_CHART_ROWS - len(self._chart["treatments"])
         accepted: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
         archived_items: list[dict[str, Any]] = []
         for index, item in enumerate(items):
             reason = self._treatment_problem(item, known)
+            if reason is None and len(archived_items) >= capacity:
+                reason = "chart full"
             if reason is not None:
                 rejected.append({"index": index, "reason": reason})
                 continue
@@ -530,7 +588,7 @@ class Session:
         if not isinstance(name, str) or name not in known:
             return "unknown treatment"
         frequency = item.get("frequency")
-        if not isinstance(frequency, str) or not frequency.strip():
+        if not isinstance(frequency, str) or not frequency.strip() or len(frequency) > MAX_ROW_TEXT:
             return "invalid frequency"
         total = item.get("total")
         if isinstance(total, bool) or not is_number(total) or total < 0:
@@ -539,7 +597,7 @@ class Session:
 
     def _instructions_saved(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
         instructions = payload.get("instructions")
-        if not isinstance(instructions, str):
+        if not isinstance(instructions, str) or len(instructions) > MAX_INSTRUCTIONS_CHARS:
             event = self._record("instructions_saved", {}, {}, "failed", "INVALID_INPUT", now=now, t0=t0)
             return _response(event)
         output = {"instructions": instructions}
@@ -552,20 +610,25 @@ class Session:
     def _submit(self, now: datetime, t0: float) -> dict[str, Any]:
         remaining, exhausted = self._budget(now)
         snapshot = self._chart_view(now)
-        snapshot_event = self._make_event("chart_snapshot", {}, snapshot, "success", None, now=now, t0=t0)
-        output = {"timeBudgetExhausted": exhausted, "remainingSeconds": remaining}
-        submitted = self._make_event("case_submitted", {}, output, "success", None, now=now, t0=t0)
-        completed = self._make_event(
-            "run_completed",
-            {},
-            {"caseId": self.case.case_id, "submitted": True},
-            "success",
-            None,
-            now=now,
-            t0=t0,
-            case_id=None,
-        )
-        self._append_events([snapshot_event, submitted, completed])
+        saved = self._next_action
+        try:
+            snapshot_event = self._make_event("chart_snapshot", {}, snapshot, "success", None, now=now, t0=t0)
+            output = {"timeBudgetExhausted": exhausted, "remainingSeconds": remaining}
+            submitted = self._make_event("case_submitted", {}, output, "success", None, now=now, t0=t0)
+            completed = self._make_event(
+                "run_completed",
+                {},
+                {"caseId": self.case.case_id, "submitted": True},
+                "success",
+                None,
+                now=now,
+                t0=t0,
+                case_id=None,
+            )
+            self._append_events([snapshot_event, submitted, completed])
+        except BaseException:
+            self._next_action = saved
+            raise
         self._submitted = True
         return _response(submitted)
 

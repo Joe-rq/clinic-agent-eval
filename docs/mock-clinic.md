@@ -23,7 +23,7 @@ Mock clinic 用一份合成的 CaseSpec 起一个本地会话：一个 agent 通
 
 各层只允许上表列出的字段（目录项、患者脚本行、结果对象也一样），拼错的字段（如 `packsize`、`delayMS`）会报错；缺失的必填字段（如 `reply`、`text`、某个 test 的 `results`）同样报错（退出码 2）。
 
-CaseSpec 的所有键与值都要通过隐私规则检查（规则同 `clinic_eval/privacy.py`：邮箱、手机号、令牌、个人路径、身份键、`text` 键、HTML 页面标记、孤代理字符）；合成病例里出现这些内容会被拒绝。
+CaseSpec 的字符串键与值，以及数值写成文本后的内容，都要通过内容规则检查（邮箱、手机号、令牌、个人路径、HTML 页面标记、孤代理字符，来自 `clinic_eval/privacy.py`）；合成病例里出现这些内容会被拒绝。`results.<test>.text` 等格式字段名不受 trace 的「`text` 键/身份键」规则约束——那些规则针对 trace 事件，CaseSpec 是它的上游输入。
 
 ## 工具与 trace 事件
 
@@ -51,17 +51,18 @@ CaseSpec 的所有键与值都要通过隐私规则检查（规则同 `clinic_ev
 - 提交之后的任何病例调用不再改病历：记录一条 `error` 事件（`errorCode: CASE_SUBMITTED`）并返回失败（无论 payload 是什么形态）。`CASE_SUBMITTED`、`INVALID_INPUT` 等诊所拒绝码不计入工程轴失效分类（不会误判成 E02）。
 - 请求的键或值命中隐私规则（邮箱、手机号、令牌、路径、身份键、`text` 键、HTML 页面标记、孤代理字符）时，在任何状态变更之前拒绝：记录一条 `error` 事件（`errorCode: PRIVACY_REJECTED`），病历不动。
 - trace 里只记契约字段：`question_asked` 记 `{question}`，`catalog_search` 记 `{kind, query}`，`tests_ordered` 记 `{names}`，`diagnosis_saved` 记规范化后的 `items`，`prescriptions_issued` 只记 `medication`/`route`/`dose`/`frequency`/`days`，`treatments_issued` 只记 `name`/`frequency`/`total`，`instructions_saved` 记 `{instructions}`，`chart_read`/`results_read` 的 `input` 为 `{}`。请求里多带的字段不会进入 trace。
-- 上限：单个会话最多 2000 个事件（超过后返回 `SESSION_LIMIT`，不再记录），问诊文本最长 1000 字符；校验不过的调用以 `INVALID_INPUT` / `INVALID_PAYLOAD` / `INVALID_DIAGNOSIS` 记录失败事件。
+- 上限：单个会话最多 2000 个事件（提交一次占 3 个位置，放不下也返回 `SESSION_LIMIT` 且不记录），问诊文本最长 1000 字符，检索词 500 字符，嘱托 4000 字符，单次请求的 `names`/`rows`/`items` 最多 200 行，病历每个列表最多 1000 行（超出逐行拒绝 `chart full`），处方频率/途径与治疗频率 200 字符；校验不过的调用以 `INVALID_INPUT` / `INVALID_PAYLOAD` / `INVALID_DIAGNOSIS` 记录失败事件。
+- 存储失败（磁盘满、trace 被换成符号链接/目录被换等）返回 `STORAGE_ERROR`，内存事件列表、病历与事件编号都不变。
 - 时间预算按会话时钟计算：耗尽时 `remainingSeconds` 为 0，`timeBudgetExhausted` 为真，快照与提交事件一致。
 - 每次调用的事件都带 `actionId`（`a-0001` 递增）、`ts`（RFC 3339，按会话时钟，保证单调不减）、`durationMs`（≥0）。
 
 ## HTTP 接口
 
 ```bash
-uv run python -m clinic_eval serve --case cases/case-demo/case.json --trace runs/demo/trace.jsonl
+uv run python -m clinic_eval serve --case case.json --trace trace.jsonl
 ```
 
-启动后打印一行 JSON（立即 flush）：`{"url": "http://127.0.0.1:<port>/", "trace": "...", "caseId": "..."}`，随后阻塞服务，Ctrl-C 退出。`--trace` 先归一化（`missing/../x` 与 `x` 视为同一路径），文件已存在时拒绝启动，并以排他创建（`O_CREAT|O_EXCL`）占位，两个进程不会同时写同一个 trace；端口绑定成功后才创建 trace 并写 `run_started`；`--trace` 与 `--case` 是同一个文件时拒绝。`--run-id`、`--budget-seconds`、`--host`、`--port` 可调。`--run-id` 或 CaseSpec 文本含隐私内容会被拒绝（退出码 2）。
+启动后打印一行 JSON（立即 flush）：`{"url": "http://127.0.0.1:<port>/", "trace": "...", "caseId": "..."}`，随后阻塞服务，Ctrl-C 退出。`--trace` 先归一化（`missing/../x` 与 `x` 视为同一路径），文件已存在时拒绝启动，并以排他创建（`O_CREAT|O_EXCL`）占位，两个进程不会同时写同一个 trace；端口绑定成功后才创建 trace 并写 `run_started`；`--trace` 与 `--case` 是同一个文件时拒绝。`--run-id`、`--budget-seconds`、`--host`、`--port` 可调。`--run-id`、`--budget-seconds` 或 CaseSpec 文本含隐私内容会被拒绝（退出码 2）。启动 JSON 里的 `trace` 是归一化后的实际路径；会话每次落盘前都核对 trace 仍是原目录下的普通文件（不是符号链接），路径被换掉就停止写入并返回 `STORAGE_ERROR`。
 
 最小 CaseSpec 示例（保存为 `case.json` 即可按上面的命令启动）：
 
@@ -91,10 +92,12 @@ uv run python -m clinic_eval serve --case cases/case-demo/case.json --trace runs
 
 请求约束（不满足时不执行工具调用）：
 
-- `Host` 只能是回环名字（绑定的地址、`localhost`、`127.0.0.1`、`::1`），否则 403；带 `Origin` 时必须是 `http://<Host>` 同源，否则 403；
+- `Host` 恰好一个，且必须是回环名字（绑定的地址、`localhost`、`127.0.0.1`、`::1`；通配绑定时也只接受回环名字），不能带路径或非法端口，否则 403；`Origin` 至多一个，带了就必须是 `http://<Host>` 同源，否则 403；
 - `Content-Type` 必须是 `application/json`（可带 `; charset=...`），否则 415；
-- 必须有 `Content-Length`（缺失 411，非法 400，0 或超过 1 MiB 分别按坏 JSON 与 413 处理），不支持 `Transfer-Encoding`（400），实际读到字节数不足也返回 400；
-- 请求体用与 trace 相同的严格 JSON 解析：重复键、`NaN`/`Infinity`、溢出或不能精确往返的浮点、嵌套超过 56 层、不成对的代理字符都返回 400；请求 `input` 里多带的字段不进入 trace。
+- `Content-Length` 恰好一个，只接受 ASCII 十进制数字（缺 411，重复或写法不对 400，超过 1 MiB 413）；只要出现 `Transfer-Encoding`（哪怕是空值）就 400；实际读到字节数不足 400；
+- 请求目标或 Host 无法解析（如非法 IPv6）返回 400 / 403，不进入会话引擎；
+- 请求体用与 trace 相同的严格 JSON 解析：重复键、`NaN`/`Infinity`、溢出或不能精确往返的浮点、嵌套超过 56 层、不成对的代理字符都返回 400；请求 `input` 里多带的字段不进入 trace；
+- 网页的「调用」把文本框原文直接作为请求体发送（初始值就是 `{}`，不做 trim、不补空值、不重新序列化），因此清空输入框会得到与工具 API 相同的 400。
 
 工具调用成功受理后统一返回 HTTP 200 与 `{"status", "errorCode", "output"}`。协议层错误返回 `{"error": "..."}`：未知路由或动作 404、坏 JSON 400、跨源 403、`Content-Type` 不对 415、缺长度 411、过大 413。除 `/api/health`、`/`（以及别名 `/index.html`）外没有 GET 动作。响应不带 CORS 头。直接调用 `Session.invoke` 时未知动作返回 `{"status": "failed", "errorCode": "UNKNOWN_TOOL", "output": {}}`（不写 trace）。
 
@@ -119,7 +122,7 @@ uv run python -m clinic_eval serve --case cases/case-demo/case.json --trace runs
 ## 已知限制
 
 - 服务面向本机：没有鉴权，默认只绑定 127.0.0.1；HTTP 读取没有超时，慢连接会占用一个处理线程。
-- 每次事件都会原子重写整份 trace 文件（会话上限 2000 个事件、请求体 ≤ 1 MiB）；它是单会话的演示工具，不是高吞吐服务。
+- 每次事件都会原子重写整份 trace 文件（会话上限 2000 个事件、请求体 ≤ 1 MiB、单批 200 行）；它是单会话的演示工具，不是高吞吐服务。
 - `patientScript` 的正则由病例作者提供，应避免嵌套量词等回溯型表达式；单次问诊文本上限 1000 字符。
 
 ## 与 trace schema 的关系

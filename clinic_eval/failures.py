@@ -131,16 +131,17 @@ def classify(event: dict[str, Any]) -> Classification | None:
     code = event.get("errorCode")
     if isinstance(code, str) and code in ERROR_CODE_FAILURES:
         return Classification(ERROR_CODE_FAILURES[code], "error_code", code)
-    if isinstance(code, str) and code in NON_FAILURE_ERROR_CODES:
-        return None
 
     if not is_error_event(event):
         return None
     texts = [
-        (field, text.replace("_", " ").replace("-", " ") if field == "errorCode" else text)
+        (field, text.replace("_", " ").replace("-", " "))
         for field in ERROR_TEXT_FIELDS
         if isinstance(text := _field(event, field), str) and text
     ]
+    if isinstance(code, str) and code in NON_FAILURE_ERROR_CODES:
+        # The refusal code itself is not a harness failure; other error text still is.
+        texts = [(field, text) for field, text in texts if field != "errorCode"]
     found = _classify_texts(texts, event_type(event))
     if found is not None:
         code, word, field = found
@@ -165,11 +166,14 @@ def _field(event: dict[str, Any], path: str) -> Any:
 
 @cache
 def _word_pattern(word: str) -> re.Pattern[str]:
-    return re.compile(rf"(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])")
+    # A keyword starts a word but may run on ("rate limited", "TimeoutError",
+    # "no results"); what matters is that its first letter does not sit inside
+    # a longer word ("empty" is not in "nonempty").
+    return re.compile(rf"(?<![a-z0-9_]){re.escape(word)}")
 
 
 def _phrase_in(text: str, word: str) -> bool:
-    """An ASCII keyword must stand as a word (``empty`` is not in ``nonempty``); Chinese matches as a substring."""
+    """An ASCII keyword must start a word (suffixes are allowed); Chinese matches as a substring."""
     if word.isascii():
         return _word_pattern(word).search(text) is not None
     return word in text

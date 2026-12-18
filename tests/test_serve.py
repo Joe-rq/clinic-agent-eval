@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlsplit
 
 from clinic_eval.adapter import AdapterError, HttpAdapter, run_steps
@@ -111,6 +112,8 @@ class ServeTests(ServeBase):
             self.assertEqual(response.headers.get_content_type(), "text/html")
         self.assertIn("Mock Clinic", page)
         self.assertIn("/web/", page)
+        self.assertIn("payloadEl.value;", page)
+        self.assertNotIn(".trim()", page)
         for action in ("list_chart", "ask_patient", "submit"):
             self.assertIn(action, page)
         with self.opener.open(url + "api/health", timeout=10) as response:
@@ -151,7 +154,8 @@ class HttpHardeningTests(ServeBase):
         try:
             connection.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
             for name, value in merged.items():
-                connection.putheader(name, value)
+                for one in value if isinstance(value, list) else [value]:
+                    connection.putheader(name, one)
             connection.endheaders()
             if body is not None:
                 connection.send(body)
@@ -223,6 +227,67 @@ class HttpHardeningTests(ServeBase):
         accepted = b'{"rows":[{"medication":"med-alpha","dose":1,"days":1}]}'
         self.assertEqual(self.post(tools_url + "api/prescribe", accepted)[1]["status"], "success")
         self.assertEqual(self.post(web_url + "web/prescribe", accepted)[1]["status"], "success")
+
+    def test_ambiguous_framing_and_host_headers_are_refused(self) -> None:
+        _trace, url = self.start()
+        host = urlsplit(url).netloc
+        base = {"Host": host, "Content-Type": "application/json"}
+        cases = [
+            ({**base, "Content-Length": "2", "Transfer-Encoding": ""}, b"{}", 400),
+            ({**base, "Content-Length": "+2"}, b"{}", 400),
+            ({**base, "Content-Length": "0_2"}, b"{}", 400),
+            ({**base, "Content-Length": ["2", "3"]}, b"{}", 400),
+            ({**base, "Content-Length": "-1"}, b"", 400),
+            ({**base, "Host": [host, "evil.example"], "Content-Length": "2"}, b"{}", 403),
+            ({**base, "Host": host + "/path", "Content-Length": "2"}, b"{}", 403),
+            ({**base, "Host": host + ":bad", "Content-Length": "2"}, b"{}", 403),
+            ({**base, "Host": "[", "Content-Length": "2"}, b"{}", 403),
+            (
+                {**base, "Content-Length": "2", "Origin": ["http://" + host, "http://evil.example"]},
+                b"{}",
+                403,
+            ),
+        ]
+        for headers, body, expected in cases:
+            with self.subTest(headers=sorted(headers)):
+                status, _ = self.raw_post(url, "/api/submit", headers, body)
+                self.assertEqual(status, expected)
+        status, _ = self.raw_post(url, "http://[", {**base, "Content-Length": "2"}, b"{}")
+        self.assertEqual(status, 400)
+        health = json.loads(self.opener.open(url + "api/health", timeout=10).read().decode("utf-8"))
+        self.assertIs(health["submitted"], False)
+        status, body = self.raw_post(url, "/api/submit", {**base, "Content-Length": "2"}, b"{}")
+        self.assertEqual((status, body["status"]), (200, "success"))
+
+
+class AdapterResponseTests(unittest.TestCase):
+    class _Response:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+
+        def read(self) -> bytes:
+            return self.data
+
+        def __enter__(self) -> AdapterResponseTests._Response:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    def test_malformed_responses_raise_adapter_error(self) -> None:
+        adapter = HttpAdapter("http://127.0.0.1:1")
+        bodies = [
+            b"{}",
+            b'{"status":"success","output":{}}',
+            b'{"status":"success","errorCode":null,"output":{"x":NaN}}',
+            b"[" * 20000 + b"]" * 20000,
+        ]
+        for body in bodies:
+            with self.subTest(body=body[:30]):
+                opener = mock.Mock()
+                opener.open.return_value = self._Response(body)
+                with mock.patch.object(adapter, "_opener", opener), self.assertRaises(AdapterError):
+                    adapter.read_chart()
 
 
 if __name__ == "__main__":

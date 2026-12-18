@@ -112,7 +112,7 @@ async function post(action, bodyText) {{
   return body;
 }}
 document.getElementById("call").addEventListener("click", async () => {{
-  const text = payloadEl.value.trim() || "{{}}";
+  const text = payloadEl.value;
   try {{
     JSON.parse(text);
   }} catch (error) {{
@@ -142,9 +142,8 @@ class ClinicServer(ThreadingHTTPServer):
         self.case = case
         self.page = _page(case).encode("utf-8")
         host = address[0]
-        self.allowed_hosts: set[str] | None = (
-            None if host in ("0.0.0.0", "::", "") else {host, "localhost", "127.0.0.1", "::1"}
-        )
+        # Even on a wildcard bind the Host header must name a loopback host.
+        self.allowed_hosts: set[str] = {host, "localhost", "127.0.0.1", "::1"} - {"0.0.0.0", "::", ""}
         super().__init__(address, ClinicHandler)
 
 
@@ -167,20 +166,44 @@ class ClinicHandler(BaseHTTPRequestHandler):
         self._send(status, "application/json; charset=utf-8", body)
 
     def _host_ok(self) -> bool:
-        host_header = self.headers.get("Host")
-        if not host_header:
+        values = self.headers.get_all("Host") or []
+        if len(values) != 1:
             return False
-        hostname = urlsplit("//" + host_header).hostname
-        if hostname is None:
+        host_header = values[0]
+        if not host_header or "/" in host_header or "@" in host_header:
             return False
-        allowed = self.server.allowed_hosts
-        return allowed is None or hostname in allowed
+        try:
+            parsed = urlsplit("//" + host_header)
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password is not None:
+            return False
+        if parsed.hostname is None or parsed.hostname not in self.server.allowed_hosts:
+            return False
+        return port is None or 0 <= port <= 65535
+
+    def _origin_ok(self) -> bool:
+        origins = self.headers.get_all("Origin")
+        if origins is None:
+            return True
+        hosts = self.headers.get_all("Host") or []
+        return len(origins) == 1 and len(hosts) == 1 and origins[0] == "http://" + hosts[0]
+
+    def _target_path(self) -> str | None:
+        try:
+            return urlsplit(self.path).path
+        except ValueError:
+            return None
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
         if not self._host_ok():
             self._json(403, {"error": "forbidden host"})
             return
-        path = urlsplit(self.path).path
+        path = self._target_path()
+        if path is None:
+            self._json(400, {"error": "invalid request target"})
+            return
         if path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", self.server.page)
         elif path == "/api/health":
@@ -195,11 +218,13 @@ class ClinicHandler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._json(403, {"error": "forbidden host"})
             return
-        origin = self.headers.get("Origin")
-        if origin is not None and origin != "http://" + (self.headers.get("Host") or ""):
+        if not self._origin_ok():
             self._json(403, {"error": "cross-origin request refused"})
             return
-        path = urlsplit(self.path).path
+        path = self._target_path()
+        if path is None:
+            self._json(400, {"error": "invalid request target"})
+            return
         action = None
         for prefix in ("/api/", "/web/"):
             if path.startswith(prefix) and "/" not in path[len(prefix) :]:
@@ -212,19 +237,18 @@ class ClinicHandler(BaseHTTPRequestHandler):
         if content_type != "application/json":
             self._json(415, {"error": "Content-Type must be application/json"})
             return
-        if self.headers.get("Transfer-Encoding"):
+        if self.headers.get_all("Transfer-Encoding") is not None:
             self._json(400, {"error": "Transfer-Encoding is not supported"})
             return
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None:
+        raw_lengths = self.headers.get_all("Content-Length")
+        if raw_lengths is None:
             self._json(411, {"error": "Content-Length required"})
             return
-        try:
-            length = int(raw_length)
-        except ValueError:
+        if len(raw_lengths) != 1 or not raw_lengths[0].isascii() or not raw_lengths[0].isdigit():
             self._json(400, {"error": "invalid Content-Length"})
             return
-        if length < 0 or length > MAX_BODY_BYTES:
+        length = int(raw_lengths[0])
+        if length > MAX_BODY_BYTES:
             self._json(413, {"error": "request body too large"})
             return
         raw = self.rfile.read(length)
@@ -295,7 +319,8 @@ def main(argv: list[str] | None = None) -> int:
         case, args.trace, run_id=args.run_id, budget_seconds=args.budget_seconds, host=args.host, port=args.port
     )
     bound_host, bound_port = server.server_address[0], server.server_address[1]
-    emit_json({"url": f"http://{bound_host}:{bound_port}/", "trace": str(args.trace), "caseId": case.case_id})
+    trace = _session.trace_path or str(args.trace)
+    emit_json({"url": f"http://{bound_host}:{bound_port}/", "trace": trace, "caseId": case.case_id})
     sys.stdout.flush()
     try:
         server.serve_forever(poll_interval=0.2)

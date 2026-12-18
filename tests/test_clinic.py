@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -297,13 +298,116 @@ class ReviewFixTests(unittest.TestCase):
         response = session.invoke("read_results", {})
         self.assertEqual(response["output"]["status"], "ready")
 
-    def test_a_tiny_remaining_budget_matches_the_exhausted_flag(self) -> None:
+    def test_a_tiny_remaining_budget_is_not_zero(self) -> None:
         clock = FakeClock()
         session = Session(make_case(), budget_seconds=0.04, clock=clock)
         clock.advance(0.0399)
         response = session.invoke("submit", {})
-        self.assertEqual(response["output"]["remainingSeconds"], 0.0)
-        self.assertIs(response["output"]["timeBudgetExhausted"], True)
+        self.assertEqual(response["output"], {"timeBudgetExhausted": False, "remainingSeconds": 0.0001})
+
+    def test_the_budget_exhausts_when_it_reaches_zero(self) -> None:
+        clock = FakeClock()
+        session = Session(make_case(), budget_seconds=0.04, clock=clock)
+        clock.advance(0.04)
+        response = session.invoke("submit", {})
+        self.assertEqual(response["output"], {"timeBudgetExhausted": True, "remainingSeconds": 0.0})
+
+    def test_results_wait_for_the_rounded_up_delay(self) -> None:
+        clock = FakeClock()
+        session = Session(make_case(results={"test-alpha": {"text": "x", "delayMs": 1.0004}}), clock=clock)
+        session.invoke("order_test", {"names": ["test-alpha"]})
+        clock.advance(0.001)
+        self.assertEqual(session.invoke("read_results", {})["output"]["status"], "pending")
+        clock.advance(0.000001)
+        self.assertEqual(session.invoke("read_results", {})["output"]["status"], "ready")
+
+    def test_a_huge_delay_stays_pending_without_overflow(self) -> None:
+        clock = FakeClock()
+        session = Session(make_case(results={"test-alpha": {"text": "x", "delayMs": 1e20}}), clock=clock)
+        session.invoke("order_test", {"names": ["test-alpha"]})
+        self.assertEqual(session.invoke("read_results", {})["output"]["status"], "pending")
+
+    def test_decimal_precision_keeps_exact_quantity(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        precise = session.invoke(
+            "prescribe", {"rows": [{"medication": "med-alpha", "dose": "10.0000000000000000000000000001", "days": 1}]}
+        )
+        self.assertEqual(precise["output"]["accepted"][0]["row"]["quantity"], 2)
+        oversized = session.invoke(
+            "prescribe", {"rows": [{"medication": "med-alpha", "dose": "1000000.00000000001", "days": 1}]}
+        )
+        self.assertEqual(oversized["output"]["rejected"][0]["reason"], "invalid dose")
+
+    def test_a_budget_or_case_number_with_private_content_is_refused(self) -> None:
+        from helpers import PHONE_LIKE
+
+        with self.assertRaises(ValueError):
+            Session(make_case(), budget_seconds=float("600." + "1312" + "3456789"), clock=FakeClock())
+        with self.assertRaises(ValueError):
+            Session(make_case(), budget_seconds=int(PHONE_LIKE), clock=FakeClock())
+        with self.assertRaises(ValueError):
+            make_case(timeBudgetSeconds=int(PHONE_LIKE))
+
+    def test_storage_errors_on_any_branch_are_contained_and_numbers_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            session = Session(make_case(), trace_path=trace, clock=FakeClock())
+            phone_question = {"question": "电话是 " + "138" + "00138000 吗"}
+            with mock.patch("clinic_eval.clinic.write_text", side_effect=OSError("disk full")):
+                for action, payload in (
+                    ("ask_patient", []),
+                    ("ask_patient", phone_question),
+                    ("list_chart", {}),
+                ):
+                    self.assertEqual(session.invoke(action, payload)["errorCode"], "STORAGE_ERROR")
+            self.assertEqual(len(session.events), 1)
+            response = session.invoke("list_chart", {})
+            self.assertEqual(response["status"], "success")
+            self.assertEqual(session.events[-1]["actionId"], "a-0002")
+
+    def test_a_swapped_trace_path_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            victim = Path(tmp) / "victim.txt"
+            victim.write_text("keep", encoding="utf-8")
+            session = Session(make_case(), trace_path=trace, clock=FakeClock())
+            trace.unlink()
+            os.symlink(victim, trace)
+            self.assertEqual(session.invoke("list_chart", {})["errorCode"], "STORAGE_ERROR")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(len(session.events), 1)
+
+    def test_submit_reserves_room_for_three_events(self) -> None:
+        with mock.patch("clinic_eval.clinic.MAX_EVENTS", 4):
+            session = Session(make_case(), clock=FakeClock())
+            session.invoke("list_chart", {})
+            session.invoke("list_chart", {})
+            self.assertEqual(session.invoke("submit", {})["errorCode"], "SESSION_LIMIT")
+            self.assertEqual(len(session.events), 3)
+            self.assertEqual(session.invoke("list_chart", {})["status"], "success")
+            self.assertEqual(session.invoke("list_chart", {})["errorCode"], "SESSION_LIMIT")
+
+    def test_a_non_finite_number_in_a_direct_call_does_not_break_the_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            session = Session(make_case(), trace_path=trace, clock=FakeClock())
+            response = session.invoke(
+                "prescribe",
+                {
+                    "rows": [
+                        {"medication": "med-alpha", "dose": 2, "days": 1},
+                        {"medication": "med-alpha", "dose": float("nan"), "days": 1},
+                    ]
+                },
+            )
+            self.assertEqual(response["status"], "partial")
+            self.assertEqual(len(load_jsonl(trace)), 2)
+            self.assertEqual(validate(session.events)[0], [])
+
+    def test_trace_path_is_reported_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Session(make_case(), trace_path=Path(tmp) / "missing" / ".." / "t.jsonl", clock=FakeClock())
+            self.assertEqual(session.trace_path, str(Path(tmp) / "t.jsonl"))
 
     def test_a_failed_write_leaves_the_session_and_trace_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

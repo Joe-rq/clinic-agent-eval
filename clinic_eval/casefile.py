@@ -7,8 +7,10 @@ releases after a test is ordered. Nothing in it names a real patient.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +72,7 @@ class TestResult:
 
     text: str
     delay_ms: float
+    delay_us: int
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,11 @@ def _check_private(document: Any) -> None:
             kinds = private_content(item)
             if kinds:
                 raise ValueError(f"{where}: contains {kinds[0]}")
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            # Trace validation also scans numbers written as text.
+            kinds = private_content(str(item))
+            if kinds:
+                raise ValueError(f"{where}: contains {kinds[0]}")
         elif isinstance(item, dict):
             for key, value in item.items():
                 if isinstance(key, str):
@@ -166,10 +174,11 @@ def _string_list(value: Any, where: str) -> list[str]:
     return value
 
 
-def _positive_number(value: Any, where: str) -> float:
+def _positive_number(value: Any, where: str) -> int | float:
+    """A positive number, kept as written (an int stays an exact int)."""
     if not is_number(value) or value <= 0:
         raise _fail(where, "must be a positive number")
-    return float(value)
+    return value
 
 
 def _parse_initial_chart(value: Any) -> dict[str, str]:
@@ -275,7 +284,8 @@ def _parse_results(value: Any, catalog: dict[str, tuple[CatalogItem, ...]]) -> d
         delay = entry.get("delayMs", 0)
         if not is_number(delay) or delay < 0:
             raise _fail(f"{where}.delayMs", "must be a nonnegative number")
-        parsed[name] = TestResult(text=text, delay_ms=float(delay))
+        delay_us = math.ceil(Decimal(str(delay)) * 1000)
+        parsed[name] = TestResult(text=text, delay_ms=float(delay), delay_us=delay_us)
     missing = sorted(known - parsed.keys())
     if missing:
         raise _fail("results", f"missing results for tests {missing}")
