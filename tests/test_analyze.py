@@ -626,6 +626,13 @@ class NumericFieldTests(unittest.TestCase):
         events = case_with(complete(instructions="1000"), instructions("1e3"))
         self.assertTrue(summarize(events)["cases"]["case-1"]["planStateMismatches"])
 
+    def test_an_invisible_question_is_not_counted(self) -> None:
+        invisible = envelope("question_asked", action="q-1", input={"question": "\u200b"}, output={"reply": "x"})
+        events = [invisible, *valid_case(snapshot=complete())[1:]]
+        summary = summarize(events)
+        self.assertEqual(summary["cases"]["case-1"]["questionCount"], 0)
+        self.assertIn("E12", summary["failureCounts"])
+
     def test_a_name_is_not_a_number(self) -> None:
         events = case_with(complete(tests=[test_item("1")]), tests_ordered("001"))
         self.assertTrue(summarize(events)["cases"]["case-1"]["planStateMismatches"])

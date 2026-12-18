@@ -177,3 +177,47 @@ def run_cli(*arguments: str) -> tuple[int, str]:
     with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
         code = cli_main(list(arguments))
     return code, buffer.getvalue()
+
+
+def case_document(**overrides: Any) -> dict[str, Any]:
+    """A synthetic CaseSpec document; nothing here names a real patient."""
+    document: dict[str, Any] = {
+        "caseId": "case-demo",
+        "title": "合成病例：咳嗽",
+        "presentation": "咳嗽两天",
+        "initialChart": {
+            "chiefComplaint": "咳嗽两天",
+            "history": "两天前开始咳嗽",
+            "allergy": "否认药物过敏史",
+        },
+        "catalog": {
+            "tests": [{"name": "test-alpha", "synonyms": ["血常规", "cbc"], "category": "lab"}],
+            "diagnoses": [{"name": "dx-alpha", "synonyms": ["上呼吸道感染"], "category": "resp"}],
+            "medications": [
+                {
+                    "name": "med-alpha",
+                    "synonyms": ["止咳药"],
+                    "category": "drug",
+                    "doseUnit": "片",
+                    "quantityUnit": "盒",
+                    "packSize": 10,
+                    "unitsPerDose": 1,
+                }
+            ],
+            "treatments": [{"name": "proc-alpha", "synonyms": [], "category": "care"}],
+        },
+        "patientScript": [
+            {"match": "咳", "reply": "咳了两天。", "topic": "cough"},
+            {"match": "过敏", "reply": "没有过敏。", "topic": "allergy"},
+        ],
+        "results": {"test-alpha": {"text": "未见异常", "delayMs": 2000}},
+        "fallbackReply": "我不太清楚。",
+    }
+    document.update(overrides)
+    return document
+
+
+def make_case(**overrides: Any) -> Any:
+    from clinic_eval.casefile import parse_case
+
+    return parse_case(case_document(**overrides))

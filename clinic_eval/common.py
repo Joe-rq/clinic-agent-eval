@@ -10,6 +10,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -74,6 +75,23 @@ def in_time_order(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return (try_parse_ts(item[1].get("ts")) or _THE_END, item[0])
 
     return [item for _, item in sorted(enumerate(items), key=key)]
+
+
+def has_visible_text(value: Any) -> bool:
+    """True when a string holds at least one visible character.
+
+    Whitespace, control characters and format characters (zero-width space,
+    BOM) do not count: a question made of them is not a question.
+    """
+    if not isinstance(value, str):
+        return False
+    for ch in value:
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch)[0] in ("C", "Z"):
+            continue
+        return True
+    return False
 
 
 def is_number(value: Any) -> bool:
@@ -234,6 +252,17 @@ def _strict_loads(text: str) -> Any:
     )
 
 
+def parse_json(text: str, max_depth: int = MAX_DEPTH) -> Any:
+    """Parse strict JSON: no duplicate keys, finite round-trippable floats, bounded nesting."""
+    try:
+        value = _strict_loads(text)
+    except RecursionError:
+        raise ValueError(f"nesting deeper than {max_depth} levels") from None
+    if _depth(value) > max_depth:
+        raise ValueError(f"nesting deeper than {max_depth} levels")
+    return value
+
+
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not valid JSON")
 
@@ -264,6 +293,11 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError("duplicate key")
         mapping[key] = value
     return mapping
+
+
+def nesting_depth(value: Any) -> int:
+    """Number of nested container levels under ``value``."""
+    return _depth(value)
 
 
 def _depth(value: Any) -> int:

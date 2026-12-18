@@ -121,5 +121,39 @@ class ErrorEventTests(unittest.TestCase):
         self.assertFalse(is_error_event(envelope("chart_read")))
 
 
+class KeywordBoundaryTests(unittest.TestCase):
+    def test_common_word_forms_still_classify(self) -> None:
+        cases = [
+            ("catalog_search", "CATALOG_ERROR", "rate limited", "E10"),
+            ("question_asked", "CALL_FAILED", "TimeoutError", "E11"),
+            ("catalog_search", "CALL_FAILED", "no results", "E08"),
+            ("question_asked", "CALL_FAILED", "read_timeout", "E11"),
+            ("catalog_search", "NO_RESULT", "x", "E08"),
+        ]
+        for tool, code, text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(classify_failure(failed(tool, text, errorCode=code)), expected)
+
+    def test_a_refusal_code_does_not_hide_other_error_text(self) -> None:
+        event = failed("catalog_search", "too many requests", errorCode="INVALID_INPUT")
+        self.assertEqual(classify_failure(event), "E10")
+
+    def test_camel_case_and_negated_forms(self) -> None:
+        cases = [
+            ("question_asked", "ReadTimeout", "E11"),
+            ("question_asked", "ConnectTimeoutError", "E11"),
+            ("question_asked", "catalog: ReadTimeout", "E11"),
+        ]
+        for tool, text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(classify_failure(failed(tool, text, errorCode="CALL_FAILED")), expected)
+        negated = failed("question_asked", "non-empty response", errorCode="CALL_FAILED")
+        self.assertIsNone(classify_failure(negated))
+
+    def test_a_keyword_inside_a_longer_word_is_not_a_match(self) -> None:
+        event = failed("catalog_search", "unexpected nonempty response", errorCode="CALL_FAILED")
+        self.assertIsNone(classify_failure(event))
+
+
 if __name__ == "__main__":
     unittest.main()

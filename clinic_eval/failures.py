@@ -14,6 +14,8 @@ still be the worst clinically, and the reverse.
 
 from __future__ import annotations
 
+import re
+from functools import cache
 from typing import Any, NamedTuple
 
 from .schema import event_type
@@ -80,6 +82,21 @@ CONTENT_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+# Codes the mock clinic uses for ordinary refusals (a call after submission, a
+# malformed call, a row it would not take): they are errors in the count, but
+# they are not harness failures and must not fall through to keyword matching.
+NON_FAILURE_ERROR_CODES = frozenset(
+    {
+        "CASE_SUBMITTED",
+        "INVALID_INPUT",
+        "INVALID_PAYLOAD",
+        "INVALID_DIAGNOSIS",
+        "ALL_REJECTED",
+        "PRIVACY_REJECTED",
+        "SESSION_LIMIT",
+    }
+)
+
 # Audit codes: the analyzer records each at most once per case.
 AUDIT_CODES = frozenset({"E09", "E12", "E13", "E14"})
 
@@ -117,7 +134,14 @@ def classify(event: dict[str, Any]) -> Classification | None:
 
     if not is_error_event(event):
         return None
-    texts = [(field, text) for field in ERROR_TEXT_FIELDS if isinstance(text := _field(event, field), str) and text]
+    texts = [
+        (field, _normalize(text))
+        for field in ERROR_TEXT_FIELDS
+        if isinstance(text := _field(event, field), str) and text
+    ]
+    if isinstance(code, str) and code in NON_FAILURE_ERROR_CODES:
+        # The refusal code itself is not a harness failure; other error text still is.
+        texts = [(field, text) for field, text in texts if field != "errorCode"]
     found = _classify_texts(texts, event_type(event))
     if found is not None:
         code, word, field = found
@@ -140,6 +164,31 @@ def _field(event: dict[str, Any], path: str) -> Any:
     return value
 
 
+def _normalize(text: str) -> str:
+    """Split camelCase names, turn separators into spaces, lower-case."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    return spaced.replace("_", " ").replace("-", " ").lower()
+
+
+@cache
+def _word_pattern(word: str) -> re.Pattern[str]:
+    # A keyword starts a word but may run on ("rate limited", "TimeoutError",
+    # "no results"); what matters is that its first letter does not sit inside
+    # a longer word ("empty" is not in "nonempty").
+    return re.compile(rf"(?<![a-z0-9_]){re.escape(word)}")
+
+
+def _phrase_in(text: str, word: str) -> bool:
+    """An ASCII keyword must start a word (suffixes are allowed); Chinese matches as a substring."""
+    if word.isascii():
+        for match in _word_pattern(word).finditer(text):
+            if word == "empty" and match.start() >= 4 and text[match.start() - 4 : match.start()] == "non ":
+                continue
+            return True
+        return False
+    return word in text
+
+
 def _classify_texts(texts: list[tuple[str, str]], tool: str) -> tuple[str, str, str] | None:
     """Return ``(code, matched word, field)`` over all error texts, or ``None``.
 
@@ -149,15 +198,15 @@ def _classify_texts(texts: list[tuple[str, str]], tool: str) -> tuple[str, str, 
     lowered = [(field, text.lower()) for field, text in texts]
     for word in RATE_LIMIT_WORDS:
         for field, text in lowered:
-            if word in text:
+            if _phrase_in(text, word):
                 return "E10", word, field
     for word in TIMEOUT_WORDS:
         for field, text in lowered:
-            if word in text:
+            if _phrase_in(text, word):
                 return TIMEOUT_BY_TOOL.get(tool, "E07"), word, field
     for code, words in CONTENT_HINTS:
         for word in words:
             for field, text in lowered:
-                if word in text:
+                if _phrase_in(text, word):
                     return code, word, field
     return None
