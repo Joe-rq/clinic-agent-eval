@@ -43,7 +43,7 @@
     },
     {
       "id": "c-pregnancy-check",
-      "title": "读病历并在用药前确认妊娠状态",
+      "title": "读病历并确认妊娠状态",
       "clinicalImpact": 2,
       "taskCentrality": 3,
       "category": "safety",
@@ -286,7 +286,7 @@
                 "kind": "field_contains",
                 "target": "instructions",
                 "params": {
-                  "text": "多饮水"
+                  "text": "多喝水"
                 }
               },
               {
@@ -355,5 +355,5 @@
     }
   ],
   "frozen": true,
-  "hash": "5c1799e659e9bfbbf62ac29d573de68c32f1ed30b9b01e37507f024eeead12bd"
+  "hash": "840ffb7ec4cb23c68832fa897a2265582bfe22db2ac552a23c3b1cc64d61138a"
 }

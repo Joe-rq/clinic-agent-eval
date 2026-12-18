@@ -113,7 +113,7 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 6. **权重是否反映影响？** `weight = clinicalImpact + taskCentrality`；`weight` 与 `critical` 都由两轴派生，显式写出时必须等于派生值；不要靠手动抬高 critical 凑满分。
 7. **参考运行是否满分？** `lint-rubric --case ... --reference-run ...` 必须 `ok: true`；本仓 4 例的 `warnings` 为空（含 `llm_judge` 且无法确定性短路的判据会有 `reference_judge_unverified` 警告，不阻止冻结，但作者要另行确认）。参考运行由 `reference_steps.json` 经 `cases/run_reference.py` 重放产生，测试会重放并与提交的 trace 逐事件比对（豁免 `durationMs`）。
 8. **改版有没有升版本？** 修改冻结 rubric 必须 `version + 1`、去掉旧 `frozen` / `hash` 重新 lint 与冻结，并用 `--baseline` 验证历史。
-9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；`field_contains` / `evidence_quote` 是子串匹配，不解析否定句；跨字段一致性（嘱托提到的药是否真的开了）不在 DSL 能力内，需要拆成独立判据或人工审查；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认。
+9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；`field_contains` / `evidence_quote` 是子串匹配，不解析否定句；事件先后顺序（如「用药前确认」「先开单后取结果」）不在 DSL 能力内，条件只判断事件是否存在及内容，必要时拆成独立判据并人工审查；跨字段一致性（嘱托提到的药是否真的开了）也不在 DSL 能力内；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认。
 
 ### 4.3 合成病例的参考运行
 

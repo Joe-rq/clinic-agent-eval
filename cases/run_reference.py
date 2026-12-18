@@ -95,7 +95,10 @@ def run_reference(
         thread.join(timeout=5)
     for index, response in enumerate(responses):
         if response["status"] not in ("success", "partial"):
-            raise ValueError(f"reference step {index} was rejected ({response['errorCode']})")
+            raise ValueError(
+                f"reference step {index} was rejected ({response['errorCode']}); "
+                f"partial trace was left at {target}; choose a new path or remove it before retrying"
+            )
     return {
         "output": str(target),
         "caseId": case.case_id,

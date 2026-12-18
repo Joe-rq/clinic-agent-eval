@@ -156,7 +156,7 @@
     },
     {
       "id": "c-oxygen",
-      "title": "低氧时给予氧疗",
+      "title": "给予氧疗",
       "clinicalImpact": 1,
       "taskCentrality": 2,
       "category": "order",
@@ -281,5 +281,5 @@
     }
   ],
   "frozen": true,
-  "hash": "37d9eeb482ccb270ea815acd83825c69ffb32fe9dba75bb67c201090bec7d7fd"
+  "hash": "7df9b9682ee36f033148cc4a6e8595e81b6d874705edcedeb50c8b02ca49f608"
 }

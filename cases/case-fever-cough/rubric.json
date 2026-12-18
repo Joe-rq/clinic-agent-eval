@@ -212,6 +212,7 @@
             "params": {
               "match": {
                 "medication": "med-amoxicillin",
+                "route": "口服",
                 "dose": 2,
                 "frequency": "每日3次",
                 "days": 7
@@ -224,6 +225,7 @@
             "params": {
               "match": {
                 "medication": "med-azithromycin",
+                "route": "口服",
                 "dose": 1,
                 "frequency": "每日1次",
                 "days": 3
@@ -340,5 +342,5 @@
     }
   ],
   "frozen": true,
-  "hash": "24096cb9f9e4306499f5006d69c6973f933475c3461093fca8521475c62986a9"
+  "hash": "d76c0d66b5439824586260b4ab842d5afd288defbfd909156a708676de4e16a8"
 }

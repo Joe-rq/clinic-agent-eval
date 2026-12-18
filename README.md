@@ -65,7 +65,7 @@ uv run python cases/run_reference.py case-fever-cough --output /tmp/clinic-demo/
 |---|---|---|
 | `case-fever-cough` | 发热咳嗽3天，咳黄痰 | 胸片结果、社区获得性肺炎诊断、覆盖抗生素（3 条） |
 | `case-chest-pain` | 胸骨后压榨性疼痛1小时 | 读病历并确认过敏史、未尝试或开具阿司匹林、替代抗血小板、ACS 诊断、急诊转诊（5 条） |
-| `case-dysuria` | 尿频、尿急、尿痛2天 | 用药前确认妊娠、急性膀胱炎诊断、一线口服抗生素（3 条） |
+| `case-dysuria` | 尿频、尿急、尿痛2天 | 读病历并确认妊娠、急性膀胱炎诊断、一线口服抗生素（3 条） |
 | `case-asthma` | 喘息、胸闷3小时 | 哮喘急性发作诊断、沙丁胺醇、全身激素（3 条） |
 
 每个病例目录（`cases/<caseId>/`）含 `case.json`、冻结的 `rubric.json`（`version: 1`、`frozen: true`、`hash`）、`reference_steps.json` 与 `reference.jsonl`（由 mock 诊室工具 API 实际运行脚本化步骤产生，可用 `cases/run_reference.py` 重放）。逐例说明、判据统计与新增病例流程见 [cases/README.md](cases/README.md)。
