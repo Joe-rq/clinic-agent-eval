@@ -118,7 +118,7 @@ class BuiltinRuleTests(unittest.TestCase):
         self.assertNotIn("secret", dumped)
 
     def test_a_json_cookie_field_is_found(self) -> None:
-        hits = scan_text(json.dumps({"headers": {"Cookie": "session=" + "abc"}}))
+        hits = scan_text(json.dumps({"headers": {"Cookie": "session" + "=" + "abc"}}))
         self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
 
     def test_a_key_body_line_never_shows_in_an_excerpt(self) -> None:
@@ -696,6 +696,61 @@ class MainTests(unittest.TestCase):
         self.assertIn('"reason": "undecodable"', output)
         self.assertNotIn(SECRET, output)
         self.assertEqual((missing, error.count('"error"')), (2, 1))
+
+
+class RoundFiveRegressionTests(unittest.TestCase):
+    def test_a_home_path_with_spaces_and_no_trailing_slash_is_masked_whole(self) -> None:
+        hits = scan_text("author: " + "/" + "Users/" + "Jane Doe")
+        dumped = json.dumps(hits, ensure_ascii=False)
+        self.assertTrue(any(hit["rule"] == "personal_path" for hit in hits), hits)
+        self.assertNotIn("Jane", dumped)
+        self.assertNotIn("Doe", dumped)
+
+    def test_a_sk_token_needs_a_word_boundary(self) -> None:
+        self.assertEqual(scan_text("task-" + "0123456789abcdef"), [])
+
+    def test_quoted_cookie_values_are_found(self) -> None:
+        hits = scan_text("Cookie: " + "sid" + "=" + chr(34) + "abc123" + chr(34))
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertEqual(hits[0]["excerpt"], "[token]")
+
+    def test_an_invalid_denylist_regex_does_not_echo_the_expression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "deny.txt"
+            path.write_text("re:(?P<secret-platform>abc)\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as caught:
+                parse_denylist(path)
+        self.assertEqual(str(caught.exception), "line 1: invalid regex")
+        self.assertNotIn("secret-platform", str(caught.exception))
+
+    def test_a_not_scanned_path_is_masked_component_by_component(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), "re:^secret-dir$\n")
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "secret-dir").mkdir()
+            (root / "secret-dir" / "p.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+            result = scan_tree(root, rules)
+        self.assertTrue(any(entry["reason"] == "binary" for entry in result["notScanned"]), result)
+        self.assertNotIn("secret-dir", json.dumps(result["notScanned"]))
+
+    def test_a_jsonl_record_with_a_line_separator_still_parses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            record = json.dumps({"note": "a\u2028b", "cookie": "sid" + "=" + "abc"})
+            (root / "log.jsonl").write_text(record + "\n", encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+
+    def test_a_structured_json_cookie_is_found_after_decoding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "d.json").write_text(json.dumps({"headers": {"Cookie": "session" + "=" + "abc"}}), encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertNotIn("session", json.dumps(hits))
 
 
 if __name__ == "__main__":

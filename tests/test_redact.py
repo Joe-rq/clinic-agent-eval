@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -132,11 +133,13 @@ class RedactTests(unittest.TestCase):
                 self.assertEqual(validate([cleaned])[0], [])
 
     def test_structured_cookie_fields_are_masked(self) -> None:
-        event = envelope("chart_read", output={"headers": {"Cookie": "session=" + "abc"}, "set-cookie": "sid=" + "xyz"})
+        event = envelope(
+            "chart_read", output={"headers": {"Cookie": "session" + "=" + "abc"}, "set-cookie": "sid" + "=" + "xyz"}
+        )
         self.assertTrue(validate([event])[0])
         cleaned = clean_event(event)
         self.assertEqual(cleaned["output"]["headers"], {"Cookie": "[TOKEN]"})
-        self.assertEqual(cleaned["output"]["set-cookie"], "[TOKEN]")
+        self.assertEqual(cleaned["output"]["set-cookie"], "[TOKEN]_2")
         self.assertEqual(validate([cleaned])[0], [])
 
     def test_a_masked_id_never_merges_with_a_literal_one(self) -> None:
@@ -193,6 +196,35 @@ class RedactCliTests(unittest.TestCase):
             self.assertEqual(run_cli("redact", str(trace), "--output", str(trace))[0], 0)
             events = load_jsonl(trace)
         self.assertEqual(events[0]["output"]["note"], "[EMAIL]")
+
+
+class PlaceholderStabilityTests(unittest.TestCase):
+    def test_a_suffix_never_collides_with_another_values_placeholder(self) -> None:
+        first = "138" + "00138000_2"
+        second = "139" + "00139000"
+        cleaned = clean_events(
+            [
+                envelope("chart_read", case_id=first, action="a-1"),
+                envelope("chart_read", case_id=second, action="a-2"),
+            ]
+        )
+        ids = [event["caseId"] for event in cleaned]
+        self.assertEqual(len(set(ids)), 2, ids)
+        self.assertEqual(validate(cleaned)[0], [])
+
+    def test_one_value_keeps_one_placeholder_when_a_literal_would_collide(self) -> None:
+        phone = "138" + "00138000"
+        event = {"caseId": phone, "output": "case:[PHONE]", "ref": "case:" + phone}
+        cleaned = clean_events([event, {"caseId": phone}])
+        self.assertEqual(cleaned[0]["caseId"], cleaned[1]["caseId"])
+        self.assertEqual(cleaned[0]["ref"], "case:" + cleaned[0]["caseId"])
+        self.assertEqual(cleaned[0]["output"], "case:[PHONE]")
+        self.assertNotIn("00138000", json.dumps(cleaned))
+
+    def test_a_list_of_cookie_values_is_masked_with_distinct_numbers(self) -> None:
+        event = envelope("chart_read", output={"set-cookie": ["sid" + "=" + "abc", "theme" + "=" + "dark"]})
+        cleaned = clean_event(event)
+        self.assertEqual(cleaned["output"]["set-cookie"], ["[TOKEN]", "[TOKEN]_2"])
 
 
 if __name__ == "__main__":

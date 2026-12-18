@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 from .common import is_nonnegative_number
+from .privacy import mask_text
 
 REQUIRED_EVENT_KEYS = frozenset(
     {"ts", "runId", "caseId", "actionId", "tool", "input", "output", "durationMs", "status", "errorCode"}
@@ -206,8 +207,13 @@ def budget_problems(output: Any) -> list[str]:
 
 
 def _enum_text(value: Any) -> str:
-    """An enum value for a problem message: a short string by repr, anything else by type only."""
+    """An enum value for a problem message: a short string by repr, anything else by type only.
+
+    Masking comes before shortening: a secret cut at 60 characters would no
+    longer match its pattern and would be shown as it is.
+    """
     if isinstance(value, str):
+        value = mask_text(value)
         return repr(value if len(value) <= 60 else value[:60] + "…")
     return f"<{type(value).__name__}>"
 

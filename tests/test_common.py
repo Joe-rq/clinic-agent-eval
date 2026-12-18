@@ -251,5 +251,25 @@ class WriteTests(unittest.TestCase):
         self.assertIn("bad \\ud800 character", buffer.getvalue())
 
 
+class OutputIdentityTests(unittest.TestCase):
+    def test_a_dot_dot_through_a_missing_directory_is_the_same_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "readme.md"
+            trace.write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--output must differ"):
+                ensure_distinct_output(Path(tmp) / "missing-dir" / ".." / "readme.md", trace)
+
+    def test_a_case_variant_is_the_same_file_on_a_case_insensitive_system(self) -> None:
+        import sys
+
+        if sys.platform != "darwin":
+            self.skipTest("needs a case-insensitive file system")
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "readme.md"
+            trace.write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--output must differ"):
+                ensure_distinct_output(Path(tmp) / "missing-dir" / ".." / "README.md", trace)
+
+
 if __name__ == "__main__":
     unittest.main()

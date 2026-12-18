@@ -19,9 +19,9 @@ PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?!\d)")
 # A cookie must look like one (``name=value``): a sentence such as
 # "I ate a Cookie: two of them" is not a credential.
 TOKEN = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{16,}"
+    r"(?:(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"
     r"|(?<![\w-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"""|(?<![\w-])["']?(?:set-)?cookie["']?\s*:\s*["']?[^\s"=]+=[^\n"']+)""",
+    r"""|(?<![\w-])["']?(?:set-)?cookie["']?\s*:\s*["']?[^\s"=]+=(?:"(?=[^\s"])[^\n"]*"?[^\n"]*|[^\n"]+))""",
     re.IGNORECASE,
 )
 # A parsed header object carries the same secret under one of these key names.
@@ -48,27 +48,29 @@ _NOT_A_PATH_START = r"(?<![A-Za-z0-9_/\\.\-])"
 # A path component runs up to the next separator, quote or newline; it may
 # hold spaces (a user directory whose name has one). A path with such a
 # component is taken to its end of line or closing quote.
-_SEG = r"[^/\\\n\"']"
-_PATH_TAIL = rf"(?:{_SEG}+/[^\n\"']*|[^\s\"']+)"
+_SEG = r"[^/\\\n\"]"
+_PATH_TAIL = rf"(?:{_SEG}+/[^\n\"]*|[^\s\"]+)"
 # A Windows path may arrive JSON-escaped, where each backslash is doubled.
 # ``C:\`` alone is not a path: a component must start with a non-space.
-_WINDOWS_PATH = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_SEG}+[\\/]+)*[^\s/\\\n\"']{_SEG}*"
+_WINDOWS_PATH = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_SEG}+[\\/]+)*[^\s/\\\n\"]{_SEG}*"
 # A UNC path needs a server and a share; a double backslash followed by text
 # is not one. The share and what follows may hold spaces.
-_UNC_PATH = r"\\\\[^\\/\s\"'\n]+\\[^\n\"']*"
-_HOME_ROOTED = rf"(?<!\\)\\(?:{_HOME_DIRS})\\[^\n\"']*"
+_UNC_PATH = r"\\\\[^\\/\s\"\n]+\\[^\n\"]*"
+_HOME_ROOTED = rf"(?<!\\)\\(?:{_HOME_DIRS})\\[^\n\"]*"
 _FILE_PREFIX = r"file://(?:localhost)?/"
 # A home path runs to the end of its line or closing quote: the user name
 # itself can hold spaces.
-_HOME_POSIX = rf"{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/[^\n\"']+"
-_HOME_WINDOWS = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+[^\n\"']+"
-_FILE_HOME = rf"{_FILE_PREFIX}(?:{_HOME_DIRS})/[^\n\"']+"
+_HOME_POSIX = rf"{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/[^\n\"]+"
+_HOME_WINDOWS = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+[^\n\"]+"
+_FILE_HOME = rf"{_FILE_PREFIX}(?:{_HOME_DIRS})/[^\n\"]+"
 _MACHINE_POSIX = rf"{_NOT_A_PATH_START}/(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
 _FILE_MACHINE = rf"{_FILE_PREFIX}(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
-# Trace rule: any drive path, UNC path or machine-specific directory. A trace
-# must stay portable and anonymous.
+# Trace rule: any drive path, UNC path or home directory. A trace must stay
+# portable and anonymous. The home forms come first, so a user name with a
+# space is matched to its end rather than up to the first space.
 PERSONAL_PATH = re.compile(
-    "|".join([_WINDOWS_PATH, _UNC_PATH, _HOME_ROOTED, _FILE_MACHINE, _MACHINE_POSIX]), re.IGNORECASE
+    "|".join([_WINDOWS_PATH, _UNC_PATH, _HOME_ROOTED, _HOME_POSIX, _FILE_HOME, _FILE_MACHINE, _MACHINE_POSIX]),
+    re.IGNORECASE,
 )
 # Source-tree rule is narrower: only home directories, so that documentation
 # mentioning system directories such as ``/etc`` is left alone. The whole path
@@ -196,8 +198,10 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
                 location = prefix + (name if len(name) <= 60 else name[:60] + "…")
                 if key in IDENTITY_KEYS:
                     note("identity", location)
-                if str(key).lower() in SECRET_FIELD_KEYS and isinstance(item, str) and "=" in item:
-                    note("token", location)
+                if str(key).lower() in SECRET_FIELD_KEYS:
+                    parts = item if isinstance(item, list) else [item]
+                    if any(isinstance(part, str) and "=" in part for part in parts):
+                        note("token", location)
                 scan(str(key), location)
                 walk(item, location)
         elif isinstance(value, list):

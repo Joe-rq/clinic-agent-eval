@@ -15,7 +15,16 @@ from pathlib import Path
 from typing import Any
 
 from . import PROG
-from .common import dump_json, emit_json, ensure_distinct_output, in_time_order, load_json, load_jsonl, try_parse_ts
+from .common import (
+    dump_json,
+    emit_json,
+    ensure_distinct_output,
+    in_time_order,
+    is_number,
+    load_json,
+    load_jsonl,
+    try_parse_ts,
+)
 from .failures import AUDIT_CODES, classify, is_error_event
 from .schema import (
     LIST_ITEM_KEYS,
@@ -103,6 +112,10 @@ def _same(expected: Any, actual: Any) -> bool:
     if isinstance(expected, (int, float)) or isinstance(actual, (int, float)):
         left, right = _decimal(expected), _decimal(actual)
         return left is not None and right is not None and left == right
+    if isinstance(expected, str) and isinstance(actual, str):
+        left, right = _decimal(expected), _decimal(actual)
+        if left is not None and right is not None:
+            return left == right
     return str(expected).strip() == str(actual).strip()
 
 
@@ -122,6 +135,12 @@ def _planned_items(source: dict[str, Any], tool: str) -> list[dict[str, Any]]:
     return [item if isinstance(item, dict) else {} for item in payload]
 
 
+def _event_ts(event: dict[str, Any]) -> str | None:
+    """The event's timestamp as a record carries it: a bounded string, or None when it is not one."""
+    value = event.get("ts")
+    return _clip(value) if isinstance(value, str) else None
+
+
 def _record(
     mismatches: list[dict[str, Any]],
     event: dict[str, Any],
@@ -132,7 +151,7 @@ def _record(
     row: int | None = None,
 ) -> None:
     mismatch: dict[str, Any] = {
-        "ts": event.get("ts"),
+        "ts": _event_ts(event),
         "tool": tool,
         "field": field,
         "expected": _clip(expected),
@@ -363,7 +382,8 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
         tool = event_type(event)
         event_types[tool] += 1
         complete_events += REQUIRED_EVENT_KEYS <= event.keys()
-        zero_duration_events += event.get("durationMs") == 0
+        duration = event.get("durationMs")
+        zero_duration_events += is_number(duration) and duration == 0
         error_count += is_error_event(event)
         found = classify(event)
         case = case_id(event)
@@ -373,7 +393,7 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
                 failure_counts[found.code] += 1
                 run_failures.append(
                     {
-                        "ts": event.get("ts"),
+                        "ts": _event_ts(event),
                         "failureId": found.code,
                         "tool": tool,
                         "source": found.source,
@@ -407,25 +427,25 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
 
         if tool == "question_asked":
             question = _block(event, "input").get("question", "")
-            record["questions"].append({"ts": event.get("ts"), "question": _clip(question)})
+            record["questions"].append({"ts": _event_ts(event), "question": _clip(question)})
         # The snapshot is the evidence for the submission that follows it; one
         # written after the submission cannot repair a submission that lacked it.
         if record["_snapshot"] is None and not record["submitted"]:
             snapshot = snapshot_of(event)
             if snapshot is not None:
                 record["_snapshot"] = snapshot
-                record["_snapshot_ts"] = event.get("ts")
+                record["_snapshot_ts"] = _event_ts(event)
         if is_submission(event) and not record["submitted"]:
             # The first successful submission fixes the evidence and its time.
             record["submitted"] = True
-            record["_submit_ts"] = event.get("ts")
+            record["_submit_ts"] = _event_ts(event)
             record["_submitted_remaining"] = _block(event, "output").get("remainingSeconds")
 
         if found is not None:
             repeated = found.code in AUDIT_CODES and found.code in record["_event_codes"]
             record["_event_codes"].add(found.code)
             if not repeated:
-                _add_failure(record, failure_counts, found.code, tool, found.source, found.evidence, event.get("ts"))
+                _add_failure(record, failure_counts, found.code, tool, found.source, found.evidence, _event_ts(event))
 
     for record in cases.values():
         _finalize_case(record, failure_counts)

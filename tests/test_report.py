@@ -207,5 +207,28 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("基线", report)
 
 
+class SummaryShapeTests(unittest.TestCase):
+    def _summary(self) -> dict:
+        return summarize(valid_case())
+
+    def test_a_case_without_final_state_is_rejected(self) -> None:
+        summary = self._summary()
+        del summary["cases"]["case-1"]["finalState"]
+        with self.assertRaisesRegex(ValueError, "finalState"):
+            render(summary)
+
+    def test_error_count_cannot_exceed_event_count(self) -> None:
+        summary = self._summary()
+        summary["errorCount"] = summary["eventCount"] + 1
+        with self.assertRaisesRegex(ValueError, "errorCount exceeds"):
+            render(summary)
+
+    def test_case_event_counts_cannot_exceed_the_total(self) -> None:
+        summary = self._summary()
+        summary["cases"]["case-1"]["eventCount"] = summary["eventCount"] + 1
+        with self.assertRaisesRegex(ValueError, "case eventCounts exceed"):
+            render(summary)
+
+
 if __name__ == "__main__":
     unittest.main()

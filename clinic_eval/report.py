@@ -109,6 +109,7 @@ def _mismatch_field(mismatch: dict[str, Any]) -> str:
 _CASE_NUMBERS = (
     "eventCount",
     "questionCount",
+    "questionAttemptCount",
     "testsOrdered",
     "testsResulted",
     "prescriptionCount",
@@ -165,9 +166,19 @@ def _check_summary(summary: Any, what: str) -> None:
             raise ValueError(f"{where}.spanSeconds must be a number or null")
         if not isinstance(case.get("diagnosis"), list):
             raise ValueError(f"{where}.diagnosis must be a list")
+        if not isinstance(case.get("questions"), list):
+            raise ValueError(f"{where}.questions must be a list")
+        final_state = case.get("finalState")
+        if final_state is not None and not isinstance(final_state, dict):
+            raise ValueError(f"{where}.finalState must be an object or null")
+        if (final_state is not None) != case["hasSnapshot"]:
+            raise ValueError(f"{where}.hasSnapshot does not match finalState")
         _check_records(case.get("failures"), f"{where}.failures", ("failureId", "tool", "source"))
         _check_records(case.get("planStateMismatches"), f"{where}.planStateMismatches", ("field",))
-        _check_records(case.get("gapsGe60s"), f"{where}.gapsGe60s")
+        _check_records(case.get("gapsGe60s"), f"{where}.gapsGe60s", ("from", "to"))
+        for gap in case["gapsGe60s"]:
+            if not is_number(gap.get("seconds")):
+                raise ValueError(f"{where}.gapsGe60s: seconds must be a number")
     failure_counts = summary.get("failureCounts")
     if not isinstance(failure_counts, dict) or not all(
         isinstance(key, str) and _nonneg_int(count) for key, count in failure_counts.items()
@@ -193,6 +204,10 @@ def _check_summary(summary: Any, what: str) -> None:
         counted[failure["failureId"]] += 1
     if dict(counted) != failure_counts:
         raise ValueError(f"{what}: failureCounts does not match the failure records")
+    if summary["errorCount"] > summary["eventCount"]:
+        raise ValueError(f"{what}: errorCount exceeds eventCount")
+    if sum(case["eventCount"] for case in cases.values()) > summary["eventCount"]:
+        raise ValueError(f"{what}: case eventCounts exceed eventCount")
 
 
 def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:

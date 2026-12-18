@@ -602,5 +602,24 @@ class FailureEventTests(unittest.TestCase):
         self.assertEqual(summary["failureCounts"], {"E08": 1, "E10": 1})
 
 
+class TimestampAndDurationTests(unittest.TestCase):
+    def test_numeric_strings_compare_exactly(self) -> None:
+        events = case_with(complete(prescriptions=[prescription(dose="2")]), issued(prescription(dose="2.00")))
+        self.assertEqual(summarize(events)["failureCounts"], {})
+
+    def test_false_duration_is_not_a_zero_duration(self) -> None:
+        summary = summarize([envelope("chart_read", durationMs=False)])
+        self.assertEqual(summary["schemaCompleteness"]["zeroDurationRate"], 0.0)
+
+    def test_a_non_string_timestamp_stays_reportable(self) -> None:
+        from clinic_eval.report import render
+
+        events = [issued(prescription(dose=3)), *valid_case(snapshot=complete(prescriptions=[prescription(dose=2)]))]
+        events[0]["ts"] = 42
+        summary = summarize(events)
+        self.assertIsNone(summary["cases"]["case-1"]["planStateMismatches"][0]["ts"])
+        self.assertIn("临床问诊 Agent 评测复盘", render(summary))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -161,15 +161,29 @@ def ensure_distinct_output(output: Path | str, *sources: Path | str) -> None:
 
 
 def _same_file(left: Path, right: Path) -> bool:
+    # ``dir/../x`` names x even when dir does not exist yet.
+    left_norm = os.path.normpath(os.path.abspath(left))
+    right_norm = os.path.normpath(os.path.abspath(right))
+    if left_norm == right_norm:
+        return True
     if left.exists() and right.exists():
         try:
             return os.path.samefile(left, right)
         except OSError:
             pass
     try:
-        return left.resolve() == right.resolve()
+        if left.resolve() == right.resolve():
+            return True
     except OSError:
-        return False
+        pass
+    if right.exists() and left_norm.lower() == right_norm.lower():
+        # Same name up to case, and one of them exists: same file on a
+        # case-insensitive file system, a different name on a case-sensitive one.
+        try:
+            return os.path.samefile(right, os.path.join(os.path.dirname(right_norm), os.path.basename(left_norm)))
+        except OSError:
+            return False
+    return False
 
 
 def load_jsonl(path: Path | str) -> list[dict[str, Any]]:

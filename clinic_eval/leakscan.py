@@ -40,6 +40,7 @@ from .privacy import (
     PHONE,
     PRIVATE_KEY_END,
     PRIVATE_KEY_LINE,
+    SECRET_FIELD_KEYS,
     SOURCE_HOME_PATH,
     TOKEN,
     has_lone_surrogate,
@@ -135,8 +136,10 @@ def parse_denylist(path: Path | str) -> list[Rule]:
                 raise ValueError(f"line {line_no}: empty regex")
             try:
                 pattern = re.compile(expression)
-            except (re.error, OverflowError) as error:
-                raise ValueError(f"line {line_no}: invalid regex: {error}") from error
+            except (re.error, OverflowError):
+                # The engine's message can quote the expression, and the
+                # expression is what the rule was hiding.
+                raise ValueError(f"line {line_no}: invalid regex") from None
             if pattern.match("") is not None:
                 raise ValueError(f"line {line_no}: regex matches the empty string")
         else:
@@ -210,6 +213,16 @@ def _mask(text: str, all_rules: list[Rule]) -> str:
     return _mask_spans(text, all_rules)[0]
 
 
+def _mask_path(text: str, all_rules: list[Rule]) -> str:
+    """Mask a path whole and one component at a time.
+
+    A rule written for a full path (``a/b``) needs the whole text; a rule
+    anchored to a single name (``^secret-dir$``) only matches a component.
+    """
+    whole = _mask(text, all_rules)
+    return "/".join(_mask(part, all_rules) for part in whole.split("/"))
+
+
 def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
     """One hit per rule ``text`` matches.
 
@@ -250,33 +263,64 @@ def scan_text(text: str, rules: list[Rule] | None = None, **origin: object) -> l
     return hits
 
 
-def _json_strings(text: str, suffix: str) -> Iterator[str]:
-    """Every string of a JSON or JSONL document, decoded; nothing for other files or bad JSON.
+def _json_strings(text: str, suffix: str) -> list[str] | None:
+    """Every string of a JSON or JSONL document, decoded; None when it does not parse.
 
     A JSON string hides newlines and quotes behind escapes, and a raw line
-    scan cannot see a credential that follows an escaped newline.
+    scan cannot see a credential that follows an escaped newline. A document
+    that does not parse returns None so the caller falls back to scanning the
+    raw text. Only "\\n" ends a JSONL record, as in scan_text.
     """
     if suffix not in (".json", ".jsonl"):
-        return
-    documents = text.splitlines() if suffix == ".jsonl" else [text]
+        return None
+    documents = text.split("\n") if suffix == ".jsonl" else [text]
+    found: list[str] = []
     for document in documents:
         if not document.strip():
             continue
         try:
             value = json.loads(document)
         except (ValueError, RecursionError):
-            continue
+            return None
         stack: list[object] = [value]
         while stack:
             item = stack.pop()
             if isinstance(item, str):
-                yield item
+                found.append(item.encode("utf-8", "replace").decode("utf-8"))
             elif isinstance(item, dict):
                 for key, child in item.items():
-                    yield str(key)
+                    name = str(key)
+                    found.append(name)
+                    if name.lower() in SECRET_FIELD_KEYS:
+                        parts = child if isinstance(child, list) else [child]
+                        for part in parts:
+                            if isinstance(part, str) and "=" in part:
+                                found.append(f"cookie: {part}")
                     stack.append(child)
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                found.append(str(item))
             elif isinstance(item, list):
                 stack.extend(item)
+    return found
+
+
+def _scan_pieces(pieces: list[str], all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
+    """Scan decoded strings line by line, with the same key-block rule as scan_text."""
+    hits: list[dict[str, object]] = []
+    in_pem = False
+    for piece in pieces:
+        for line in piece.split("\n"):
+            line = line.lstrip("﻿").rstrip("\r")
+            if in_pem:
+                for hit in _hits(line, all_rules, **origin):
+                    hits.append({**hit, "excerpt": "[private_key]"})
+                if PRIVATE_KEY_END.search(line):
+                    in_pem = False
+                continue
+            hits += _hits(line, all_rules, **origin)
+            if PRIVATE_KEY_LINE.search(line) and not PRIVATE_KEY_END.search(line):
+                in_pem = True
+    return hits
 
 
 def iter_files(
@@ -381,15 +425,18 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
             except UnicodeDecodeError:
                 not_scanned.append({"path": relative, "reason": "undecodable"})
             else:
-                hits += scan_text(text, rules, path=relative)
-                for value in _json_strings(text, path.suffix.lower()):
-                    for piece in value.split("\n"):
-                        hits += _hits(piece, all_rules, path=relative, line=None)
+                pieces = _json_strings(text, path.suffix.lower())
+                if pieces is None:
+                    hits += scan_text(text, rules, path=relative)
+                else:
+                    # The raw JSON line is not scanned: its excerpt would show
+                    # other fields of the same document unmasked.
+                    hits += _scan_pieces(pieces, all_rules, path=relative)
     not_scanned += [{"path": _relative(path, base), "reason": reason} for reason, path in problems]
     for hit in hits:
-        hit["path"] = _mask(str(hit["path"]), all_rules)
+        hit["path"] = _mask_path(str(hit["path"]), all_rules)
     for entry in not_scanned:
-        entry["path"] = _mask(str(entry["path"]), all_rules)
+        entry["path"] = _mask_path(str(entry["path"]), all_rules)
     return {"hits": hits, "notScanned": not_scanned}
 
 
@@ -483,15 +530,25 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     # Pass 1: every line of every commit message.
     messages = _git_command(root, "log", "--all", "--no-color", "--no-show-signature", "--format=\x01%H%n%B")
     message_line = 0
+    message_pem = False
     for raw in _git_lines(messages, environment, all_rules):
         line = decode(raw)
         header = _COMMIT_LINE.fullmatch(line)
         if header is not None:
             commit = header.group(1)[:12]
             message_line = 0
+            message_pem = False
             continue
         message_line += 1
+        if message_pem:
+            for hit in _hits(line, all_rules, commit=commit, path=None, line=message_line):
+                hits.append({**hit, "excerpt": "[private_key]"})
+            if PRIVATE_KEY_END.search(line):
+                message_pem = False
+            continue
         hits += _hits(line, all_rules, commit=commit, path=None, line=message_line)
+        if PRIVATE_KEY_LINE.search(line) and not PRIVATE_KEY_END.search(line):
+            message_pem = True
 
     # Pass 2: every diff line of every commit (a merge against each parent).
     diffs = _git_command(
@@ -584,23 +641,27 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         elif binary is not None:
             # A binary file has no ``---`` or ``+++`` header: its name is on this line.
             old, new = binary.group(1), binary.group(2)
+            for candidate in dict.fromkeys((old, new)):
+                if candidate != "/dev/null":
+                    name = candidate[2:]
+                    hits += _hits(name, all_rules, commit=commit, path=name, line=None)
             not_scanned.append(
                 {
                     "commit": commit,
                     "path": (new if new != "/dev/null" else old)[2:],
                     "reason": "binary diff",
-                    "excerpt": _mask(line, all_rules),
                 }
             )
+            continue
         # Everything else around a hunk still carries file names, so it is scanned too.
         hits += _hits(line, all_rules, commit=commit, path=None, line=None)
 
     for hit in hits:
         if hit["path"] is not None:
-            hit["path"] = _mask(str(hit["path"]), all_rules)
+            hit["path"] = _mask_path(str(hit["path"]), all_rules)
     for entry in not_scanned:
         if entry["path"] is not None:
-            entry["path"] = _mask(str(entry["path"]), all_rules)
+            entry["path"] = _mask_path(str(entry["path"]), all_rules)
     return {"hits": hits, "notScanned": not_scanned}
 
 
