@@ -263,63 +263,108 @@ def scan_text(text: str, rules: list[Rule] | None = None, **origin: object) -> l
     return hits
 
 
-def _json_strings(text: str, suffix: str) -> list[str] | None:
-    """Every string of a JSON or JSONL document, decoded; None when it does not parse.
+def _json_strings(text: str, suffix: str) -> list[tuple[int | None, str]]:
+    """Decoded strings of a JSON or JSONL document, each with its file line (None for .json).
 
     A JSON string hides newlines and quotes behind escapes, and a raw line
-    scan cannot see a credential that follows an escaped newline. A document
-    that does not parse returns None so the caller falls back to scanning the
-    raw text. Only "\\n" ends a JSONL record, as in scan_text.
+    scan cannot see a credential that follows an escaped newline. Duplicate
+    keys keep the value that was overwritten too, and numbers keep their
+    literal text, so the decoded pass loses nothing the raw pass would see.
+    A record that does not parse is skipped: the caller scans the raw text
+    anyway. Only "\\n" ends a JSONL record, as in scan_text.
     """
-    if suffix not in (".json", ".jsonl"):
-        return None
-    documents = text.split("\n") if suffix == ".jsonl" else [text]
-    found: list[str] = []
-    for document in documents:
+    if suffix == ".json":
+        documents: list[tuple[int | None, str]] = [(None, text)]
+    elif suffix == ".jsonl":
+        documents = [(number, line.rstrip("\r")) for number, line in enumerate(text.split("\n"), start=1)]
+    else:
+        return []
+    found: list[tuple[int | None, str]] = []
+    for line_no, document in documents:
         if not document.strip():
             continue
+        duplicates: list[object] = []
+
+        def collect(pairs: list[tuple[str, Any]], seen: list[object] = duplicates) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in out:
+                    seen.append(key)
+                    seen.append(out[key])
+                out[key] = value
+            return out
+
         try:
-            value = json.loads(document)
+            value = json.loads(document, object_pairs_hook=collect, parse_float=str, parse_int=str)
         except (ValueError, RecursionError):
-            return None
-        stack: list[object] = [value]
+            continue
+        stack: list[object] = [value, *duplicates]
         while stack:
             item = stack.pop()
             if isinstance(item, str):
-                found.append(item.encode("utf-8", "replace").decode("utf-8"))
+                found.append((line_no, item.encode("utf-8", "replace").decode("utf-8")))
             elif isinstance(item, dict):
                 for key, child in item.items():
                     name = str(key)
-                    found.append(name)
+                    found.append((line_no, name))
                     if name.lower() in SECRET_FIELD_KEYS:
+                        # A secret field is scanned as a header only: the same text
+                        # scanned on its own would leak in its excerpt under
+                        # another rule (an email inside the cookie, say).
                         parts = child if isinstance(child, list) else [child]
                         for part in parts:
                             if isinstance(part, str) and "=" in part:
-                                found.append(f"cookie: {part}")
+                                found.append((line_no, f"cookie: {part}"))
+                            elif isinstance(part, str):
+                                stack.append(part)
+                        continue
                     stack.append(child)
-            elif isinstance(item, (int, float)) and not isinstance(item, bool):
-                found.append(str(item))
             elif isinstance(item, list):
                 stack.extend(item)
     return found
 
 
-def _scan_pieces(pieces: list[str], all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
+def _scan_pieces(
+    pieces: list[tuple[int | None, str]], all_rules: list[Rule], **origin: object
+) -> list[dict[str, object]]:
     """Scan decoded strings line by line, with the same key-block rule as scan_text."""
     hits: list[dict[str, object]] = []
     in_pem = False
-    for piece in pieces:
+    for line_no, piece in pieces:
         for line in piece.split("\n"):
             line = line.lstrip("﻿").rstrip("\r")
             if in_pem:
-                for hit in _hits(line, all_rules, **origin):
+                for hit in _hits(line, all_rules, line=line_no, **origin):
                     hits.append({**hit, "excerpt": "[private_key]"})
                 if PRIVATE_KEY_END.search(line):
                     in_pem = False
                 continue
-            hits += _hits(line, all_rules, **origin)
+            hits += _hits(line, all_rules, line=line_no, **origin)
             if PRIVATE_KEY_LINE.search(line) and not PRIVATE_KEY_END.search(line):
                 in_pem = True
+    return hits
+
+
+def _scan_raw_json(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
+    """Scan raw JSON text for rules that match its syntax; excerpts are fixed placeholders.
+
+    A raw line can hold several fields, so a window of it could show another
+    field's value; the hit keeps its line number and rule but not its text.
+    """
+    hits: list[dict[str, object]] = []
+    in_pem = False
+    for number, line in enumerate(text.split("\n"), start=1):
+        line = line.rstrip("\r")
+        if in_pem:
+            for hit in _hits(line, all_rules, line=number, **origin):
+                hits.append({**hit, "excerpt": "[private_key]"})
+            if PRIVATE_KEY_END.search(line):
+                in_pem = False
+            continue
+        for hit in _hits(line, all_rules, line=number, **origin):
+            hits.append({**hit, "excerpt": "[json]"})
+        if PRIVATE_KEY_LINE.search(line) and not PRIVATE_KEY_END.search(line):
+            in_pem = True
     return hits
 
 
@@ -425,13 +470,14 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
             except UnicodeDecodeError:
                 not_scanned.append({"path": relative, "reason": "undecodable"})
             else:
-                pieces = _json_strings(text, path.suffix.lower())
-                if pieces is None:
-                    hits += scan_text(text, rules, path=relative)
+                suffix = path.suffix.lower()
+                if suffix in (".json", ".jsonl"):
+                    # Raw text (for rules that match JSON syntax) and decoded
+                    # text both: the raw pass has no excerpt of its own.
+                    hits += _scan_raw_json(text, all_rules, path=relative)
+                    hits += _scan_pieces(_json_strings(text, suffix), all_rules, path=relative)
                 else:
-                    # The raw JSON line is not scanned: its excerpt would show
-                    # other fields of the same document unmasked.
-                    hits += _scan_pieces(pieces, all_rules, path=relative)
+                    hits += scan_text(text, rules, path=relative)
     not_scanned += [{"path": _relative(path, base), "reason": reason} for reason, path in problems]
     for hit in hits:
         hit["path"] = _mask_path(str(hit["path"]), all_rules)

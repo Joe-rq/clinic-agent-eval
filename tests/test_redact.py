@@ -227,5 +227,21 @@ class PlaceholderStabilityTests(unittest.TestCase):
         self.assertEqual(cleaned["output"]["set-cookie"], ["[TOKEN]", "[TOKEN]_2"])
 
 
+class RegressionSixTests(unittest.TestCase):
+    def test_a_later_quoted_cookie_value_is_still_masked(self) -> None:
+        note = "Cookie: " + "a" + "=" + "one; " + "sid" + "=" + chr(34) + "abc123" + chr(34)
+        cleaned = clean_event(envelope("chart_read", output={"note": note}))
+        self.assertNotIn("abc123", json.dumps(cleaned))
+        self.assertEqual(validate([cleaned])[0], [])
+
+    def test_a_quoted_path_does_not_swallow_the_rest_of_the_sentence(self) -> None:
+        text = "复查 '" + "/" + "Users/" + "demo/id' 后，停用A药并复诊"
+        self.assertEqual(redact_text(text), "复查 '[PATH]' 后，停用A药并复诊")
+
+    def test_an_apostrophe_inside_a_user_name_stays_in_the_path(self) -> None:
+        text = "/" + "Users/" + "O'Neil/charts"
+        self.assertEqual(redact_text(text), "[PATH]")
+
+
 if __name__ == "__main__":
     unittest.main()

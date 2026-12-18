@@ -753,5 +753,71 @@ class RoundFiveRegressionTests(unittest.TestCase):
         self.assertNotIn("session", json.dumps(hits))
 
 
+class RegressionSixTests(unittest.TestCase):
+    def test_a_later_quoted_cookie_value_is_found(self) -> None:
+        text = "Cookie: " + "a" + "=" + "one; " + "sid" + "=" + chr(34) + "abc123" + chr(34)
+        hits = scan_text(text)
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertNotIn("abc123", json.dumps(hits))
+
+    def test_an_empty_cookie_value_does_not_hide_a_later_cookie(self) -> None:
+        text = "Cookie: " + "sid" + "=" + chr(34) + chr(34) + "; token=" + "abc123"
+        hits = scan_text(text)
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertNotIn("abc123", json.dumps(hits))
+
+    def test_a_structured_cookie_value_does_not_leak_in_another_rules_excerpt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            value = "sid" + "=SECRETVAL; user=" + EMAIL_LIKE
+            (root / "d.json").write_text(json.dumps({"Cookie": value}), encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        dumped = json.dumps(hits)
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertNotIn("SECRETVAL", dumped)
+        self.assertNotIn(EMAIL_LIKE, dumped)
+
+    def test_a_rule_for_raw_json_syntax_is_still_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), r're:"score":\s*\d+' + "\n")
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "s.json").write_text('{"score": 77}', encoding="utf-8")
+            hits = scan_tree(root, rules)["hits"]
+        raw = [hit for hit in hits if hit["rule"] == "rule-1"]
+        self.assertTrue(raw, hits)
+        self.assertEqual(raw[0]["excerpt"], "[json]")
+
+    def test_an_overwritten_duplicate_json_key_is_still_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "dup.json").write_text('{"mail": "' + EMAIL_LIKE + '", "mail": "safe"}', encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        self.assertTrue(any(hit["rule"] == "email" for hit in hits), hits)
+        self.assertNotIn(EMAIL_LIKE, json.dumps(hits))
+
+    def test_a_number_literal_keeps_its_digits_in_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), "9007199254740993\n")
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "num.json").write_text('{"x": 9007199254740993.0}', encoding="utf-8")
+            hits = scan_tree(root, rules)["hits"]
+        self.assertTrue(any(hit["rule"] == "rule-1" for hit in hits), hits)
+
+    def test_one_bad_jsonl_record_does_not_hide_the_others(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            good = '{"s": "person\\u0040corp.example"}'
+            (root / "x.jsonl").write_text(good + "\n{\n", encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        email_hits = [hit for hit in hits if hit["rule"] == "email"]
+        self.assertTrue(email_hits, hits)
+        self.assertEqual(email_hits[0]["line"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -621,5 +621,15 @@ class TimestampAndDurationTests(unittest.TestCase):
         self.assertIn("临床问诊 Agent 评测复盘", render(summary))
 
 
+class NumericFieldTests(unittest.TestCase):
+    def test_text_fields_are_not_compared_as_numbers(self) -> None:
+        events = case_with(complete(instructions="1000"), instructions("1e3"))
+        self.assertTrue(summarize(events)["cases"]["case-1"]["planStateMismatches"])
+
+    def test_a_name_is_not_a_number(self) -> None:
+        events = case_with(complete(tests=[test_item("1")]), tests_ordered("001"))
+        self.assertTrue(summarize(events)["cases"]["case-1"]["planStateMismatches"])
+
+
 if __name__ == "__main__":
     unittest.main()

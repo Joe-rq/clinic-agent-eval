@@ -103,7 +103,12 @@ def _decimal(value: Any) -> Decimal | None:
     return number if number.is_finite() else None
 
 
-def _same(expected: Any, actual: Any) -> bool:
+# Item fields that hold a quantity: their text forms compare as numbers
+# ("2.00" equals "2"). Names and instructions stay text.
+_NUMERIC_ITEM_FIELDS = frozenset({"dose", "days", "quantity", "total"})
+
+
+def _same(expected: Any, actual: Any, numeric: bool = False) -> bool:
     """Compare a planned value with an archived one; numbers match across str/int/float."""
     if expected is None or actual is None:
         return expected is actual
@@ -112,7 +117,7 @@ def _same(expected: Any, actual: Any) -> bool:
     if isinstance(expected, (int, float)) or isinstance(actual, (int, float)):
         left, right = _decimal(expected), _decimal(actual)
         return left is not None and right is not None and left == right
-    if isinstance(expected, str) and isinstance(actual, str):
+    if numeric and isinstance(expected, str) and isinstance(actual, str):
         left, right = _decimal(expected), _decimal(actual)
         if left is not None and right is not None:
             return left == right
@@ -221,7 +226,11 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
                 _record(mismatches, event, tool, f"{spec.target}[{archived_position}]", "archived", "absent")
                 continue
             for field in compared_fields(spec.target):
-                if field in planned and not _same(planned[field], archived[archived_position].get(field)):
+                if field in planned and not _same(
+                    planned[field],
+                    archived[archived_position].get(field),
+                    numeric=field in _NUMERIC_ITEM_FIELDS,
+                ):
                     _record(
                         mismatches,
                         event,

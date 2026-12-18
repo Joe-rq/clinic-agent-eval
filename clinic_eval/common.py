@@ -176,13 +176,23 @@ def _same_file(left: Path, right: Path) -> bool:
             return True
     except OSError:
         pass
-    if right.exists() and left_norm.lower() == right_norm.lower():
-        # Same name up to case, and one of them exists: same file on a
+    if right.exists():
+        # Same name up to case when one of them exists: same file on a
         # case-insensitive file system, a different name on a case-sensitive one.
+        # The input can be a symlink, so its resolved target is compared too.
         try:
-            return os.path.samefile(right, os.path.join(os.path.dirname(right_norm), os.path.basename(left_norm)))
+            target: str | None = os.path.normpath(os.path.abspath(right.resolve()))
         except OSError:
-            return False
+            target = None
+        for candidate in (right_norm, target):
+            if candidate is None or left_norm.lower() != candidate.lower():
+                continue
+            try:
+                return os.path.samefile(
+                    candidate, os.path.join(os.path.dirname(candidate), os.path.basename(left_norm))
+                )
+            except OSError:
+                continue
     return False
 
 
