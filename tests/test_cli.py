@@ -64,5 +64,31 @@ class CliTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
 
 
+class CliErrorTests(unittest.TestCase):
+    """A tool failure must be told apart from a finding: exit 2 with a JSON error."""
+
+    def test_unreadable_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = Path(tmp) / "broken.jsonl"
+            broken.write_text('{"a": 1}\n{"a": \n', encoding="utf-8")
+            code, output = run_cli("validate", str(broken))
+            self.assertEqual((code, '"error": "ValueError: line 2: invalid JSON' in output), (2, True))
+            code, output = run_cli("validate", str(Path(tmp) / "missing.jsonl"))
+            self.assertEqual((code, "FileNotFoundError" in output), (2, True))
+
+    def test_output_must_differ_from_the_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            write_jsonl(trace, valid_trace())
+            original = trace.read_bytes()
+            code, output = run_cli("analyze", str(trace), "--output", str(trace))
+            self.assertEqual((code, "--output must differ" in output), (2, True))
+            self.assertEqual(trace.read_bytes(), original)
+            summary = Path(tmp) / "summary.json"
+            write_jsonl(summary, [])
+            code, output = run_cli("report", str(summary), "--output", str(summary))
+            self.assertEqual((code, "--output must differ" in output), (2, True))
+
+
 if __name__ == "__main__":
     unittest.main()

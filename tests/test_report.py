@@ -12,16 +12,19 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(fmt(None), "—")
         self.assertEqual(fmt(""), "—")
         self.assertEqual(fmt("a|b\nc"), "a\\|b<br>c")
+        self.assertEqual(fmt("a\rb"), "ab")
         self.assertEqual(fmt(["x"]), '["x"]')
 
     def test_format_duration(self) -> None:
         self.assertEqual(format_duration(None), "—")
+        self.assertEqual(format_duration(True), "—")
         self.assertEqual(format_duration(0), "0分00秒")
         self.assertEqual(format_duration(75.9), "1分15秒")
 
     def test_delta(self) -> None:
         self.assertEqual(delta(5, 4.5), "+0.5")
         self.assertEqual(delta(5, None), "—")
+        self.assertEqual(delta(True, 1), "—")
 
 
 class RenderTests(unittest.TestCase):
@@ -46,7 +49,7 @@ class RenderTests(unittest.TestCase):
         self.assertIn("| 未记录到工程失效 | 0 |", report)
         self.assertNotIn("## 4. 计划与实际不一致", report)
 
-    def test_failures_and_mismatches_are_listed(self) -> None:
+    def test_failures_and_mismatches_are_listed_with_their_source(self) -> None:
         events = [
             envelope("question_asked", action="q-1", input={"question": "多久了？"}),
             envelope("catalog_search", action="c-1", status="failed", errorCode="RATE_LIMITED"),
@@ -64,8 +67,15 @@ class RenderTests(unittest.TestCase):
             "| case-1 | 2026-01-01T00:00:00.000Z | prescriptions_issued | frequency | 每日3次 | 每日2次 |", report
         )
         self.assertIn(
-            "| case-1 | 2026-01-01T00:00:00.000Z | E10 catalog_rate_limited | catalog_search | 推断 | RATE_LIMITED |",
+            "| case-1 | 2026-01-01T00:00:00.000Z | E10 catalog_rate_limited | catalog_search | 错误码 | RATE_LIMITED |",
             report,
+        )
+        self.assertIn("| E13 plan_state_mismatch | prescriptions_issued | 审计 |", report)
+
+    def test_a_tagged_failure_is_labelled_as_such(self) -> None:
+        events = [envelope("chart_read", action="c-1", failureId="E02"), *valid_case(snapshot=complete())]
+        self.assertIn(
+            "| E02 submit_state_unknown | chart_read | 显式标签 | tagged by harness |", render(summarize(events))
         )
 
     def test_exhausted_budget_shows_in_both_places(self) -> None:
@@ -89,6 +99,11 @@ class RenderTests(unittest.TestCase):
 
     def test_no_gaps_row(self) -> None:
         self.assertIn("| — | — | — | 0 | — | — |", render(summarize(valid_case(snapshot=complete()))))
+
+    def test_empty_trace_does_not_show_a_perfect_completeness(self) -> None:
+        report = render(summarize([]))
+        self.assertIn("| 字段完整率 | — |", report)
+        self.assertNotIn("100.00%", report)
 
     def test_baseline_columns(self) -> None:
         baseline = summarize([envelope("run_started", case_id=None)])

@@ -5,10 +5,12 @@ import unittest
 from pathlib import Path
 
 from clinic_eval.common import write_jsonl
-from clinic_eval.validate import validate, validate_file
+from clinic_eval.privacy import PROBLEM_KINDS
+from clinic_eval.validate import PRIVACY_MESSAGES, validate, validate_file
 from helpers import (
     EMAIL_LIKE,
     FULL_PAGE_LIKE,
+    LONE_SURROGATE,
     PERSONAL_PATH_LIKE,
     PHONE_LIKE,
     PRIVATE_KEY_LIKE,
@@ -27,8 +29,10 @@ from helpers import (
 class ValidateEnvelopeTests(unittest.TestCase):
     def test_valid_trace_passes_without_warnings(self) -> None:
         errors, warnings = validate(valid_trace())
-        self.assertEqual(errors, [])
-        self.assertEqual(warnings, [])
+        self.assertEqual((errors, warnings), ([], []))
+
+    def test_empty_trace_warns(self) -> None:
+        self.assertEqual(validate([]), ([], ["empty trace"]))
 
     def test_missing_required_fields(self) -> None:
         event = envelope("chart_read")
@@ -37,27 +41,55 @@ class ValidateEnvelopeTests(unittest.TestCase):
         self.assertTrue(any("missing fields ['errorCode']" in error for error in errors), errors)
 
     def test_duration_must_be_a_nonnegative_number(self) -> None:
-        for bad in (-1, True, "10", None):
+        for bad in (-1, True, "10", None, float("inf"), float("nan")):
             with self.subTest(duration=bad):
                 errors, _ = validate([envelope("chart_read", durationMs=bad)])
                 self.assertTrue(any("durationMs" in error for error in errors), errors)
 
-    def test_invalid_status(self) -> None:
-        errors, _ = validate([envelope("chart_read", status="done")])
-        self.assertTrue(any("invalid status 'done'" in error for error in errors))
+    def test_envelope_strings_must_be_non_empty_strings(self) -> None:
+        cases = {
+            "tool": ({"tool": ""}, "tool must be a non-empty string"),
+            "tool-list": ({"tool": ["chart_read"]}, "tool must be a non-empty string"),
+            "actionId": ({"actionId": ""}, "actionId must be a non-empty string"),
+            "actionId-null": ({"actionId": None}, "actionId must be a non-empty string"),
+            "runId": ({"runId": ""}, "runId must be null or a non-empty string"),
+            "caseId": ({"caseId": ""}, "caseId must be null or a non-empty string"),
+            "caseId-blank": ({"caseId": "  "}, "caseId must be null or a non-empty string"),
+            "caseId-number": ({"caseId": 1}, "caseId must be null or a non-empty string"),
+            "failureId": ({"failureId": ["E02"]}, "failureId must be a string"),
+        }
+        for name, (overrides, expected) in cases.items():
+            with self.subTest(field=name):
+                errors, _ = validate([envelope("chart_read") | overrides])
+                self.assertTrue(any(expected in error for error in errors), (expected, errors))
+
+    def test_malformed_enums_are_errors_not_crashes(self) -> None:
+        for status in ([], {}, 1, None):
+            with self.subTest(status=status):
+                errors, _ = validate([envelope("chart_read", status=status)])
+                self.assertTrue(any("invalid status" in error for error in errors), errors)
+
+    def test_null_run_id_is_allowed(self) -> None:
+        errors, _ = validate([envelope("chart_read", runId=None)])
+        self.assertEqual(errors, [])
 
     def test_duplicate_action_id(self) -> None:
         errors, _ = validate([envelope("chart_read"), envelope("chart_read")])
         self.assertTrue(any("duplicate actionId a-1" in error for error in errors))
 
-    def test_timestamp_needs_timezone(self) -> None:
+    def test_timestamps(self) -> None:
         errors, _ = validate([envelope("chart_read", ts="2026-01-01T00:00:00")])
-        self.assertTrue(any("timestamp must include timezone" in error for error in errors))
+        self.assertTrue(any("timestamp must include timezone" in error for error in errors), errors)
+        errors, _ = validate([envelope("chart_read", ts="not a date")])
+        self.assertTrue(any("invalid or missing ts" in error for error in errors), errors)
+        for good in ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.123456789Z", "2026-01-01T08:00:00+08:00"):
+            with self.subTest(ts=good):
+                self.assertEqual(validate([envelope("chart_read", ts=good)])[0], [])
 
     def test_timestamps_are_checked_whatever_the_run_id_looks_like(self) -> None:
         for run_id in ("run-test", None, 7):
             with self.subTest(run_id=run_id):
-                errors, _ = validate([envelope("chart_read", run_id=run_id, ts="2026-01-01T00:00:00")])
+                errors, _ = validate([envelope("chart_read", runId=run_id, ts="2026-01-01T00:00:00")])
                 self.assertTrue(any("timestamp must include timezone" in error for error in errors), errors)
 
     def test_timestamps_must_not_go_backwards(self) -> None:
@@ -100,6 +132,20 @@ class ValidateCaseStructureTests(unittest.TestCase):
         self.assertTrue(any("2 chart_snapshot events" in error for error in errors), errors)
         self.assertTrue(any("case events after case_submitted (chart_snapshot)" in error for error in errors))
 
+    def test_snapshot_must_succeed(self) -> None:
+        errors, _ = validate([envelope("chart_snapshot", status="failed", output=chart())])
+        self.assertTrue(any("chart_snapshot must have status success" in error for error in errors), errors)
+
+    def test_a_rejected_submission_is_not_a_submission(self) -> None:
+        question, snapshot, _ = valid_case()
+        rejected = envelope("case_submitted", action="a-3", status="failed", errorCode="REQUIRED_INFORMATION_MISSING")
+        more = envelope("question_asked", action="a-4", input={"question": "有过敏史吗？"})
+        second = envelope("chart_snapshot", action="a-5", output=chart())
+        accepted = envelope("case_submitted", action="a-6")
+        self.assertEqual(validate([question, rejected, more, second, accepted])[0], [])
+        errors, _ = validate([question, rejected])
+        self.assertEqual(errors, [])
+
     def test_unsubmitted_case_with_snapshot_is_allowed(self) -> None:
         errors, _ = validate(valid_case()[:2])
         self.assertEqual(errors, [])
@@ -112,6 +158,7 @@ class ValidateCaseStructureTests(unittest.TestCase):
 
     def test_declared_fields_of_every_write_tool_validate(self) -> None:
         question, _, submitted = valid_case()
+        row = {"medication": "med-alpha", "route": "口服", "dose": 2, "frequency": "每日2次", "days": 3}
         writes = [
             envelope(
                 "tests_ordered", action="w-1", input={"names": ["test-alpha"]}, output={"accepted": [], "rejected": []}
@@ -121,6 +168,15 @@ class ValidateCaseStructureTests(unittest.TestCase):
             ),
             envelope(
                 "diagnosis_saved", action="w-3", input={"items": [{"name": "dx-alpha"}]}, output={"diagnosis": []}
+            ),
+            envelope(
+                "prescriptions_issued", action="w-4", input={"rows": [row]}, output={"accepted": [], "rejected": []}
+            ),
+            envelope(
+                "treatments_issued",
+                action="w-5",
+                input={"items": [{"name": "proc-alpha"}]},
+                output={"accepted": [], "rejected": []},
             ),
         ]
         errors, _ = validate([question, *writes, envelope("chart_snapshot", action="s-1", output=chart()), submitted])
@@ -134,6 +190,7 @@ class ValidateCaseStructureTests(unittest.TestCase):
         joined = "\n".join(errors)
         self.assertIn("invalid chart_snapshot: missing fields ['allergy']", joined)
         self.assertIn("tests[0] is missing keys ['result', 'status']", joined)
+        self.assertNotIn("invalid status", joined)
 
     def test_snapshot_value_domains(self) -> None:
         snapshot = chart(
@@ -147,15 +204,37 @@ class ValidateCaseStructureTests(unittest.TestCase):
 
 
 class ValidatePrivacyTests(unittest.TestCase):
+    SAMPLES = {
+        "email": {"note": EMAIL_LIKE},
+        "phone": {"note": PHONE_LIKE},
+        "token": {"note": TOKEN_LIKE},
+        "personal_path": {"screenshot": PERSONAL_PATH_LIKE},
+        "identity": {"patientName": "某人"},
+        "raw_text": {"text": "raw page"},
+        "full_page": {"page": FULL_PAGE_LIKE},
+        "invalid_unicode": {"note": "bad " + LONE_SURROGATE},
+    }
+
     def assert_detected(self, event: dict, fragment: str) -> None:
         errors, _ = validate([event])
         self.assertTrue(any(fragment in error for error in errors), (fragment, errors))
+
+    def test_every_kind_has_a_sample_and_a_message(self) -> None:
+        self.assertEqual(set(PRIVACY_MESSAGES), set(PROBLEM_KINDS))
+        for kind, output in self.SAMPLES.items():
+            with self.subTest(kind=kind):
+                errors, _ = validate([envelope("chart_read", output=output)])
+                self.assertTrue(any(PRIVACY_MESSAGES[kind][0] in error for error in errors), (kind, errors))
 
     def test_contact_details_and_credentials(self) -> None:
         self.assert_detected(envelope("chart_read", output={"note": EMAIL_LIKE}), "email detected at output.note")
         self.assert_detected(envelope("chart_read", output={"note": PHONE_LIKE}), "phone detected at output.note")
         self.assert_detected(
             envelope("chart_read", output={"note": "Bearer " + "x" * 24}), "token/cookie detected at output.note"
+        )
+        self.assert_detected(
+            envelope("chart_read", output={"note": "Cookie: " + "session=" + "x" * 5}),
+            "token/cookie detected at output.note",
         )
         self.assert_detected(
             envelope("chart_read", output={"note": TOKEN_LIKE}), "token/cookie detected at output.note"
@@ -165,10 +244,17 @@ class ValidatePrivacyTests(unittest.TestCase):
             "token/cookie detected at output.rows[0].note",
         )
 
+    def test_an_ordinary_sentence_with_the_word_cookie_is_not_a_credential(self) -> None:
+        errors, _ = validate([envelope("chart_read", output={"note": "I ate a Cookie: two of them"})])
+        self.assertEqual(errors, [])
+
     def test_identity_fields(self) -> None:
         self.assert_detected(
             envelope("chart_read", output={"patientName": "某人"}),
             "direct identity field detected at output.patientName",
+        )
+        self.assert_detected(
+            envelope("chart_read", output={"patientName": None}), "direct identity field detected at output.patientName"
         )
         self.assert_detected(
             envelope("chart_read", output={"nested": {"realName": "某人"}}),
@@ -188,10 +274,34 @@ class ValidatePrivacyTests(unittest.TestCase):
             envelope("chart_read", output={"screenshot": UNC_PATH_LIKE}),
             "absolute personal path detected at output.screenshot",
         )
+        self.assert_detected(
+            envelope("chart_read", output={"note": "see /root/.ssh/id and /var/log/x"}),
+            "absolute personal path detected at output.note",
+        )
 
-    def test_run_relative_paths_are_fine(self) -> None:
-        errors, _ = validate([envelope("chart_read", output={"screenshot": "runs/demo/screenshots/a.png"})])
-        self.assertEqual(errors, [])
+    def test_urls_and_relative_paths_are_not_personal_paths(self) -> None:
+        for text in (
+            "https://var/log/x",
+            "http://etc/hosts",
+            "https://tmp/a.png",
+            "runs/var/data.json",
+            "runs/demo/screenshots/a.png",
+        ):
+            with self.subTest(text=text):
+                errors, _ = validate([envelope("chart_read", output={"note": text})])
+                self.assertEqual(errors, [])
+
+    def test_object_keys_are_checked_too(self) -> None:
+        event = envelope("chart_read", output={EMAIL_LIKE: "v", PERSONAL_PATH_LIKE: 1})
+        errors, _ = validate([event])
+        self.assertTrue(any("email detected at output." + EMAIL_LIKE in error for error in errors), errors)
+        self.assertTrue(any("absolute personal path detected" in error for error in errors), errors)
+
+    def test_unpaired_surrogate(self) -> None:
+        self.assert_detected(
+            envelope("chart_read", output={"note": "bad " + LONE_SURROGATE}),
+            "unpaired surrogate character at output.note",
+        )
 
     def test_raw_page_dumps(self) -> None:
         self.assert_detected(

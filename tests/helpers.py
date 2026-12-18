@@ -20,6 +20,7 @@ WINDOWS_PATH_LIKE = "C:" + "\\Users\\" + "someone\\out.png"
 UNC_PATH_LIKE = "\\\\" + "server\\share\\out.png"
 FULL_PAGE_LIKE = "<" + "!doctype html><html><body>x</body></html>"
 PRIVATE_KEY_LIKE = "-----BEGIN " + "PRIVATE KEY-----" + "\n" + "ZmFrZQ==" * 3 + "\n" + "-----END " + "PRIVATE KEY-----"
+LONE_SURROGATE = chr(0xD800)
 
 
 def ts(seconds: float = 0.0) -> str:
@@ -66,6 +67,10 @@ def treatment(**overrides: Any) -> dict[str, Any]:
     item: dict[str, Any] = {"name": "proc-alpha", "frequency": "单次", "total": 1}
     item.update(overrides)
     return item
+
+
+def test_item(name: str, status: str = "resulted", result: Any = "ok") -> dict[str, Any]:
+    return {"name": name, "status": status, "result": result}
 
 
 def chart(**overrides: Any) -> dict[str, Any]:
@@ -124,10 +129,46 @@ def issued(*rows: dict[str, Any], accepted: tuple[int, ...] | None = None) -> di
     )
 
 
+def tests_ordered(*names: str) -> dict[str, Any]:
+    return envelope(
+        "tests_ordered",
+        action="o-1",
+        input={"names": list(names)},
+        output={"accepted": [{"index": index, "name": name} for index, name in enumerate(names)], "rejected": []},
+    )
+
+
 def case_with(snapshot: dict[str, Any], *before: dict[str, Any]) -> list[dict[str, Any]]:
     """A submitted case with one question, then ``before``, then snapshot and submission."""
     question = envelope("question_asked", action="q-1", input={"question": "多久了？"})
     return [question, *before, *valid_case(snapshot=snapshot)[1:]]
+
+
+def consistent_case() -> list[dict[str, Any]]:
+    """A case in which every write matches the snapshot: it must raise no audit finding."""
+    rows = [prescription(), prescription(medication="med-beta")]
+    items = [treatment(), treatment(name="proc-beta", frequency="每日1次", total=3)]
+    return case_with(
+        complete(
+            prescriptions=rows,
+            treatments=items,
+            tests=[test_item("test-alpha"), test_item("test-beta", "pending", None)],
+            diagnosis=[{"name": "dx-alpha", "certainty": "confirmed"}],
+            instructions="多饮水",
+        ),
+        tests_ordered("test-alpha", "test-beta"),
+        issued(*rows),
+        envelope(
+            "treatments_issued",
+            action="t-1",
+            input={"items": items},
+            output={"accepted": [{"index": index, "item": item} for index, item in enumerate(items)], "rejected": []},
+        ),
+        envelope("diagnosis_saved", action="d-1", input={"items": [{"name": "dx-alpha"}]}, output={"diagnosis": []}),
+        envelope(
+            "instructions_saved", action="i-1", input={"instructions": "多饮水"}, output={"instructions": "多饮水"}
+        ),
+    )
 
 
 def run_cli(*arguments: str) -> tuple[int, str]:

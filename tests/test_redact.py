@@ -7,7 +7,18 @@ from pathlib import Path
 from clinic_eval.common import load_jsonl, write_jsonl
 from clinic_eval.redact import clean_event, redact_text
 from clinic_eval.validate import validate
-from helpers import EMAIL_LIKE, PERSONAL_PATH_LIKE, PHONE_LIKE, PRIVATE_KEY_LIKE, TOKEN_LIKE, envelope, run_cli
+from helpers import (
+    EMAIL_LIKE,
+    LONE_SURROGATE,
+    PERSONAL_PATH_LIKE,
+    PHONE_LIKE,
+    PRIVATE_KEY_LIKE,
+    TOKEN_LIKE,
+    envelope,
+    run_cli,
+)
+
+REPLACEMENT = "\ufffd"
 
 
 class RedactTests(unittest.TestCase):
@@ -27,7 +38,7 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(cleaned["input"], {"instructions": "多饮水"})
         self.assertEqual(cleaned["output"], {"instructions": "多饮水", "rows": [{"value": 1}]})
 
-    def test_common_contact_details_and_credentials_are_replaced(self) -> None:
+    def test_common_contact_details_and_credentials_are_masked(self) -> None:
         text = f"mail {EMAIL_LIKE} phone {PHONE_LIKE} token {TOKEN_LIKE} path {PERSONAL_PATH_LIKE}"
         cleaned = redact_text(text)
         for secret in (EMAIL_LIKE, PHONE_LIKE, TOKEN_LIKE, PERSONAL_PATH_LIKE):
@@ -39,6 +50,16 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(redact_text("key:\n" + PRIVATE_KEY_LIKE + "\nend"), "key:\n[TOKEN]\nend")
         self.assertEqual(redact_text(PRIVATE_KEY_LIKE.split("\n")[0] + "\n" + "ZmFrZQ=="), "[TOKEN]")
 
+    def test_object_keys_are_masked_too(self) -> None:
+        cleaned = clean_event(envelope("chart_read", output={EMAIL_LIKE: "v", PERSONAL_PATH_LIKE: 1}))
+        self.assertEqual(cleaned["output"], {"[EMAIL]": "v", "[PATH]": 1})
+
+    def test_keys_that_redact_alike_stay_apart(self) -> None:
+        event = envelope(
+            "chart_read", output={EMAIL_LIKE: "first", "other@" + "corp.example": "second", "[EMAIL]": "third"}
+        )
+        self.assertEqual(clean_event(event)["output"], {"[EMAIL]": "first", "[EMAIL]_": "second", "[EMAIL]__": "third"})
+
     def test_identity_keys_are_removed_recursively(self) -> None:
         event = envelope(
             "chart_read", patientName="某人", output={"demographic": "x", "nested": [{"realName": "y", "value": 1}]}
@@ -47,25 +68,36 @@ class RedactTests(unittest.TestCase):
         self.assertNotIn("patientName", cleaned)
         self.assertEqual(cleaned["output"], {"nested": [{"value": 1}]})
 
+    def test_an_empty_identity_field_is_still_an_identity_field(self) -> None:
+        event = envelope("chart_read", output={"patientName": None, "nested": {"realName": ""}})
+        self.assertTrue(validate([event])[0])
+        self.assertEqual(clean_event(event)["output"], {"nested": {}})
+
+    def test_unpaired_surrogates_are_replaced(self) -> None:
+        cleaned = clean_event(envelope("chart_read", output={"note": "bad " + LONE_SURROGATE, LONE_SURROGATE: "key"}))
+        self.assertEqual(cleaned["output"], {"note": "bad " + REPLACEMENT, REPLACEMENT: "key"})
+
     def test_question_and_reply_survive(self) -> None:
         event = envelope("question_asked", input={"question": "哪里不舒服？"}, output={"reply": "咳嗽"})
         self.assertEqual(clean_event(event), event)
 
 
 class ValidateRedactContractTests(unittest.TestCase):
-    """Whatever ``validate`` tells the user to redact, ``redact`` must be able to remove."""
+    """Whatever ``validate`` rejects, ``redact`` must be able to remove, with one exception."""
+
+    PROBLEMS = {
+        "email": envelope("chart_read", action="a-1", output={"note": EMAIL_LIKE}),
+        "phone": envelope("chart_read", action="a-2", output={"note": PHONE_LIKE}),
+        "token": envelope("chart_read", action="a-3", output={"note": TOKEN_LIKE}),
+        "private_key": envelope("chart_read", action="a-4", output={"note": PRIVATE_KEY_LIKE}),
+        "personal_path": envelope("chart_read", action="a-5", output={"screenshot": PERSONAL_PATH_LIKE}),
+        "identity": envelope("chart_read", action="a-6", output={"patientName": "某人"}),
+        "raw_text": envelope("chart_read", action="a-7", output={"text": "raw page"}),
+        "invalid_unicode": envelope("chart_read", action="a-8", output={"note": "bad " + LONE_SURROGATE}),
+    }
 
     def test_cleaned_event_passes_validation(self) -> None:
-        problems = {
-            "email": envelope("chart_read", action="a-1", output={"note": EMAIL_LIKE}),
-            "phone": envelope("chart_read", action="a-2", output={"note": PHONE_LIKE}),
-            "token": envelope("chart_read", action="a-3", output={"note": TOKEN_LIKE}),
-            "private_key": envelope("chart_read", action="a-4", output={"note": PRIVATE_KEY_LIKE}),
-            "personal_path": envelope("chart_read", action="a-5", output={"screenshot": PERSONAL_PATH_LIKE}),
-            "identity": envelope("chart_read", action="a-6", output={"patientName": "某人"}),
-            "raw_text": envelope("chart_read", action="a-7", output={"text": "raw page"}),
-        }
-        for kind, event in problems.items():
+        for kind, event in self.PROBLEMS.items():
             with self.subTest(kind=kind):
                 self.assertTrue(validate([event])[0])
                 self.assertEqual(validate([clean_event(event)])[0], [])
@@ -83,6 +115,14 @@ class RedactCliTests(unittest.TestCase):
             write_jsonl(source, [envelope("chart_read", output={"note": EMAIL_LIKE})])
             self.assertEqual(run_cli("redact", str(source), "--output", str(target))[0], 0)
             events = load_jsonl(target)
+        self.assertEqual(events[0]["output"]["note"], "[EMAIL]")
+
+    def test_in_place_redaction_is_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            write_jsonl(trace, [envelope("chart_read", output={"note": EMAIL_LIKE})])
+            self.assertEqual(run_cli("redact", str(trace), "--output", str(trace))[0], 0)
+            events = load_jsonl(trace)
         self.assertEqual(events[0]["output"]["note"], "[EMAIL]")
 
 

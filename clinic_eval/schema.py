@@ -69,10 +69,16 @@ LIST_ITEM_KEYS = {
     "treatments": ("name", "frequency", "total"),
 }
 
-# Item keys the clinic computes itself, so the agent's input never carries them.
-CLINIC_DERIVED_FIELDS = {"prescriptions": ("doseUnit", "quantity", "quantityUnit")}
+# Item keys the clinic fills in itself: the outcome of a test, the dispensed
+# form and amount of a drug. The agent's input never carries them.
+CLINIC_DERIVED_FIELDS = {
+    "tests": ("status", "result"),
+    "prescriptions": ("doseUnit", "quantity", "quantityUnit"),
+}
 
-TEST_STATUSES = ("resulted", "pending")
+RESULTED = "resulted"
+PENDING = "pending"
+TEST_STATUSES = (RESULTED, PENDING)
 CERTAINTY_VALUES = ("confirmed", "possible")
 
 
@@ -99,14 +105,44 @@ def event_type(event: dict[str, Any]) -> str:
     return str(event.get("type") or event.get("tool") or "unknown")
 
 
+def case_id(event: dict[str, Any]) -> str | None:
+    """The case an event belongs to; ``None`` for run-level events."""
+    value = event.get("caseId")
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def compared_fields(target: str) -> tuple[str, ...]:
     """Item keys the agent controls; keys the clinic derives are left out."""
     derived = CLINIC_DERIVED_FIELDS.get(target, ())
     return tuple(key for key in LIST_ITEM_KEYS.get(target, ()) if key not in derived)
 
 
+def snapshot_of(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The chart written by a successful ``chart_snapshot`` event, if there is one."""
+    output = event.get("output")
+    if (
+        event_type(event) == "chart_snapshot"
+        and event.get("status") == "success"
+        and isinstance(output, dict)
+        and output
+    ):
+        return output
+    return None
+
+
+def is_submission(event: dict[str, Any]) -> bool:
+    """True for a submission the clinic accepted.
+
+    A ``case_submitted`` event that failed records a rejected attempt, not a
+    submission; the agent may ask again and submit later.
+    """
+    return event_type(event) == "case_submitted" and event.get("status") == "success"
+
+
 def budget_exhausted(event: dict[str, Any]) -> bool:
-    """True when an event records that the case ran out of its time budget."""
+    """True when a snapshot or a submission records that the time budget ran out."""
+    if event_type(event) not in ("chart_snapshot", "case_submitted"):
+        return False
     output = event.get("output")
     return isinstance(output, dict) and output.get("timeBudgetExhausted") is True
 
@@ -152,5 +188,5 @@ def _invalid_enums(chart: dict[str, Any], field: str, key: str, allowed: tuple[s
     return [
         f"{field}[{position}] has invalid {key} {item.get(key)!r}"
         for position, item in enumerate(items)
-        if isinstance(item, dict) and item.get(key) not in allowed
+        if isinstance(item, dict) and key in item and item.get(key) not in allowed
     ]

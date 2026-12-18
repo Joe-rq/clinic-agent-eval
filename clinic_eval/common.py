@@ -1,52 +1,162 @@
-"""Small shared helpers: timestamps, JSON/JSONL IO and text writing."""
+"""Small shared helpers: timestamps, numbers, JSON/JSONL IO and text output."""
 
 from __future__ import annotations
 
 import json
+import math
+import os
+import re
+import shutil
+import sys
+import tempfile
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+# Nesting deeper than this is rejected when a trace is loaded, before any
+# recursive walker sees it.
+MAX_DEPTH = 64
+
+# RFC 3339, pinned. ``datetime.fromisoformat`` accepts more from Python 3.11
+# on, and whether a trace is valid must not depend on the interpreter.
+_TIMESTAMP = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?\Z")
+_THE_END = datetime.max.replace(tzinfo=timezone.utc)
+
 
 def try_parse_ts(value: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp (a trailing ``Z`` means UTC); ``None`` when invalid."""
-    if not isinstance(value, str) or not value:
+    """Parse an RFC 3339 timestamp such as ``2026-01-01T00:00:00.123Z``.
+
+    A timezone is required; fractional seconds beyond microseconds are cut.
+    Returns ``None`` for anything else.
+    """
+    if not isinstance(value, str):
         return None
+    match = _TIMESTAMP.fullmatch(value)
+    if match is None or match.group(8) is None:
+        return None
+    year, month, day, hour, minute, second, fraction, zone = match.groups()
+    microsecond = int(fraction.ljust(6, "0")[:6]) if fraction else 0
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        stamp = datetime(int(year), int(month), int(day), int(hour), int(minute), int(second), microsecond)
     except ValueError:
         return None
+    offset = timedelta(0)
+    if zone != "Z":
+        hours, minutes = int(zone[1:3]), int(zone[4:6])
+        if hours > 23 or minutes > 59:
+            return None
+        offset = timedelta(hours=hours, minutes=minutes) * (1 if zone[0] == "+" else -1)
+    return stamp.replace(tzinfo=timezone(offset))
+
+
+def is_naive_ts(value: Any) -> bool:
+    """True for a well-formed timestamp that merely lacks a timezone."""
+    if not isinstance(value, str):
+        return False
+    match = _TIMESTAMP.fullmatch(value)
+    return match is not None and match.group(8) is None
+
+
+def in_time_order(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort records by their ``ts``, keeping the original order of ties.
+
+    Records whose ``ts`` cannot be parsed go last.
+    """
+
+    def key(item: tuple[int, dict[str, Any]]) -> tuple[datetime, int]:
+        return (try_parse_ts(item[1].get("ts")) or _THE_END, item[0])
+
+    return [item for _, item in sorted(enumerate(items), key=key)]
+
+
+def is_number(value: Any) -> bool:
+    """True for a finite int or float; booleans do not count."""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
 def is_nonnegative_number(value: Any) -> bool:
-    """True for an int or float that is not negative; booleans do not count."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and value >= 0
+    return is_number(value) and value >= 0
+
+
+def emit_json(data: Any, stream: Any = None, indent: int | None = None) -> None:
+    """Print JSON that is valid UTF-8 even when the data holds odd characters."""
+    text = json.dumps(data, ensure_ascii=False, indent=indent, default=str)
+    print(text.encode("utf-8", "backslashreplace").decode("utf-8"), file=stream or sys.stdout)
 
 
 def write_text(path: Path | str, text: str) -> Path:
-    """Write UTF-8 text, creating parent directories."""
+    """Write UTF-8 text atomically.
+
+    The content is encoded first and written to a temporary file next to the
+    target; the target is replaced only once the new content is complete, so
+    a failure never truncates a file that already exists. Lone surrogates,
+    which cannot be encoded, are written as escape sequences.
+    """
     target = Path(path)
+    data = text.encode("utf-8", errors="backslashreplace")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
+    handle = tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            handle.write(data)
+        # NamedTemporaryFile creates 0600; keep the permissions a normal write would have.
+        if target.exists():
+            shutil.copymode(target, temporary)
+        else:
+            temporary.chmod(0o644)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return target
 
 
+def ensure_distinct_output(output: Path | str, source: Path | str) -> None:
+    """Refuse an ``--output`` that is the input file: it would overwrite it."""
+    if os.path.abspath(output) == os.path.abspath(source):
+        raise ValueError(f"--output must differ from the input file ({source})")
+
+
 def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
-    """Load a JSONL file as a list of objects, rejecting malformed lines."""
+    """Load a JSONL file as a list of objects.
+
+    Malformed JSON, the non-standard constants ``NaN`` / ``Infinity`` and
+    nesting deeper than ``MAX_DEPTH`` all raise ``ValueError`` naming the line.
+    """
     events: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8") as handle:
+    with Path(path).open("r", encoding="utf-8-sig") as handle:
         for line_no, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"line {line_no}: invalid JSON: {exc}") from exc
+                event = json.loads(line, parse_constant=_reject_constant)
+            except (ValueError, RecursionError) as error:
+                raise ValueError(f"line {line_no}: invalid JSON: {error}") from error
             if not isinstance(event, dict):
                 raise ValueError(f"line {line_no}: event must be an object")
+            if _depth(event) > MAX_DEPTH:
+                raise ValueError(f"line {line_no}: nesting deeper than {MAX_DEPTH} levels")
             events.append(event)
     return events
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _depth(value: Any) -> int:
+    """Number of nested container levels under ``value`` (iterative)."""
+    deepest = 0
+    stack = [(value, 0)]
+    while stack:
+        item, level = stack.pop()
+        if not isinstance(item, (dict, list)):
+            continue
+        deepest = max(deepest, level + 1)
+        stack.extend((child, level + 1) for child in (item.values() if isinstance(item, dict) else item))
+    return deepest
 
 
 def write_jsonl(path: Path | str, events: Iterable[dict[str, Any]]) -> int:
@@ -57,7 +167,7 @@ def write_jsonl(path: Path | str, events: Iterable[dict[str, Any]]) -> int:
 
 
 def load_json(path: Path | str) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def dump_json(path: Path | str, data: Any) -> Path:

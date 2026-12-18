@@ -9,15 +9,27 @@
 ## 现在可以运行
 
 ```bash
-uv run python -m clinic_eval validate  <trace.jsonl>            # 校验 trace
-uv run python -m clinic_eval analyze   <trace.jsonl>            # 逐病例摘要
-uv run python -m clinic_eval report    <summary.json> --output report.md
+uv run python -m clinic_eval validate  <trace.jsonl>                                # 校验 trace
+uv run python -m clinic_eval analyze   <trace.jsonl> [--metadata run.json]          # 逐病例摘要，写到 <trace>.summary.json
+uv run python -m clinic_eval report    <summary.json> --output report.md [--baseline <baseline.json>]
 uv run python -m clinic_eval redact    <trace.jsonl> --output redacted.jsonl
 uv run python -m clinic_eval leak-scan . [--denylist <file>] [--exclude <dir>] [--history]
 uv run python -m unittest discover -s tests -v                  # 单测
 ```
 
-需要 Python 3.10+ 与 [uv](https://docs.astral.sh/uv/)，没有第三方运行依赖。
+需要 Python 3.10+ 与 [uv](https://docs.astral.sh/uv/)，没有第三方运行依赖，也不联网。
+
+退出码分三种：`0` 正常；`1` 命令跑完了，但有东西要报告（校验有错、扫描有命中）；`2` 工具自己没跑起来（输入读不了、参数不对）。读不了的输入不会被算成「没问题」。
+
+## 发布前自检
+
+`leak-scan` 用内置规则（邮箱、手机号、令牌、私钥头、个人家目录路径）加一份外部禁用词表扫描目录树；`--history` 再把每个提交的信息与 diff 扫一遍，包括后来删掉的文件和行。命中会给出提交、文件与行号。
+
+只有每个文件都被当作文本读过，结果才算 clean。二进制文件、非 UTF-8 编码、超过 2 MB、读不了、嵌套的仓库、历史里的二进制 diff，都列在 `notScanned` 里并让结果变脏：图片或 PDF 里有没有东西，工具读不了，要人来看。摘录里的命中内容一律打码，输出可以贴进 CI 日志。
+
+禁用词表一行一条：`#` 开头是注释，`re:` 开头是正则，其余是不分大小写的字面量。它写的就是不能公开的词，所以要放在要发布的目录之外。
+
+不在扫描范围内：`.git` 目录本身（交给 `--history`）、依赖与缓存目录（`.venv`、`node_modules`、`build`、`dist` 等）、提交的作者与提交者身份。
 
 ## 文档
 

@@ -14,7 +14,7 @@
 
 对每个事件依次看三样，命中即止：
 
-1. **显式标签**：事件带 `failureId`（如 `"E02"`）。harness 最清楚自己出了什么事，它说的算。
+1. **显式标签**：事件带映射表内的 `failureId`（如 `"E02"`）。harness 最清楚自己出了什么事，它说的算。表外的值不算标签，`validate` 只给警告。
 2. **错误码**：`errorCode` 在映射表里。
 3. **内容提示**：只在事件失败时、只在错误文本里找关键词。
 
@@ -32,9 +32,14 @@
 | E06 | `score_pending` | `SCORE_PENDING` | score、评分 |
 | E07 | `action_timeout` | `ACTION_TIMEOUT` | 其他超时 |
 | E08 | `catalog_alias_missing` | `CATALOG_ALIAS_MISSING`、`CATALOG_NOT_FOUND` | catalog、search、no result、not found、目录、搜索、未找到 |
+| E09 | `trace_incomplete` | `TRACE_INCOMPLETE` | — |
 | E10 | `catalog_rate_limited` | `RATE_LIMITED` | rate limit、too many requests、请求过于频繁、限流 |
+| E11 | `patient_reply_timeout` | `PATIENT_REPLY_TIMEOUT` | 超时且工具是 `question_asked` |
+| E12 | `required_information_missing` | `REQUIRED_INFORMATION_MISSING` | — |
+| E13 | `plan_state_mismatch` | `PLAN_STATE_MISMATCH` | — |
+| E14 | `time_budget_exhausted` | `TIME_BUDGET_EXHAUSTED` | — |
 
-E09、E11、E12、E13、E14 没有内容提示：E11 只靠错误码或超时判定，其余四个是审计型，见下文。
+E09、E12、E13、E14 没有内容提示。它们各有自己的错误码，harness 可以在事件上直接标，不标则由 `analyze` 审计（见下文）。
 
 ### 内容提示的边界
 
@@ -52,20 +57,23 @@ E09、E11、E12、E13、E14 没有内容提示：E11 只靠错误码或超时判
 
 ## 审计型失效
 
-有四个不靠单个事件，而是由 `analyze` 在整条 trace 上推断：
+有四个码不只靠单个事件，还由 `analyze` 在整条 trace 上审计：
 
 | 码 | 何时记下 |
 |---|---|
-| E09 `trace_incomplete` | 病例被提交，却没有 `chart_snapshot` |
+| E09 `trace_incomplete` | 病例被提交，却没有成功的 `chart_snapshot` |
 | E12 `required_information_missing` | 已提交的终态里缺必问信息：没问诊、`allergy` / `chiefComplaint` / `history` 为空 |
-| E13 `plan_state_mismatch` | agent 每次写入的意图与快照里归档的值不一致 |
+| E13 `plan_state_mismatch` | agent 写入的意图与快照里归档的值不一致 |
 | E14 `time_budget_exhausted` | 病例提交时时间预算已耗尽 |
 
-- **E12 只审已提交的病例**。未提交的病例可能只是跑到一半，不做这项审计。
-- **E13 只比被诊所接受的行**，被拒绝的行没有进病历，不算不一致。比对的是 agent 能控制的字段，诊所自己推导的（处方的剂量单位、数量、数量单位）不比。诊断和嘱托是整体替换，以最后一次成功写入为准。
-- **E14 每个病例最多记一次**，即使既有动作带着 `TIME_BUDGET_EXHAUSTED` 失败、病例又被预算耗尽提交。
+- **每个审计码在一个病例里最多记一次**，事件已经报过的码不再记。同一条 trace 里既有事件标了 E13、审计又发现不一致时，不一致照列，计数不翻倍。E13 的不一致有几条就列几条（`planStateMismatches`），合起来算一次。
+- **E12 与 E14 只审已提交的病例**。未提交的病例可能只是跑到一半，不做这两项审计。
+- **E14 只认快照与提交事件上的 `timeBudgetExhausted: true`**。别的工具带上这个标志不算。
+- **E13 只比被诊所接受的行**，被拒绝的行没有进病历，不算不一致。行按诊所接收的顺序对齐，快照里缺的行记为 `archived / absent`。
+- **E13 只比 agent 实际提供的字段**。诊所自己推导的字段不比：检查的 `status` 与 `result`，处方的 `doseUnit`、`quantity`、`quantityUnit`。
+- **诊断与嘱托是整体替换**，以最后一次没有失败的写入为准：诊断比名称列表，嘱托比最后一次非空写入的文本。
 
-审计记录里的「事件」是证据所在的那个工具：E09 和 E14 是 `case_submitted`，E12 是 `chart_snapshot`，E13 是不一致的那次写入。
+审计记录里的「事件」是证据所在的那个工具：E09 和 E14 是 `case_submitted`，E12 是 `chart_snapshot`，E13 是第一条不一致的那次写入。
 
 ## 临床轴：五族
 
@@ -80,3 +88,12 @@ E09、E11、E12、E13、E14 没有内容提示：E11 只靠错误码或超时判
 | `competence` 能力 | 临床工作本身不达标 | 剂量明显不对；该做的评估没做 |
 
 临床轴的输出是「哪一族出了问题、是不是 critical」，工程轴的输出是「哪个工具环节出了问题」。rubric 评分器在后续 PR 到位，届时报告里会有这一轴的结果。
+
+## 怎么读计数
+
+`failureCounts` 里的一个数，含义随来源不同：
+
+- 事件级（标签、错误码、内容提示）：**出了多少次这样的事件**。一次运行里限流十次，就是 10。
+- 审计级：**有多少个病例中了这一条**。一个病例里有五处计划不一致，E13 也只记 1，五处明细在 `planStateMismatches` 和报告的第 4 节。
+
+两轴不要相加。工程失效计数高不等于临床差，反过来也一样。

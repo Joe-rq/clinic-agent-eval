@@ -3,7 +3,20 @@ from __future__ import annotations
 import unittest
 
 from clinic_eval.analyze import plan_state_mismatches, summarize
-from helpers import case_with, chart, complete, envelope, issued, prescription, treatment, ts, valid_case
+from helpers import (
+    case_with,
+    chart,
+    complete,
+    consistent_case,
+    envelope,
+    issued,
+    prescription,
+    test_item,
+    tests_ordered,
+    treatment,
+    ts,
+    valid_case,
+)
 
 
 def codes(events: list[dict]) -> list[str]:
@@ -16,13 +29,14 @@ def instructions(text: str) -> dict:
     )
 
 
+def rejected(code: str, action: str) -> dict:
+    return envelope("tests_ordered", action=action, status="failed", errorCode=code)
+
+
 class SummarizeTests(unittest.TestCase):
     def test_case_state_comes_from_the_snapshot(self) -> None:
         snapshot = complete(
-            tests=[
-                {"name": "test-alpha", "status": "resulted", "result": "ok"},
-                {"name": "test-beta", "status": "pending", "result": None},
-            ],
+            tests=[test_item("test-alpha"), test_item("test-beta", "pending", None)],
             diagnosis=[{"name": "dx-alpha", "certainty": "confirmed"}],
             instructions="多饮水",
         )
@@ -30,14 +44,12 @@ class SummarizeTests(unittest.TestCase):
         case = summary["cases"]["case-1"]
         self.assertTrue(case["hasSnapshot"])
         self.assertTrue(case["submitted"])
-        self.assertEqual(case["testsOrdered"], 2)
-        self.assertEqual(case["testsResulted"], 1)
+        self.assertEqual((case["testsOrdered"], case["testsResulted"]), (2, 1))
         self.assertEqual(case["diagnosis"], ["dx-alpha"])
         self.assertEqual(case["prescriptionCount"], 0)
         self.assertEqual(case["instructionsLength"], 3)
         self.assertEqual(case["finalState"], snapshot)
-        self.assertEqual(case["failures"], [])
-        self.assertEqual(summary["failureCounts"], {})
+        self.assertEqual((case["failures"], summary["failureCounts"]), ([], {}))
 
     def test_run_level_events_are_not_cases(self) -> None:
         summary = summarize([envelope("run_started", case_id=None), *valid_case(snapshot=complete())])
@@ -64,6 +76,16 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(summary["metadata"], {"agent": "scripted", "mode": "tools"})
         self.assertEqual(summary["failureCounts"], {})
 
+    def test_empty_trace_does_not_look_perfect(self) -> None:
+        summary = summarize([])
+        self.assertEqual(
+            summary["schemaCompleteness"], {"completeEvents": 0, "completeness": None, "zeroDurationRate": None}
+        )
+        self.assertEqual((summary["caseCount"], summary["cases"]), (0, {}))
+
+    def test_metadata_that_is_not_an_object_is_ignored(self) -> None:
+        self.assertEqual(summarize([], metadata=[1, 2])["metadata"], {})
+
     def test_cases_keep_first_appearance_order(self) -> None:
         events = [*valid_case("b"), *valid_case("a", snapshot=complete())]
         for index, event in enumerate(events):
@@ -72,6 +94,13 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(list(summary["cases"]), ["case-2", "case-1"])
         self.assertEqual(summary["caseCount"], 2)
 
+    def test_only_string_case_ids_are_cases(self) -> None:
+        events = [
+            envelope("chart_read", action=f"x-{index}", case_id=case_id)
+            for index, case_id in enumerate((1, "", "  ", None))
+        ]
+        self.assertEqual(summarize(events)["caseCount"], 0)
+
     def test_questions_are_collected(self) -> None:
         events = [
             envelope("question_asked", action="q-1", input={"question": "多久了？"}),
@@ -79,9 +108,17 @@ class SummarizeTests(unittest.TestCase):
             *valid_case(snapshot=complete())[1:],
         ]
         case = summarize(events)["cases"]["case-1"]
-        self.assertEqual(case["questionCount"], 2)
-        self.assertEqual(case["eventCount"], 4)
-        self.assertEqual([question["text"] for question in case["questions"]], ["多久了？", "有过敏吗？"])
+        self.assertEqual((case["questionCount"], case["eventCount"]), (2, 4))
+        self.assertEqual([question["question"] for question in case["questions"]], ["多久了？", "有过敏吗？"])
+
+    def test_long_text_is_clipped_in_the_summary(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", input={"question": "长" * 5000}),
+            *valid_case(snapshot=complete())[1:],
+        ]
+        question = summarize(events)["cases"]["case-1"]["questions"][0]["question"]
+        self.assertEqual(len(question), 201)
+        self.assertTrue(question.endswith("…"))
 
     def test_gaps_of_sixty_seconds_and_more(self) -> None:
         events = [
@@ -94,10 +131,20 @@ class SummarizeTests(unittest.TestCase):
         case = summarize(events)["cases"]["case-1"]
         self.assertEqual(len(case["gapsGe60s"]), 1)
         gap = case["gapsGe60s"][0]
-        self.assertEqual(gap["seconds"], 91.0)
-        self.assertEqual((gap["fromTool"], gap["toTool"]), ("tests_ordered", "results_read"))
+        self.assertEqual((gap["seconds"], gap["fromTool"], gap["toTool"]), (91.0, "tests_ordered", "results_read"))
         self.assertEqual(case["spanSeconds"], 161.0)
         self.assertEqual((case["firstTs"][:19], case["lastTs"][:19]), ("2026-01-01T00:00:00", "2026-01-01T00:02:41"))
+
+    def test_mixed_naive_and_aware_timestamps_do_not_crash(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", ts="2026-01-01T08:00:00+08:00"),
+            envelope("tests_ordered", action="o-1", ts="2026-01-01T00:00:01"),
+            envelope("chart_snapshot", action="s-1", ts="2026-01-01T00:00:02Z", output=complete()),
+            envelope("case_submitted", action="p-1", ts="2026-01-01T00:00:03Z"),
+        ]
+        case = summarize(events)["cases"]["case-1"]
+        self.assertEqual(case["spanSeconds"], 3.0)
+        self.assertEqual(case["eventCount"], 4)
 
 
 class AuditTests(unittest.TestCase):
@@ -106,18 +153,33 @@ class AuditTests(unittest.TestCase):
         summary = summarize(events)
         case = summary["cases"]["case-1"]
         self.assertEqual(codes(events), ["E09"])
-        self.assertEqual((case["failures"][0]["tool"], case["failures"][0]["inferred"]), ("case_submitted", True))
+        self.assertEqual((case["failures"][0]["tool"], case["failures"][0]["source"]), ("case_submitted", "audit"))
         self.assertEqual(summary["failureCounts"], {"E09": 1})
         self.assertFalse(case["hasSnapshot"])
+
+    def test_a_snapshot_without_a_chart_is_not_a_snapshot(self) -> None:
+        for output in (None, {}, [], "chart"):
+            with self.subTest(output=output):
+                events = valid_case()
+                events[1]["output"] = output
+                case = summarize(events)["cases"]["case-1"]
+                self.assertFalse(case["hasSnapshot"])
+                self.assertIn("E09", codes(events))
+
+    def test_a_rejected_submission_is_not_a_submission(self) -> None:
+        events = valid_case(snapshot=complete())
+        events[-1].update(status="failed", errorCode="SUBMIT_STATE_UNKNOWN")
+        case = summarize(events)["cases"]["case-1"]
+        self.assertFalse(case["submitted"])
+        self.assertTrue(case["hasSnapshot"])
+        self.assertEqual(codes(events), ["E02"])
 
     def test_missing_required_information_is_e12(self) -> None:
         events = [envelope("chart_snapshot", action="s-1", output=chart()), envelope("case_submitted", action="p-1")]
         case = summarize(events)["cases"]["case-1"]
         self.assertEqual(codes(events), ["E12"])
-        self.assertEqual(
-            (case["failures"][0]["tool"], case["failures"][0]["reason"]),
-            ("chart_snapshot", "no interview questions; allergy empty; chiefComplaint empty; history empty"),
-        )
+        reason = "no interview questions; allergy empty; chiefComplaint empty; history empty"
+        self.assertEqual((case["failures"][0]["tool"], case["failures"][0]["reason"]), ("chart_snapshot", reason))
 
     def test_unsubmitted_incomplete_case_is_not_audited(self) -> None:
         self.assertEqual(codes([envelope("chart_snapshot", action="s-1", output=chart())]), [])
@@ -130,8 +192,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(case["remainingSecondsAtSubmit"], 0)
         self.assertEqual(codes(events), ["E14"])
         self.assertEqual(case["failures"][0]["tool"], "case_submitted")
-
-        events.insert(1, envelope("tests_ordered", action="o-1", status="failed", errorCode="TIME_BUDGET_EXHAUSTED"))
+        events.insert(1, rejected("TIME_BUDGET_EXHAUSTED", "o-1"))
         self.assertEqual(codes(events), ["E14"])
 
     def test_unsubmitted_case_with_exhausted_budget_is_not_audited(self) -> None:
@@ -143,8 +204,70 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(case["timeBudgetExhausted"])
         self.assertEqual(case["failures"], [])
 
+    def test_the_budget_flag_is_only_read_from_a_snapshot_or_a_submission(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", output={"timeBudgetExhausted": True}),
+            *valid_case(snapshot=complete())[1:],
+        ]
+        self.assertFalse(summarize(events)["cases"]["case-1"]["timeBudgetExhausted"])
+
+    def test_an_audit_never_repeats_what_an_event_already_reported(self) -> None:
+        question, _, submitted = valid_case(snapshot=complete())
+        no_snapshot = [question, rejected("TRACE_INCOMPLETE", "r-1"), submitted]
+        self.assertEqual(summarize(no_snapshot)["failureCounts"], {"E09": 1})
+
+        incomplete = [
+            rejected("REQUIRED_INFORMATION_MISSING", "r-1"),
+            envelope("chart_snapshot", action="s-1", output=chart()),
+            submitted,
+        ]
+        self.assertEqual(summarize(incomplete)["failureCounts"], {"E12": 1})
+
+        drifted = [
+            envelope("chart_read", action="r-1", failureId="E13"),
+            *case_with(
+                complete(prescriptions=[prescription(frequency="每日2次")]), issued(prescription(frequency="每日3次"))
+            ),
+        ]
+        summary = summarize(drifted)
+        self.assertEqual(summary["failureCounts"], {"E13": 1})
+        self.assertEqual(len(summary["cases"]["case-1"]["planStateMismatches"]), 1)
+
+    def test_several_mismatches_are_all_listed_but_count_once_per_case(self) -> None:
+        rows = [prescription(frequency="每日2次"), prescription(frequency="每日2次")]
+        events = case_with(
+            complete(prescriptions=rows), issued(prescription(frequency="每日3次"), prescription(frequency="每日4次"))
+        )
+        case = summarize(events)["cases"]["case-1"]
+        self.assertEqual([mismatch["expected"] for mismatch in case["planStateMismatches"]], ["每日3次", "每日4次"])
+        self.assertEqual(summarize(events)["failureCounts"], {"E13": 1})
+        self.assertTrue(case["failures"][0]["reason"].startswith("2 mismatches; first: frequency (row 0):"))
+
 
 class PlanStateMismatchTests(unittest.TestCase):
+    def test_a_consistent_case_has_no_mismatch(self) -> None:
+        summary = summarize(consistent_case())
+        self.assertEqual(summary["failureCounts"], {})
+        self.assertEqual(summary["cases"]["case-1"]["planStateMismatches"], [])
+        self.assertEqual(summary["cases"]["case-1"]["failures"], [])
+
+    def test_a_matching_order_produces_no_mismatch(self) -> None:
+        event = tests_ordered("test-alpha")
+        archived = chart(
+            tests=[test_item("test-alpha", "resulted", "WBC 6.1"), test_item("test-beta", "pending", None)]
+        )
+        self.assertEqual(plan_state_mismatches([event, tests_ordered("test-beta")], archived), [])
+
+    def test_clinic_derived_fields_are_not_compared(self) -> None:
+        row = prescription()
+        archived = prescription(quantity=99, quantityUnit="箱", doseUnit="粒")
+        self.assertEqual(plan_state_mismatches([issued(row)], complete(prescriptions=[archived])), [])
+
+    def test_only_the_fields_the_agent_supplied_are_compared(self) -> None:
+        planned = prescription(days=None)
+        del planned["days"]
+        self.assertEqual(plan_state_mismatches([issued(planned)], complete(prescriptions=[prescription(days=30)])), [])
+
     def test_archived_row_drift_is_e13(self) -> None:
         events = case_with(
             complete(prescriptions=[prescription(frequency="每日2次")]), issued(prescription(frequency="每日3次"))
@@ -157,11 +280,6 @@ class PlanStateMismatchTests(unittest.TestCase):
             ("prescriptions_issued", "frequency", "每日3次", "每日2次", 0),
         )
         self.assertIn("frequency (row 0): planned '每日3次', archived '每日2次'", case["failures"][0]["reason"])
-
-    def test_clinic_derived_fields_are_not_compared(self) -> None:
-        row = prescription()
-        archived = prescription(quantity=99, quantityUnit="箱", doseUnit="粒")
-        self.assertEqual(plan_state_mismatches([issued(row)], complete(prescriptions=[archived])), [])
 
     def test_numeric_equivalence_is_not_a_mismatch(self) -> None:
         events = case_with(complete(prescriptions=[prescription(dose=2)]), issued(prescription(dose="2")))
@@ -205,8 +323,7 @@ class PlanStateMismatchTests(unittest.TestCase):
     def test_missing_archived_row(self) -> None:
         mismatch = plan_state_mismatches([issued(prescription())], complete(prescriptions=[]))[0]
         self.assertEqual(
-            (mismatch["field"], mismatch["expected"], mismatch["actual"]),
-            ("prescriptions", "an archived row", "missing"),
+            (mismatch["field"], mismatch["expected"], mismatch["actual"]), ("prescriptions[0]", "archived", "absent")
         )
 
     def test_last_write_wins_for_replacing_tools(self) -> None:
@@ -240,23 +357,32 @@ class PlanStateMismatchTests(unittest.TestCase):
             plan_state_mismatches([event], chart(treatments=[treatment(frequency="单次")]))[0]["field"], "frequency"
         )
 
-        event = envelope(
-            "tests_ordered",
-            action="o-1",
-            input={"names": ["test-alpha"]},
-            output={"accepted": [{"index": 0, "name": "test-alpha"}], "rejected": []},
-        )
-        snapshot = chart(tests=[{"name": "test-beta", "status": "resulted", "result": "ok"}])
+        event = tests_ordered("test-alpha")
+        snapshot = chart(tests=[test_item("test-beta")])
         mismatch = plan_state_mismatches([event], snapshot)[0]
         self.assertEqual(
             (mismatch["field"], mismatch["expected"], mismatch["actual"]), ("name", "test-alpha", "test-beta")
         )
         mismatch = plan_state_mismatches([event], chart(tests=[]))[0]
-        self.assertEqual((mismatch["field"], mismatch["actual"]), ("tests", "missing"))
+        self.assertEqual(
+            (mismatch["field"], mismatch["expected"], mismatch["actual"]), ("tests[0]", "archived", "absent")
+        )
 
     def test_malformed_snapshot_values_do_not_crash(self) -> None:
         snapshot = chart(prescriptions="not-a-list", diagnosis=None)
         self.assertEqual(len(plan_state_mismatches([issued(prescription())], snapshot)), 1)
+
+    def test_huge_numbers_do_not_crash(self) -> None:
+        mismatch = plan_state_mismatches(
+            [issued(prescription(dose=10**400))], complete(prescriptions=[prescription(dose=1)])
+        )[0]
+        self.assertEqual(mismatch["field"], "dose")
+
+    def test_long_values_are_clipped(self) -> None:
+        mismatch = plan_state_mismatches(
+            [issued(prescription(frequency="频" * 5000))], complete(prescriptions=[prescription()])
+        )[0]
+        self.assertEqual(len(mismatch["expected"]), 201)
 
 
 class FailureEventTests(unittest.TestCase):
@@ -267,14 +393,16 @@ class FailureEventTests(unittest.TestCase):
         ]
         summary = summarize(events)
         failure = summary["cases"]["case-1"]["failures"][0]
-        self.assertEqual((failure["failureId"], failure["inferred"], failure["reason"]), ("E10", True, "RATE_LIMITED"))
+        self.assertEqual(
+            (failure["failureId"], failure["source"], failure["reason"]), ("E10", "error_code", "RATE_LIMITED")
+        )
         self.assertEqual(summary["failureCounts"], {"E10": 1})
 
-    def test_tagged_failure_is_not_marked_inferred(self) -> None:
+    def test_tagged_failure(self) -> None:
         events = [envelope("chart_read", action="c-1", failureId="E02"), *valid_case(snapshot=complete())]
         failure = summarize(events)["cases"]["case-1"]["failures"][0]
         self.assertEqual(
-            (failure["failureId"], failure["inferred"], failure["reason"]), ("E02", False, "tagged by harness")
+            (failure["failureId"], failure["source"], failure["reason"]), ("E02", "tagged", "tagged by harness")
         )
 
     def test_unknown_tag_does_not_pretend_to_be_a_tag(self) -> None:
@@ -283,13 +411,24 @@ class FailureEventTests(unittest.TestCase):
             *valid_case(snapshot=complete()),
         ]
         failure = summarize(events)["cases"]["case-1"]["failures"][0]
-        self.assertEqual((failure["failureId"], failure["inferred"], failure["reason"]), ("E10", True, "RATE_LIMITED"))
+        self.assertEqual((failure["failureId"], failure["source"]), ("E10", "error_code"))
 
     def test_content_classification_names_the_keyword(self) -> None:
         event = envelope("custom_tool", action="c-1", status="failed", output={"error": "Stale ref, element detached"})
-        events = [event, *valid_case(snapshot=complete())]
-        failure = summarize(events)["cases"]["case-1"]["failures"][0]
-        self.assertEqual((failure["failureId"], failure["reason"]), ("E01", "matched 'stale' in output.error"))
+        failure = summarize([event, *valid_case(snapshot=complete())])["cases"]["case-1"]["failures"][0]
+        self.assertEqual(
+            (failure["failureId"], failure["source"], failure["reason"]),
+            ("E01", "content", "matched 'stale' in output.error"),
+        )
+
+    def test_failures_are_listed_in_time_order(self) -> None:
+        later = envelope(
+            "catalog_search", action="c-1", status="failed", errorCode="RATE_LIMITED", ts="2026-01-01T00:00:00.500Z"
+        )
+        earlier = envelope("catalog_search", action="c-2", status="failed", errorCode="CATALOG_NOT_FOUND")
+        summary = summarize([later, earlier, *valid_case(snapshot=complete())])
+        self.assertEqual(codes([later, earlier, *valid_case(snapshot=complete())]), ["E08", "E10"])
+        self.assertEqual(summary["failureCounts"], {"E08": 1, "E10": 1})
 
 
 if __name__ == "__main__":

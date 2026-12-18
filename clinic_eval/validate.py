@@ -1,25 +1,32 @@
 """Validate a trace against schema v1.
 
 Three groups of checks run over every event: envelope integrity (required
-fields, status, timestamps, unique action ids), privacy (see ``privacy``) and
-case structure (a case may only be submitted after its ``chart_snapshot`` was
-written).
+fields and their types, status, timestamps, unique action ids), privacy (see
+``privacy``) and case structure (a case may only be submitted after its
+``chart_snapshot`` was written).
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 from collections import defaultdict
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import PROG
-from .common import is_nonnegative_number, load_jsonl, try_parse_ts
+from .common import emit_json, is_naive_ts, is_nonnegative_number, load_jsonl, try_parse_ts
 from .failures import HARNESS_FAILURES
 from .privacy import privacy_problems
-from .schema import CASE_TOOLS, KNOWN_TOOLS, REQUIRED_EVENT_KEYS, RUN_TOOLS, VALID_STATUS, event_type, validate_chart
+from .schema import (
+    CASE_TOOLS,
+    KNOWN_TOOLS,
+    REQUIRED_EVENT_KEYS,
+    RUN_TOOLS,
+    VALID_STATUS,
+    event_type,
+    is_submission,
+    validate_chart,
+)
 
 # kind -> (what was found, what to do about it)
 PRIVACY_MESSAGES = {
@@ -29,6 +36,7 @@ PRIVACY_MESSAGES = {
     "personal_path": ("absolute personal path detected", "run the redact command"),
     "identity": ("direct identity field detected", "run the redact command"),
     "raw_text": ("raw page dump under a text key", "run the redact command"),
+    "invalid_unicode": ("unpaired surrogate character", "run the redact command"),
     "full_page": ("full-page text detected", "capture structured fields instead"),
 }
 
@@ -37,9 +45,11 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     """Return ``(errors, warnings)``. An empty error list means the trace is valid."""
     errors: list[str] = []
     warnings: list[str] = []
+    if not events:
+        warnings.append("empty trace")
     seen_action_ids: set[str] = set()
     run_ids: set[str] = set()
-    last_ts: datetime | None = None
+    last_ts: Any = None
     case_tools: dict[str, list[tuple[int, str]]] = defaultdict(list)
 
     for index, event in enumerate(events, start=1):
@@ -51,40 +61,55 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
         if not is_nonnegative_number(event.get("durationMs")):
             errors.append(f"{prefix}: durationMs must be a nonnegative number")
 
+        tool = event_type(event)
+        raw_tool = event.get("type") or event.get("tool")
+        if not isinstance(raw_tool, str) or not raw_tool.strip():
+            errors.append(f"{prefix}: tool must be a non-empty string")
+
         action_id = event.get("actionId")
-        if isinstance(action_id, str):
-            if action_id in seen_action_ids:
-                errors.append(f"{prefix}: duplicate actionId {action_id}")
+        if not isinstance(action_id, str) or not action_id.strip():
+            errors.append(f"{prefix}: actionId must be a non-empty string")
+        elif action_id in seen_action_ids:
+            errors.append(f"{prefix}: duplicate actionId {action_id}")
+        else:
             seen_action_ids.add(action_id)
 
-        if isinstance(event.get("runId"), str):
-            run_ids.add(event["runId"])
+        run_id = event.get("runId")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+            errors.append(f"{prefix}: runId must be null or a non-empty string")
+        elif isinstance(run_id, str):
+            run_ids.add(run_id)
+
         stamp = try_parse_ts(event.get("ts"))
         if stamp is None:
-            errors.append(f"{prefix}: invalid or missing ts")
-        elif stamp.tzinfo is None:
-            errors.append(f"{prefix}: timestamp must include timezone")
+            detail = "timestamp must include timezone" if is_naive_ts(event.get("ts")) else "invalid or missing ts"
+            errors.append(f"{prefix}: {detail}")
         elif last_ts is not None and stamp < last_ts:
             errors.append(f"{prefix}: timestamp is earlier than the previous event")
         else:
             last_ts = stamp
 
-        if event.get("status") not in VALID_STATUS:
-            errors.append(f"{prefix}: invalid status {event.get('status')!r}")
-        if event.get("status") == "failed" and not event.get("errorCode"):
+        status = event.get("status")
+        if not isinstance(status, str) or status not in VALID_STATUS:
+            errors.append(f"{prefix}: invalid status {status!r}")
+        elif status == "failed" and not event.get("errorCode"):
             warnings.append(f"{prefix}: failed event missing errorCode")
 
-        tool = event_type(event)
         if tool not in KNOWN_TOOLS:
             warnings.append(f"{prefix}: unknown tool {tool!r}")
         tagged = event.get("failureId")
-        if tagged is not None and tagged not in HARNESS_FAILURES:
+        if tagged is not None and not isinstance(tagged, str):
+            errors.append(f"{prefix}: failureId must be a string")
+        elif isinstance(tagged, str) and tagged not in HARNESS_FAILURES:
             warnings.append(f"{prefix}: unknown failureId {tagged!r}")
 
-        case = event.get("caseId")
+        raw_case = event.get("caseId")
+        case = raw_case if isinstance(raw_case, str) and raw_case.strip() else None
+        if raw_case is not None and case is None:
+            errors.append(f"{prefix}: caseId must be null or a non-empty string")
         if tool in RUN_TOOLS and case is not None:
             errors.append(f"{prefix}: run-level tool {tool!r} must have caseId null")
-        if tool in CASE_TOOLS and case is None:
+        if tool in CASE_TOOLS and raw_case is None:
             errors.append(f"{prefix}: case tool {tool!r} requires caseId")
 
         for kind, path in privacy_problems(event):
@@ -92,8 +117,10 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
             errors.append(f"{prefix}: {found} at {path}; {advice}")
 
         if case is not None:
-            case_tools[str(case)].append((index, tool))
+            case_tools[case].append((index, tool))
             if tool == "chart_snapshot":
+                if status != "success":
+                    errors.append(f"{prefix}: chart_snapshot must have status success")
                 for problem in validate_chart(event.get("output")):
                     errors.append(f"{prefix}: invalid chart_snapshot: {problem}")
 
@@ -101,7 +128,7 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
         errors.append("mixed runId values in one trace")
     for case, items in case_tools.items():
         snapshots = [index for index, tool in items if tool == "chart_snapshot"]
-        submits = [index for index, tool in items if tool == "case_submitted"]
+        submits = [index for index, tool in items if tool == "case_submitted" and is_submission(events[index - 1])]
         if len(snapshots) > 1:
             errors.append(f"case {case}: {len(snapshots)} chart_snapshot events; expected exactly one")
         if len(submits) > 1:
@@ -130,5 +157,5 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("trace", type=Path)
     args = parser.parse_args(argv)
     result = validate_file(args.trace)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    emit_json(result, indent=2)
     return 1 if result["errors"] else 0

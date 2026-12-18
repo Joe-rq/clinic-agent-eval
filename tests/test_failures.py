@@ -103,6 +103,11 @@ class ContentTests(unittest.TestCase):
 
 
 class ErrorEventTests(unittest.TestCase):
+    def test_fields_of_the_wrong_type_do_not_crash(self) -> None:
+        self.assertIsNone(classify(failed(failureId=["E02"], errorCode={"code": 1})))
+        self.assertIsNone(classify(envelope("chart_read", status=[], failureId={})))
+        self.assertFalse(is_error_event(envelope("chart_read", status=[])))
+
     def test_is_error_event(self) -> None:
         self.assertTrue(is_error_event(envelope("chart_read", status="failed")))
         self.assertTrue(is_error_event(envelope("error")))

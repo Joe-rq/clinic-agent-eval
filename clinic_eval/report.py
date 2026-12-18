@@ -9,45 +9,48 @@ from pathlib import Path
 from typing import Any
 
 from . import PROG
-from .common import load_json, write_text
+from .common import emit_json, ensure_distinct_output, is_number, load_json, write_text
 from .failures import failure_label
+
+# How a failure was identified, from the most to the least direct evidence.
+SOURCE_LABELS = {"tagged": "显式标签", "error_code": "错误码", "content": "内容", "audit": "审计"}
 
 
 def fmt(value: Any) -> str:
-    """Format a cell; lists and objects are shown as JSON, pipes and newlines are escaped."""
+    """Format a cell; lists and objects are shown as JSON, table-breaking characters are escaped."""
     if value in (None, ""):
         return "—"
     if isinstance(value, (list, dict)):
         value = json.dumps(value, ensure_ascii=False)
-    return str(value).replace("|", "\\|").replace("\n", "<br>")
+    return str(value).replace("|", "\\|").replace("\n", "<br>").replace("\r", "")
 
 
 def format_duration(seconds: Any) -> str:
-    if not isinstance(seconds, (int, float)):
+    if not is_number(seconds):
         return "—"
     total = int(seconds)
     return f"{total // 60}分{total % 60:02d}秒"
 
 
 def delta(current: Any, baseline: Any) -> str:
-    if not isinstance(current, (int, float)) or not isinstance(baseline, (int, float)):
+    if not is_number(current) or not is_number(baseline):
         return "—"
     return f"{current - baseline:+.4f}".rstrip("0").rstrip(".")
 
 
 def _percent(value: Any) -> str:
-    return "—" if not isinstance(value, (int, float)) else f"{value * 100:.2f}%"
+    return "—" if not is_number(value) else f"{value * 100:.2f}%"
 
 
 def _points(current: Any, baseline: Any) -> str:
-    if not isinstance(current, (int, float)) or not isinstance(baseline, (int, float)):
+    if not is_number(current) or not is_number(baseline):
         return "—"
     return f"{(current - baseline) * 100:+.2f}pp"
 
 
 def _metrics(summary: dict[str, Any]) -> list[tuple[str, Any, Callable[[Any], str], Callable[[Any, Any], str] | None]]:
     completeness = summary.get("schemaCompleteness") or {}
-    metadata = summary.get("metadata") or {}
+    metadata = summary.get("metadata") if isinstance(summary.get("metadata"), dict) else {}
     return [
         ("事件总数", summary.get("eventCount", 0), fmt, delta),
         ("病例数", summary.get("caseCount", 0), fmt, delta),
@@ -108,7 +111,7 @@ def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> s
 
     failure_rows = [
         f"| {case_id} | {fmt(failure.get('ts'))} | {failure_label(str(failure.get('failureId')))} | "
-        f"{fmt(failure.get('tool'))} | {'推断' if failure.get('inferred') else '显式'} | {fmt(failure.get('reason'))} |"
+        f"{fmt(failure.get('tool'))} | {SOURCE_LABELS.get(failure.get('source'), '—')} | {fmt(failure.get('reason'))} |"
         for case_id, case in cases.items()
         for failure in case.get("failures", [])
     ]
@@ -167,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="Optional baseline summary.json for deltas")
     args = parser.parse_args(argv)
+    ensure_distinct_output(args.output, args.summary)
     baseline = load_json(args.baseline) if args.baseline else None
     write_text(args.output, render(load_json(args.summary), baseline))
-    print(json.dumps({"output": str(args.output)}, ensure_ascii=False))
+    emit_json({"output": str(args.output)})
     return 0

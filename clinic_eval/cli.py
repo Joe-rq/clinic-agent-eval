@@ -2,14 +2,20 @@
 
 Each command module owns its argument parser; this module only dispatches,
 so ``python -m clinic_eval <command> --help`` shows that command's options.
+
+Exit codes: 0 when the command succeeded, 1 when the command ran and found
+something to report (a validation error, a denied term), 2 when the tool
+itself could not run (unreadable input, bad argument).
 """
 
 from __future__ import annotations
 
 import argparse
+import sys
 
 from . import PROG, __version__
 from .analyze import main as analyze_main
+from .common import emit_json
 from .leakscan import main as leakscan_main
 from .redact import main as redact_main
 from .report import main as report_main
@@ -36,4 +42,8 @@ def main(argv: list[str] | None = None) -> int:
         "args", nargs=argparse.REMAINDER, help="options for the command; run `<command> --help` to see them"
     )
     args = parser.parse_args(argv)
-    return COMMANDS[args.command](args.args)
+    try:
+        return COMMANDS[args.command](args.args)
+    except (OSError, ValueError, RuntimeError, RecursionError) as error:
+        emit_json({"error": f"{type(error).__name__}: {error}"}, stream=sys.stderr)
+        return 2

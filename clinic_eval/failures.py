@@ -104,11 +104,11 @@ def classify(event: dict[str, Any]) -> Classification | None:
     that its cause is unknown.
     """
     tagged = event.get("failureId")
-    if tagged in HARNESS_FAILURES:
-        return Classification(str(tagged), "tagged", "tagged by harness")
+    if isinstance(tagged, str) and tagged in HARNESS_FAILURES:
+        return Classification(tagged, "tagged", "tagged by harness")
 
-    code = str(event.get("errorCode") or "")
-    if code in ERROR_CODE_FAILURES:
+    code = event.get("errorCode")
+    if isinstance(code, str) and code in ERROR_CODE_FAILURES:
         return Classification(ERROR_CODE_FAILURES[code], "error_code", code)
 
     if not is_error_event(event):
