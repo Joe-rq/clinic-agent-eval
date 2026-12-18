@@ -19,6 +19,14 @@
 - 可选 LLM judge（默认关闭、不联网）：`SubprocessJudge` 用 stdin/stdout JSON 调用外部命令（不经 shell、请求 1 MiB / 目标文本 100,000 字符上限），stderr 丢弃、stdout 增量读取超过 64 KiB 立即终止，POSIX 上用 `selectors` + 非阻塞管道统一管理读写与绝对截止时间（无遗留线程，读异常不被当成有效响应，子进程退出后继承 stdout 不关闭在宽限窗口内报错），非 POSIX 回退线程数有界；`judge.version` 每轮评分只安全读取一次，属性异常按不可用处理并输出固定错误文本；肯定判定（`met: true`）必须给出逐字出现在目标字段里的非空 `quote`，否定判定可为空引用，空目标字段判为不满足且不调用 judge；任何 judge 异常或无效判定使结果为 `ungraded`（固定错误文本，不转发异常或输出）；缓存键为规范 JSON 数组的 SHA-256，条目只存判定、引用的 span 与 SHA-256 及 checksum（不存原文），缓存目录归一化并要求当前用户拥有、不可被组/其他用户写的真实目录，条目须为当前用户拥有、组/其他用户不可写且单硬链接的普通文件，`dir_fd` + `O_NOFOLLOW`/`O_NONBLOCK` 安全读写与原子替换，拒绝非普通文件并保护输入/输出文件。
 - `compare`：比较两份 `score` 结果（总体分数与逐条判据变化，`rubricHash` 或 `caseId` 不同时标注不可配对；同一 hash 下交叉核对 rubricId、版本、病例、判据定义及对应判据首条证据的 `kind`/`target`；核对判据/证据/`possible`/总分自洽、快照绑定与 `ungraded` 关系）或两份 `analyze` 摘要（总体指标、失效码计数与逐病例指标 delta，核对 `schemaCompleteness`、问题记录结构、`questionAttemptCount <= eventCount` 与从 `finalState` 重算的检查/诊断/处方/治疗/嘱托统计及无快照默认值），输出 Markdown 表（单元格转义 `[` `]`、`*`、反引号、`~`、词边界 `_`、HTML 与竖线；元数据以普通文本展示），stdout 输出路径脱敏；混合类型或坏文档按工具错误退出。
 - 开发期静态检查（ruff，经 `uvx` 运行，不进运行依赖）。
+- 4 个合成病例（`cases/case-fever-cough`、`case-chest-pain`、`case-dysuria`、`case-asthma`）：每例含 `case.json`、冻结的 `rubric.json`（`version: 1` + `hash`）与由 mock 诊室工具 API 实际运行产生的 `reference.jsonl`；共 35 条判据、15 条含 `or` 多路径（约 43%）、12 条 critical，参考运行全部满足（`rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`）；`cases/README.md` 给出病例统计与新增流程。
+- 评测方法文档 `docs/method.md`：评终态不评自述（权威事件、`chart_snapshot`、`ungraded`）、双轴失效分类、一致性与配对协议（接口等价、冻结 hash 绑定、`compare` 配对条件、judge 版本）、闸门漏洞审查（代码闸门表与 rubric 审查清单），字段与 `analyze` / `score` / `compare` 输出一一对应；README 改写为「是什么 / 不是什么」、5 分钟 quickstart、合成病例表与发布前自检（补明作者/提交者身份不在 `leak-scan` 范围及人工核对要求）。
+- `tests/test_cases.py`：校验病例数量、`rubricRef` / `referenceRun` 指向、冻结 hash、`lint-rubric` 无问题、参考运行通过 `validate`、逐条判据满足且满分的 `score`、多路径判据比例，并用 CLI 走通每例的 `validate` → `analyze` → `score` → `report` 流程。
+
+### Changed (PR4)
+
+- `docs/failure-taxonomy.md` 临床轴与代码对齐：rubric 判据声明的是 `category`（10 个取值，定义于 `clinic_eval/rubric.py`）并用 `clinicalImpact` / `taskCentrality` 派生 `weight` / `critical`；`score` 输出 `criteria[]` 的 `met` / `category` / `critical` 与顶层 `criticalMissed`，不再声称 rubric 直接声明五族；五族改为按 `category` 归并的阅读口径并给出对应表。
+- README 与 `docs/method.md` 补齐评终态不评自述、双轴、配对协议与闸门漏洞审查；`cases/README.md` 记录四个病例的判据统计、校验命令与新增流程。
 
 ### Changed (PR3 r4)
 
