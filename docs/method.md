@@ -34,7 +34,7 @@
 由 `analyze` 从 trace 事件与审计规则得出，写入摘要：
 
 - `failureCounts`：每个 E 码的计数（事件级按次数，审计级按病例数，每病例每码最多一次）；
-- 每个病例的 `failures[]`：`{code, source, evidence, ts, actionId}`，`source` 为 `tagged`（事件带 `failureId`）、`error_code`（`errorCode` 映射）、`content`（失败事件的错误文本命中关键词）或 `audit`（病例级审计）；
+- 每个病例的 `failures[]`：`{ts, failureId, tool, source, reason}`，`source` 为 `tagged`（事件带 `failureId`）、`error_code`（`errorCode` 映射）、`content`（失败事件的错误文本命中关键词）或 `audit`（病例级审计）；
 - `planStateMismatches`：E13 的逐条计划/快照不一致；
 - `runFailures`：运行级事件上的失效（它们也计入 `failureCounts`）。
 
