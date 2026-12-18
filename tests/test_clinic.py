@@ -4,11 +4,12 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from clinic_eval.clinic import Session
 from clinic_eval.common import load_jsonl
 from clinic_eval.validate import validate
-from helpers import make_case
+from helpers import EMAIL_LIKE, make_case
 
 
 class FakeClock:
@@ -198,6 +199,151 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(written, session.events)
             with self.assertRaises(ValueError):
                 Session(make_case(), trace_path=trace, clock=FakeClock())
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_the_trace_path_is_normalized_before_the_existence_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            session = Session(make_case(), trace_path=Path(tmp) / "missing" / ".." / "trace.jsonl", clock=FakeClock())
+            self.assertEqual([event["tool"] for event in session.events], ["run_started"])
+            self.assertTrue(trace.exists())
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                Session(make_case(), trace_path=trace, clock=FakeClock())
+
+    def test_a_prescription_that_cannot_be_computed_is_rejected_not_raised(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        response = session.invoke(
+            "prescribe",
+            {
+                "rows": [
+                    {"medication": "med-alpha", "dose": 1, "days": 1},
+                    {"medication": "med-alpha", "dose": 1e308, "days": 2},
+                ]
+            },
+        )
+        self.assertEqual(response["status"], "partial")
+        self.assertEqual([item["reason"] for item in response["output"]["rejected"]], ["invalid dose"])
+        self.assertEqual(validate(session.events)[0], [])
+
+    def test_quantity_is_an_exact_decimal_ceiling(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        response = session.invoke(
+            "prescribe", {"rows": [{"medication": "med-alpha", "dose": "10.000000001", "days": 1}]}
+        )
+        self.assertEqual(response["output"]["accepted"][0]["row"]["quantity"], 2)
+
+    def test_zero_doses_per_day_is_rejected(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        response = session.invoke(
+            "prescribe",
+            {"rows": [{"medication": "med-alpha", "dose": 1, "frequency": "每日0次", "days": 1}]},
+        )
+        self.assertEqual(response["errorCode"], "ALL_REJECTED")
+        self.assertEqual(response["output"]["rejected"][0]["reason"], "invalid frequency")
+
+    def test_payloads_with_private_fields_are_refused(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        refused = session.invoke(
+            "save_diagnosis",
+            {"items": [{"name": "dx-alpha", "certainty": "confirmed"}], "patientName": "x"},
+        )
+        self.assertEqual((refused["status"], refused["errorCode"]), ("failed", "PRIVACY_REJECTED"))
+        phone = session.invoke("ask_patient", {"question": "电话是 " + "138" + "00138000 吗"})
+        self.assertEqual(phone["errorCode"], "PRIVACY_REJECTED")
+        self.assertEqual(session.events[-1]["tool"], "error")
+        self.assertEqual(validate(session.events)[0], [])
+
+    def test_only_contract_fields_are_recorded(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        session.invoke(
+            "prescribe",
+            {"rows": [{"medication": "med-alpha", "dose": 2, "days": 1, "note": "extra", "nested": {"a": 1}}]},
+        )
+        recorded = session.events[-1]["input"]["rows"][0]
+        self.assertEqual(recorded, {"medication": "med-alpha", "dose": 2, "days": 1})
+
+    def test_a_non_object_payload_after_submit_is_a_submitted_error(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        session.invoke("submit", {})
+        refused = session.invoke("ask_patient", [])
+        self.assertEqual(refused["errorCode"], "CASE_SUBMITTED")
+        self.assertEqual(session.events[-1]["tool"], "error")
+        self.assertEqual(validate(session.events)[0], [])
+
+    def test_a_refusal_after_submit_is_not_classified_as_e02(self) -> None:
+        from clinic_eval.analyze import summarize
+
+        session = Session(make_case(), clock=FakeClock())
+        session.invoke("submit", {})
+        session.invoke("list_chart", {})
+        self.assertNotIn("E02", summarize(session.events)["failureCounts"])
+
+    def test_order_test_rejects_bad_names_row_by_row(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        partial = session.invoke("order_test", {"names": ["test-alpha", ""]})
+        self.assertEqual(partial["status"], "partial")
+        self.assertEqual(partial["output"]["rejected"], [{"index": 1, "reason": "invalid name"}])
+        none = session.invoke("order_test", {"names": [None]})
+        self.assertEqual((none["status"], none["errorCode"]), ("failed", "ALL_REJECTED"))
+        self.assertEqual(validate(session.events)[0], [])
+
+    def test_results_are_ready_at_the_exact_delay(self) -> None:
+        clock = FakeClock()
+        session = Session(make_case(results={"test-alpha": {"text": "未见异常", "delayMs": 200}}), clock=clock)
+        clock.advance(0.1)
+        session.invoke("order_test", {"names": ["test-alpha"]})
+        clock.advance(0.2)
+        response = session.invoke("read_results", {})
+        self.assertEqual(response["output"]["status"], "ready")
+
+    def test_a_tiny_remaining_budget_matches_the_exhausted_flag(self) -> None:
+        clock = FakeClock()
+        session = Session(make_case(), budget_seconds=0.04, clock=clock)
+        clock.advance(0.0399)
+        response = session.invoke("submit", {})
+        self.assertEqual(response["output"]["remainingSeconds"], 0.0)
+        self.assertIs(response["output"]["timeBudgetExhausted"], True)
+
+    def test_a_failed_write_leaves_the_session_and_trace_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            session = Session(make_case(), trace_path=trace, clock=FakeClock())
+            with mock.patch("clinic_eval.clinic.write_text", side_effect=OSError("disk full")):
+                failed = session.invoke("save_instructions", {"instructions": "新嘱托"})
+                self.assertEqual((failed["status"], failed["errorCode"]), ("failed", "STORAGE_ERROR"))
+                stored = session.invoke("submit", {})
+                self.assertEqual(stored["errorCode"], "STORAGE_ERROR")
+            self.assertEqual(len(session.events), 1)
+            self.assertFalse(session.submitted)
+            self.assertEqual(session.invoke("list_chart", {})["output"]["instructions"], "")
+            self.assertEqual(session.invoke("submit", {})["status"], "success")
+            self.assertEqual(validate(load_jsonl(trace))[0], [])
+
+    def test_responses_and_events_are_copies(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        response = session.invoke("save_diagnosis", {"items": [{"name": "dx-alpha", "certainty": "confirmed"}]})
+        response["output"]["diagnosis"].clear()
+        events = session.events
+        events.clear()
+        self.assertEqual(session.events[-1]["output"]["diagnosis"], [{"name": "dx-alpha", "certainty": "confirmed"}])
+
+    def test_a_deeply_nested_payload_is_refused(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        nested: object = 1
+        for _ in range(60):
+            nested = [nested]
+        response = session.invoke("save_instructions", {"instructions": "x", "note": nested})
+        self.assertEqual((response["status"], response["errorCode"]), ("failed", "INVALID_PAYLOAD"))
+        self.assertEqual(validate(session.events)[0], [])
+
+    def test_long_questions_are_refused(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        self.assertEqual(session.invoke("ask_patient", {"question": "咳" * 1001})["errorCode"], "INVALID_INPUT")
+
+    def test_a_run_id_with_private_content_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "private"):
+            Session(make_case(), run_id=EMAIL_LIKE, clock=FakeClock())
 
 
 if __name__ == "__main__":

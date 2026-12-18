@@ -234,6 +234,17 @@ def _strict_loads(text: str) -> Any:
     )
 
 
+def parse_json(text: str, max_depth: int = MAX_DEPTH) -> Any:
+    """Parse strict JSON: no duplicate keys, finite round-trippable floats, bounded nesting."""
+    try:
+        value = _strict_loads(text)
+    except RecursionError:
+        raise ValueError(f"nesting deeper than {max_depth} levels") from None
+    if _depth(value) > max_depth:
+        raise ValueError(f"nesting deeper than {max_depth} levels")
+    return value
+
+
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"{name} is not valid JSON")
 
@@ -264,6 +275,11 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError("duplicate key")
         mapping[key] = value
     return mapping
+
+
+def nesting_depth(value: Any) -> int:
+    """Number of nested container levels under ``value``."""
+    return _depth(value)
 
 
 def _depth(value: Any) -> int:

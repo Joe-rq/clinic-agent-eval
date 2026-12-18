@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from clinic_eval.adapter import AdapterError, HttpAdapter, run_steps
 from clinic_eval.common import load_jsonl
@@ -48,7 +50,7 @@ STEPS = [
 ]
 
 
-class ServeTests(unittest.TestCase):
+class ServeBase(unittest.TestCase):
     def setUp(self) -> None:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -71,6 +73,8 @@ class ServeTests(unittest.TestCase):
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read().decode("utf-8"))
 
+
+class ServeTests(ServeBase):
     def test_tool_api_round_trip_writes_a_valid_trace(self) -> None:
         trace, url = self.start()
         responses = run_steps(HttpAdapter(url, mode="tools"), STEPS)
@@ -136,6 +140,89 @@ class ServeTests(unittest.TestCase):
         adapter = HttpAdapter("http://127.0.0.1:1")
         with self.assertRaises(AdapterError):
             run_steps(adapter, [("_post", {})])
+
+
+class HttpHardeningTests(ServeBase):
+    def raw_post(self, url: str, path: str, headers: dict[str, str], body: bytes | None = None) -> tuple[int, dict]:
+        parts = urlsplit(url)
+        merged = {"Host": parts.netloc}
+        merged.update(headers)
+        connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+        try:
+            connection.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
+            for name, value in merged.items():
+                connection.putheader(name, value)
+            connection.endheaders()
+            if body is not None:
+                connection.send(body)
+            response = connection.getresponse()
+            data = response.read()
+        finally:
+            connection.close()
+        try:
+            return response.status, json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return response.status, {}
+
+    def test_cross_site_and_malformed_requests_are_refused(self) -> None:
+        _trace, url = self.start()
+        host = urlsplit(url).netloc
+        cases = [
+            ({"Host": host, "Content-Type": "application/json"}, b"{}", 411),
+            ({"Host": host, "Content-Type": "text/plain", "Content-Length": "2"}, b"{}", 415),
+            (
+                {
+                    "Host": host,
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                    "Origin": "http://evil.example",
+                },
+                b"{}",
+                403,
+            ),
+            ({"Host": "evil.example", "Content-Type": "application/json", "Content-Length": "2"}, b"{}", 403),
+        ]
+        for headers, body, expected in cases:
+            with self.subTest(expected=expected, headers=sorted(headers)):
+                status, _ = self.raw_post(url, "/api/submit", headers, body)
+                self.assertEqual(status, expected)
+        health = json.loads(self.opener.open(url + "api/health", timeout=10).read().decode("utf-8"))
+        self.assertIs(health["submitted"], False)
+        same_origin = {
+            "Host": host,
+            "Content-Type": "application/json",
+            "Content-Length": "2",
+            "Origin": "http://" + host,
+        }
+        status, body = self.raw_post(url, "/web/submit", same_origin, b"{}")
+        self.assertEqual((status, body["status"]), (200, "success"))
+
+    def test_http_json_uses_the_strict_parser(self) -> None:
+        _trace, url = self.start()
+        bad = [
+            b'{"instructions":"A","instructions":"B"}',
+            b'{"instructions":1e999}',
+            b'{"instructions":9007199254740993.0}',
+            b"[" * 60 + b"]" * 60,
+            b'{"instructions":"\\ud800"}',
+        ]
+        for body in bad:
+            with self.subTest(body=body[:40]):
+                status, _ = self.post(url + "api/save_instructions", body)
+                self.assertEqual(status, 400)
+        status, body = self.post(url + "api/save_instructions", b'{"instructions":"A"}')
+        self.assertEqual((status, body["status"]), (200, "success"))
+
+    def test_both_routes_parse_identical_raw_bodies_the_same(self) -> None:
+        _tools_trace, tools_url = self.start()
+        _web_trace, web_url = self.start()
+        rejected = b'{"rows":[{"medication":"med-alpha","dose":1,"days":1.0}]}'
+        self.assertEqual(
+            self.post(tools_url + "api/prescribe", rejected), self.post(web_url + "web/prescribe", rejected)
+        )
+        accepted = b'{"rows":[{"medication":"med-alpha","dose":1,"days":1}]}'
+        self.assertEqual(self.post(tools_url + "api/prescribe", accepted)[1]["status"], "success")
+        self.assertEqual(self.post(web_url + "web/prescribe", accepted)[1]["status"], "success")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .common import is_number, load_json
+from .privacy import private_content
 from .schema import CHART_TEXT_FIELDS
 
 CATALOG_KINDS = ("tests", "diagnoses", "medications", "treatments")
@@ -33,6 +34,15 @@ CASE_KEYS = {
 DEFAULT_FALLBACK_REPLY = "我不太清楚。"
 DEFAULT_BUDGET_SECONDS = 600.0
 _FREQUENCY = re.compile(r"每日\s*(\d+)\s*次")
+_CATALOG_KEYS = {
+    "tests": {"name", "synonyms", "category"},
+    "diagnoses": {"name", "synonyms", "category"},
+    "treatments": {"name", "synonyms", "category"},
+    "medications": {"name", "synonyms", "category", "doseUnit", "quantityUnit", "packSize", "unitsPerDose"},
+}
+_SCRIPT_KEYS = {"match", "reply", "topic"}
+_RESULT_KEYS = {"text", "delayMs"}
+MAX_DOSES_PER_DAY = 48
 
 
 @dataclass(frozen=True)
@@ -100,10 +110,41 @@ class CaseSpec:
         return None
 
 
-def doses_per_day(frequency: str) -> int:
-    """How many doses a day a frequency phrase asks for; plain text counts as once."""
+def doses_per_day(frequency: str) -> int | None:
+    """How many doses a day a frequency phrase asks for.
+
+    Plain text counts as once; a number outside 1..MAX_DOSES_PER_DAY (or one too
+    long to read) is invalid and returns None.
+    """
     match = _FREQUENCY.search(frequency)
-    return int(match.group(1)) if match else 1
+    if match is None:
+        return 1
+    digits = match.group(1)
+    if len(digits) > 3:
+        return None
+    value = int(digits)
+    return value if 1 <= value <= MAX_DOSES_PER_DAY else None
+
+
+def _check_private(document: Any) -> None:
+    """Reject a CaseSpec whose text holds anything the privacy rules forbid."""
+    stack: list[tuple[Any, str]] = [(document, "case")]
+    while stack:
+        item, where = stack.pop()
+        if isinstance(item, str):
+            kinds = private_content(item)
+            if kinds:
+                raise ValueError(f"{where}: contains {kinds[0]}")
+        elif isinstance(item, dict):
+            for key, value in item.items():
+                if isinstance(key, str):
+                    kinds = private_content(key)
+                    if kinds:
+                        raise ValueError(f"{where}: a key contains {kinds[0]}")
+                stack.append((value, f"{where}.{key}" if isinstance(key, str) else where))
+        elif isinstance(item, list):
+            for index, value in enumerate(item):
+                stack.append((value, f"{where}[{index}]"))
 
 
 def _fail(where: str, message: str) -> ValueError:
@@ -159,6 +200,9 @@ def _parse_catalog(value: Any) -> dict[str, tuple[CatalogItem, ...]]:
             where = f"catalog.{kind}[{position}]"
             if not isinstance(entry, dict):
                 raise _fail(where, "must be an object")
+            unknown = sorted(set(entry) - _CATALOG_KEYS[kind])
+            if unknown:
+                raise _fail(where, f"unknown fields {unknown}")
             name = _text(entry.get("name"), f"{where}.name")
             if name in seen:
                 raise _fail(f"{where}.name", "is repeated in this catalog kind")
@@ -189,6 +233,11 @@ def _parse_script(value: Any) -> tuple[PatientLine, ...]:
         where = f"patientScript[{position}]"
         if not isinstance(entry, dict):
             raise _fail(where, "must be an object")
+        unknown = sorted(set(entry) - _SCRIPT_KEYS)
+        if unknown:
+            raise _fail(where, f"unknown fields {unknown}")
+        if "reply" not in entry:
+            raise _fail(where, "reply is required")
         expression = _text(entry.get("match"), f"{where}.match")
         try:
             pattern = re.compile(expression, re.IGNORECASE)
@@ -215,7 +264,12 @@ def _parse_results(value: Any, catalog: dict[str, tuple[CatalogItem, ...]]) -> d
             raise _fail(where, "names a test that is not in the catalog")
         if not isinstance(entry, dict):
             raise _fail(where, "must be an object")
-        text = entry.get("text", "")
+        unknown = sorted(set(entry) - _RESULT_KEYS)
+        if unknown:
+            raise _fail(where, f"unknown fields {unknown}")
+        if "text" not in entry:
+            raise _fail(where, "text is required")
+        text = entry.get("text")
         if not isinstance(text, str):
             raise _fail(f"{where}.text", "must be a string")
         delay = entry.get("delayMs", 0)
@@ -235,10 +289,13 @@ def parse_case(document: Any) -> CaseSpec:
     unknown = sorted(set(document) - CASE_KEYS)
     if unknown:
         raise _fail("case", f"unknown keys {unknown}")
+    _check_private(document)
     case_id = _text(document.get("caseId"), "caseId")
-    title = _text(document.get("title"), "title", allow_empty=True)
-    presentation = _text(document.get("presentation"), "presentation", allow_empty=True)
+    title = _text(document.get("title", ""), "title", allow_empty=True)
+    presentation = _text(document.get("presentation", ""), "presentation", allow_empty=True)
     initial_chart = _parse_initial_chart(document.get("initialChart", {}))
+    if "chiefComplaint" not in initial_chart and presentation.strip():
+        initial_chart["chiefComplaint"] = presentation
     catalog = _parse_catalog(document.get("catalog", {}))
     script = _parse_script(document.get("patientScript", []))
     results = _parse_results(document.get("results", {}), catalog)

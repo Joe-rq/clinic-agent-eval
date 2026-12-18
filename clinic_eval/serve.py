@@ -1,8 +1,8 @@
 """HTTP interfaces for the mock clinic: a JSON tool API and a single local web page.
 
 Both routes drive one ``Session``: ``POST /api/<action>`` for agents that
-speak JSON, and ``POST /web/<action>`` for the page's fetch calls. Both bound
-to 127.0.0.1 by default; nothing here reaches the network beyond localhost.
+speak JSON, and ``POST /web/<action>`` for the page's fetch calls. Both are
+bound to 127.0.0.1 by default; nothing here reaches the network beyond localhost.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import math
+import sys
 import threading
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,9 +21,13 @@ from urllib.parse import urlsplit
 from . import PROG
 from .casefile import CaseSpec, load_case
 from .clinic import TOOL_ALIASES, Session
-from .common import emit_json
+from .common import MAX_DEPTH, emit_json, ensure_distinct_output, parse_json
+from .privacy import has_lone_surrogate
 
 MAX_BODY_BYTES = 1_048_576
+# A payload sits two levels below the event, and the envelope adds its own:
+# keep enough headroom that every written event stays within the trace depth limit.
+MAX_PAYLOAD_DEPTH = MAX_DEPTH - 8
 WEB_ACTIONS = (
     "list_chart",
     "ask_patient",
@@ -38,15 +42,22 @@ WEB_ACTIONS = (
 )
 
 
-def _reject_constant(name: str) -> Any:
-    raise ValueError("non-finite number")
-
-
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError("non-finite number")
-    return value
+def _has_surrogate(value: Any) -> bool:
+    """True when any key or string in the JSON value holds an unpaired surrogate."""
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if has_lone_surrogate(item):
+                return True
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str) and has_lone_surrogate(key):
+                    return True
+                stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
 
 
 def _page(case: CaseSpec) -> str:
@@ -90,28 +101,28 @@ const actionEl = document.getElementById("action");
 const payloadEl = document.getElementById("payload");
 const responseEl = document.getElementById("response");
 const chartEl = document.getElementById("chart");
-async function call(action, payload) {{
+async function post(action, bodyText) {{
   const reply = await fetch(ENDPOINT + encodeURIComponent(action), {{
     method: "POST",
     headers: {{ "Content-Type": "application/json" }},
-    body: JSON.stringify(payload)
+    body: bodyText
   }});
   const body = await reply.json();
   responseEl.textContent = JSON.stringify({{ action, http: reply.status, body }}, null, 2);
   return body;
 }}
 document.getElementById("call").addEventListener("click", async () => {{
-  let payload;
+  const text = payloadEl.value.trim() || "{{}}";
   try {{
-    payload = JSON.parse(payloadEl.value || "{{}}");
+    JSON.parse(text);
   }} catch (error) {{
     responseEl.textContent = "JSON 解析失败：" + error.message;
     return;
   }}
-  await call(actionEl.value, payload);
+  await post(actionEl.value, text);
 }});
 document.getElementById("refresh").addEventListener("click", async () => {{
-  const body = await call("list_chart", {{}});
+  const body = await post("list_chart", "{{}}");
   chartEl.textContent = JSON.stringify(body.output ?? body, null, 2);
 }});
 </script>
@@ -130,6 +141,10 @@ class ClinicServer(ThreadingHTTPServer):
         self.session = session
         self.case = case
         self.page = _page(case).encode("utf-8")
+        host = address[0]
+        self.allowed_hosts: set[str] | None = (
+            None if host in ("0.0.0.0", "::", "") else {host, "localhost", "127.0.0.1", "::1"}
+        )
         super().__init__(address, ClinicHandler)
 
 
@@ -151,7 +166,20 @@ class ClinicHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._send(status, "application/json; charset=utf-8", body)
 
+    def _host_ok(self) -> bool:
+        host_header = self.headers.get("Host")
+        if not host_header:
+            return False
+        hostname = urlsplit("//" + host_header).hostname
+        if hostname is None:
+            return False
+        allowed = self.server.allowed_hosts
+        return allowed is None or hostname in allowed
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
+        if not self._host_ok():
+            self._json(403, {"error": "forbidden host"})
+            return
         path = urlsplit(self.path).path
         if path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", self.server.page)
@@ -164,6 +192,13 @@ class ClinicHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
+        if not self._host_ok():
+            self._json(403, {"error": "forbidden host"})
+            return
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != "http://" + (self.headers.get("Host") or ""):
+            self._json(403, {"error": "cross-origin request refused"})
+            return
         path = urlsplit(self.path).path
         action = None
         for prefix in ("/api/", "/web/"):
@@ -173,20 +208,37 @@ class ClinicHandler(BaseHTTPRequestHandler):
         if action is None or action not in TOOL_ALIASES:
             self._json(404, {"error": "unknown action"})
             return
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            self._json(415, {"error": "Content-Type must be application/json"})
+            return
+        if self.headers.get("Transfer-Encoding"):
+            self._json(400, {"error": "Transfer-Encoding is not supported"})
+            return
         raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            self._json(411, {"error": "Content-Length required"})
+            return
         try:
-            length = int(raw_length) if raw_length is not None else 0
+            length = int(raw_length)
         except ValueError:
             self._json(400, {"error": "invalid Content-Length"})
             return
         if length < 0 or length > MAX_BODY_BYTES:
             self._json(413, {"error": "request body too large"})
             return
-        raw = self.rfile.read(length) if length else b"{}"
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            self._json(400, {"error": "incomplete request body"})
+            return
         try:
-            payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_finite_float)
-        except (UnicodeDecodeError, ValueError):
+            text = raw.decode("utf-8")
+            payload = parse_json(text, max_depth=MAX_PAYLOAD_DEPTH)
+        except (UnicodeDecodeError, ValueError, RecursionError):
             self._json(400, {"error": "invalid json"})
+            return
+        if _has_surrogate(payload):
+            self._json(400, {"error": "invalid unicode"})
             return
         result = self.server.session.invoke(action, payload)
         self._json(200, result)
@@ -201,15 +253,25 @@ def create_server(
     port: int = 0,
     clock: Callable[[], Any] | None = None,
 ) -> tuple[ClinicServer, Session]:
-    """Build the session and its HTTP server without starting the serve loop."""
-    session = Session(case, run_id=run_id, trace_path=trace_path, budget_seconds=budget_seconds, clock=clock)
+    """Bind the port first, then claim the trace file and record ``run_started``."""
+    session = Session(
+        case,
+        run_id=run_id,
+        trace_path=trace_path,
+        budget_seconds=budget_seconds,
+        clock=clock,
+        start=False,
+    )
     server = ClinicServer((host, port), session, case)
+    try:
+        session.start()
+    except BaseException:
+        server.server_close()
+        raise
     return server, session
 
 
-def serve_in_thread(
-    server: ClinicServer,
-) -> threading.Thread:
+def serve_in_thread(server: ClinicServer) -> threading.Thread:
     """Start serving in a daemon thread and return it."""
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
@@ -228,11 +290,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args(argv)
     case = load_case(args.case)
+    ensure_distinct_output(args.trace, args.case)
     server, _session = create_server(
         case, args.trace, run_id=args.run_id, budget_seconds=args.budget_seconds, host=args.host, port=args.port
     )
     bound_host, bound_port = server.server_address[0], server.server_address[1]
     emit_json({"url": f"http://{bound_host}:{bound_port}/", "trace": str(args.trace), "caseId": case.case_id})
+    sys.stdout.flush()
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

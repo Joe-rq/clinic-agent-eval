@@ -12,6 +12,7 @@ Two transports exist, both served by the same session engine:
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -63,14 +64,19 @@ class HttpAdapter:
                 raw = response.read()
         except urllib.error.HTTPError as error:
             raise AdapterError(f"{action}: HTTP {error.code}") from None
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             raise AdapterError(f"{action}: {type(error).__name__}") from None
         try:
             result = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise AdapterError(f"{action}: response is not JSON") from None
-        if not isinstance(result, dict):
-            raise AdapterError(f"{action}: response is not an object")
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("status"), str)
+            or not (result.get("errorCode") is None or isinstance(result.get("errorCode"), str))
+            or not isinstance(result.get("output"), dict)
+        ):
+            raise AdapterError(f"{action}: malformed response")
         return result
 
     def read_chart(self) -> dict[str, Any]:

@@ -168,6 +168,20 @@ def sanitize(text: str) -> str:
     return _SURROGATES.sub("\ufffd", text)
 
 
+def private_content(text: str) -> list[str]:
+    """Kinds of private content in one string, by the same rules as privacy_problems."""
+    kinds: list[str] = []
+    for kind, pattern, _ in REDACTIONS:
+        if pattern.search(text):
+            kinds.append(kind)
+    lowered = text.lower()
+    if any(marker in lowered for marker in FULL_PAGE_MARKERS):
+        kinds.append("full_page")
+    if has_lone_surrogate(text):
+        kinds.append("invalid_unicode")
+    return kinds
+
+
 def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
     """Every kind of privacy problem in ``event``, as ``(kind, path)``.
 

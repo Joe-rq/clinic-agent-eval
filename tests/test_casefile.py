@@ -26,14 +26,24 @@ class CaseSpecTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in case.catalog_search("medications", "")], ["med-alpha"])
         self.assertEqual(case.catalog_search("medications", "")[0]["doseUnit"], "片")
 
-    def test_initial_chart_can_leave_fields_out(self) -> None:
+    def test_presentation_fills_a_missing_chief_complaint(self) -> None:
         case = parse_case(case_document(initialChart={}))
-        self.assertEqual(case.initial_chart, {})
+        self.assertEqual(case.initial_chart, {"chiefComplaint": "咳嗽两天"})
+        explicit = parse_case(case_document(initialChart={"chiefComplaint": "自定义主诉"}))
+        self.assertEqual(explicit.initial_chart["chiefComplaint"], "自定义主诉")
+
+    def test_a_minimal_case_needs_only_its_id(self) -> None:
+        case = parse_case({"caseId": "case-min"})
+        self.assertEqual((case.title, case.presentation, case.initial_chart), ("", "", {}))
+        self.assertEqual(case.patient_script, ())
 
     def test_doses_per_day_reads_a_chinese_frequency(self) -> None:
         self.assertEqual(doses_per_day("每日2次"), 2)
         self.assertEqual(doses_per_day("每日 3 次，饭后"), 3)
         self.assertEqual(doses_per_day("每日一次"), 1)
+        self.assertIsNone(doses_per_day("每日0次"))
+        self.assertIsNone(doses_per_day("每日9999次"))
+        self.assertIsNone(doses_per_day("每日" + "9" * 500 + "次"))
 
     def test_optionals_are_kept(self) -> None:
         case = parse_case(case_document(timeBudgetSeconds=90, rubricRef="rubric-1", referenceRun="ref.jsonl"))
@@ -71,6 +81,19 @@ class CaseSpecTests(unittest.TestCase):
                 },
                 results={},
             ),
+            "unknown medication field": case_document(
+                catalog={
+                    "tests": [],
+                    "diagnoses": [],
+                    "medications": [{"name": "med-alpha", "packsize": 10}],
+                    "treatments": [],
+                },
+                results={},
+            ),
+            "script missing reply": case_document(patientScript=[{"match": "咳"}]),
+            "unknown script field": case_document(patientScript=[{"match": "咳", "reply": "x", "repl": "y"}]),
+            "result missing text": case_document(results={"test-alpha": {"delayMs": 0}}),
+            "unknown result field": case_document(results={"test-alpha": {"text": "x", "delayMS": 1}}),
         }
         for label, document in cases.items():
             with self.subTest(label=label), self.assertRaises(ValueError):
@@ -84,6 +107,14 @@ class CaseSpecTests(unittest.TestCase):
             path.write_text("{", encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_case(path)
+
+    def test_private_content_in_a_case_is_rejected(self) -> None:
+        from helpers import EMAIL_LIKE
+
+        with self.assertRaisesRegex(ValueError, "email"):
+            parse_case(case_document(presentation=EMAIL_LIKE))
+        with self.assertRaisesRegex(ValueError, "email"):
+            parse_case(case_document(results={"test-alpha": {"text": "联系 " + EMAIL_LIKE}}))
 
 
 if __name__ == "__main__":
