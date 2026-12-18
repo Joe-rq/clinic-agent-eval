@@ -91,8 +91,9 @@ class HttpAdapter:
     def search_catalog(self, kind: str, query: str = "") -> dict[str, Any]:
         return self._post("search_catalog", {"kind": kind, "query": query})
 
-    def order_tests(self, names: list[str]) -> dict[str, Any]:
-        return self._post("order_test", {"names": list(names)})
+    def order_tests(self, names: Any) -> dict[str, Any]:
+        # Passed through unchanged: the clinic validates the shape.
+        return self._post("order_test", {"names": names})
 
     def read_results(self) -> dict[str, Any]:
         return self._post("read_results", {})

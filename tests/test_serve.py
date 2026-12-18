@@ -112,8 +112,9 @@ class ServeTests(ServeBase):
             self.assertEqual(response.headers.get_content_type(), "text/html")
         self.assertIn("Mock Clinic", page)
         self.assertIn("/web/", page)
-        self.assertIn("payloadEl.value;", page)
+        self.assertIn("payloadEl.value)", page)
         self.assertNotIn(".trim()", page)
+        self.assertNotIn("JSON.parse", page)
         for action in ("list_chart", "ask_patient", "submit"):
             self.assertIn(action, page)
         with self.opener.open(url + "api/health", timeout=10) as response:
@@ -228,6 +229,37 @@ class HttpHardeningTests(ServeBase):
         self.assertEqual(self.post(tools_url + "api/prescribe", accepted)[1]["status"], "success")
         self.assertEqual(self.post(web_url + "web/prescribe", accepted)[1]["status"], "success")
 
+    def test_malformed_headers_duplicate_types_and_targets_are_refused(self) -> None:
+        _trace, url = self.start()
+        host = urlsplit(url).netloc
+        base = {"Host": host, "Content-Type": "application/json", "Content-Length": "2"}
+        cases = [
+            (
+                {**base, "Bad Header": "value", "Origin": "http://other.invalid", "Transfer-Encoding": "chunked"},
+                400,
+            ),
+            ({**base, "Content-Type": ["application/json", "text/plain"]}, 415),
+            ({**base, "Host": "local host"}, 403),
+            ({**base, "Host": "localhost#"}, 403),
+            ({**base, "Host": "127.0.0.1?"}, 403),
+            ({**base, "Content-Length": "9" * 5000}, 413),
+        ]
+        for headers, expected in cases:
+            with self.subTest(headers=sorted(headers)):
+                status, _ = self.raw_post(url, "/api/submit", headers, b"{}")
+                self.assertEqual(status, expected)
+        status, _ = self.raw_post(url, "http://other.invalid:bad/api/submit", base, b"{}")
+        self.assertEqual(status, 400)
+        health = json.loads(self.opener.open(url + "api/health", timeout=10).read().decode("utf-8"))
+        self.assertIs(health["submitted"], False)
+
+    def test_a_wildcard_bind_is_announced_as_loopback(self) -> None:
+        from clinic_eval.serve import _public_host
+
+        self.assertEqual(_public_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(_public_host("::"), "127.0.0.1")
+        self.assertEqual(_public_host("127.0.0.1"), "127.0.0.1")
+
     def test_ambiguous_framing_and_host_headers_are_refused(self) -> None:
         _trace, url = self.start()
         host = urlsplit(url).netloc
@@ -273,6 +305,13 @@ class AdapterResponseTests(unittest.TestCase):
 
         def __exit__(self, *args: object) -> bool:
             return False
+
+    def test_order_tests_passes_names_through_unchanged(self) -> None:
+        adapter = HttpAdapter("http://127.0.0.1:1")
+        reply = {"status": "failed", "errorCode": "INVALID_INPUT", "output": {}}
+        with mock.patch.object(adapter, "_post", return_value=reply) as post:
+            adapter.order_tests("AB")
+            post.assert_called_once_with("order_test", {"names": "AB"})
 
     def test_malformed_responses_raise_adapter_error(self) -> None:
         adapter = HttpAdapter("http://127.0.0.1:1")

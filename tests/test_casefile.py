@@ -108,6 +108,13 @@ class CaseSpecTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_case(path)
 
+    def test_an_unknown_private_key_is_not_echoed(self) -> None:
+        key = "Bearer\t" + "DEMO_ONLY_XYZ"
+        with self.assertRaises(ValueError) as caught:
+            parse_case({"caseId": "c", key: 1})
+        self.assertNotIn("DEMO_ONLY_XYZ", str(caught.exception))
+        self.assertIn("token", str(caught.exception))
+
     def test_private_content_in_a_case_is_rejected(self) -> None:
         from helpers import EMAIL_LIKE
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import sys
 import threading
 from collections.abc import Callable
@@ -107,23 +108,15 @@ async function post(action, bodyText) {{
     headers: {{ "Content-Type": "application/json" }},
     body: bodyText
   }});
-  const body = await reply.json();
-  responseEl.textContent = JSON.stringify({{ action, http: reply.status, body }}, null, 2);
-  return body;
+  const raw = await reply.text();
+  responseEl.textContent = "HTTP " + reply.status + " · " + action + "\n" + raw;
+  return raw;
 }}
 document.getElementById("call").addEventListener("click", async () => {{
-  const text = payloadEl.value;
-  try {{
-    JSON.parse(text);
-  }} catch (error) {{
-    responseEl.textContent = "JSON 解析失败：" + error.message;
-    return;
-  }}
-  await post(actionEl.value, text);
+  await post(actionEl.value, payloadEl.value);
 }});
 document.getElementById("refresh").addEventListener("click", async () => {{
-  const body = await post("list_chart", "{{}}");
-  chartEl.textContent = JSON.stringify(body.output ?? body, null, 2);
+  chartEl.textContent = await post("list_chart", "{{}}");
 }});
 </script>
 </body>
@@ -165,12 +158,15 @@ class ClinicHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._send(status, "application/json; charset=utf-8", body)
 
+    def _headers_ok(self) -> bool:
+        return not getattr(self.headers, "defects", None)
+
     def _host_ok(self) -> bool:
         values = self.headers.get_all("Host") or []
         if len(values) != 1:
             return False
         host_header = values[0]
-        if not host_header or "/" in host_header or "@" in host_header:
+        if not host_header or re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host_header) is None:
             return False
         try:
             parsed = urlsplit("//" + host_header)
@@ -191,12 +187,19 @@ class ClinicHandler(BaseHTTPRequestHandler):
         return len(origins) == 1 and len(hosts) == 1 and origins[0] == "http://" + hosts[0]
 
     def _target_path(self) -> str | None:
+        target = self.path
+        # Origin-form only ("/path"): no absolute targets, no control characters.
+        if not target.startswith("/") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in target):
+            return None
         try:
-            return urlsplit(self.path).path
+            return urlsplit(target).path
         except ValueError:
             return None
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
+        if not self._headers_ok():
+            self._json(400, {"error": "malformed headers"})
+            return
         if not self._host_ok():
             self._json(403, {"error": "forbidden host"})
             return
@@ -215,6 +218,9 @@ class ClinicHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
+        if not self._headers_ok():
+            self._json(400, {"error": "malformed headers"})
+            return
         if not self._host_ok():
             self._json(403, {"error": "forbidden host"})
             return
@@ -233,8 +239,12 @@ class ClinicHandler(BaseHTTPRequestHandler):
         if action is None or action not in TOOL_ALIASES:
             self._json(404, {"error": "unknown action"})
             return
-        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if content_type != "application/json":
+        content_types = self.headers.get_all("Content-Type")
+        if (
+            content_types is None
+            or len(content_types) != 1
+            or content_types[0].split(";")[0].strip().lower() != "application/json"
+        ):
             self._json(415, {"error": "Content-Type must be application/json"})
             return
         if self.headers.get_all("Transfer-Encoding") is not None:
@@ -247,10 +257,12 @@ class ClinicHandler(BaseHTTPRequestHandler):
         if len(raw_lengths) != 1 or not raw_lengths[0].isascii() or not raw_lengths[0].isdigit():
             self._json(400, {"error": "invalid Content-Length"})
             return
-        length = int(raw_lengths[0])
-        if length > MAX_BODY_BYTES:
+        digits = raw_lengths[0].lstrip("0") or "0"
+        limit = str(MAX_BODY_BYTES)
+        if len(digits) > len(limit) or (len(digits) == len(limit) and digits > limit):
             self._json(413, {"error": "request body too large"})
             return
+        length = int(digits)
         raw = self.rfile.read(length)
         if len(raw) != length:
             self._json(400, {"error": "incomplete request body"})
@@ -295,6 +307,11 @@ def create_server(
     return server, session
 
 
+def _public_host(bound_host: str) -> str:
+    """The address a local client can actually use; a wildcard bind is shown as loopback."""
+    return "127.0.0.1" if bound_host in ("0.0.0.0", "::", "") else bound_host
+
+
 def serve_in_thread(server: ClinicServer) -> threading.Thread:
     """Start serving in a daemon thread and return it."""
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -309,18 +326,38 @@ def main(argv: list[str] | None = None) -> int:
         "--trace", type=Path, required=True, help="where to write the server-side trace (must not exist)"
     )
     parser.add_argument("--run-id", default="run-demo")
-    parser.add_argument("--budget-seconds", type=float, default=None, help="overrides the case's time budget")
+    parser.add_argument("--budget-seconds", default=None, help="overrides the case's time budget")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--port", default="0")
     args = parser.parse_args(argv)
+    # Converted here, not by argparse: its error message would echo the raw value.
+    try:
+        port = int(args.port)
+    except ValueError:
+        raise ValueError("invalid --port value") from None
+    if not 0 <= port <= 65535:
+        raise ValueError("--port out of range")
+    budget: float | None = None
+    if args.budget_seconds is not None:
+        try:
+            budget = float(args.budget_seconds)
+        except ValueError:
+            raise ValueError("invalid --budget-seconds value") from None
     case = load_case(args.case)
     ensure_distinct_output(args.trace, args.case)
     server, _session = create_server(
-        case, args.trace, run_id=args.run_id, budget_seconds=args.budget_seconds, host=args.host, port=args.port
+        case, args.trace, run_id=args.run_id, budget_seconds=budget, host=args.host, port=port
     )
     bound_host, bound_port = server.server_address[0], server.server_address[1]
     trace = _session.trace_path or str(args.trace)
-    emit_json({"url": f"http://{bound_host}:{bound_port}/", "trace": trace, "caseId": case.case_id})
+    emit_json(
+        {
+            "url": f"http://{_public_host(bound_host)}:{bound_port}/",
+            "bind": f"{bound_host}:{bound_port}",
+            "trace": trace,
+            "caseId": case.case_id,
+        }
+    )
     sys.stdout.flush()
     try:
         server.serve_forever(poll_interval=0.2)

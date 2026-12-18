@@ -45,6 +45,7 @@ _CATALOG_KEYS = {
 _SCRIPT_KEYS = {"match", "reply", "topic"}
 _RESULT_KEYS = {"text", "delayMs"}
 MAX_DOSES_PER_DAY = 48
+MAX_BUDGET_SECONDS = 86400
 
 
 @dataclass(frozen=True)
@@ -296,10 +297,10 @@ def parse_case(document: Any) -> CaseSpec:
     """Validate a CaseSpec document (as loaded from JSON) and build the case."""
     if not isinstance(document, dict):
         raise _fail("case", "must be an object")
+    _check_private(document)
     unknown = sorted(set(document) - CASE_KEYS)
     if unknown:
         raise _fail("case", f"unknown keys {unknown}")
-    _check_private(document)
     case_id = _text(document.get("caseId"), "caseId")
     title = _text(document.get("title", ""), "title", allow_empty=True)
     presentation = _text(document.get("presentation", ""), "presentation", allow_empty=True)
@@ -313,8 +314,8 @@ def parse_case(document: Any) -> CaseSpec:
     if not isinstance(fallback, str):
         raise _fail("fallbackReply", "must be a string")
     budget = document.get("timeBudgetSeconds", DEFAULT_BUDGET_SECONDS)
-    if not is_number(budget) or budget <= 0:
-        raise _fail("timeBudgetSeconds", "must be a positive number")
+    if not is_number(budget) or budget <= 0 or budget > MAX_BUDGET_SECONDS:
+        raise _fail("timeBudgetSeconds", f"must be a positive number up to {MAX_BUDGET_SECONDS}")
     optional: dict[str, str | None] = {}
     for key in ("rubricRef", "referenceRun"):
         value = document.get(key)

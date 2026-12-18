@@ -135,7 +135,7 @@ def classify(event: dict[str, Any]) -> Classification | None:
     if not is_error_event(event):
         return None
     texts = [
-        (field, text.replace("_", " ").replace("-", " "))
+        (field, _normalize(text))
         for field in ERROR_TEXT_FIELDS
         if isinstance(text := _field(event, field), str) and text
     ]
@@ -164,6 +164,12 @@ def _field(event: dict[str, Any], path: str) -> Any:
     return value
 
 
+def _normalize(text: str) -> str:
+    """Split camelCase names, turn separators into spaces, lower-case."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    return spaced.replace("_", " ").replace("-", " ").lower()
+
+
 @cache
 def _word_pattern(word: str) -> re.Pattern[str]:
     # A keyword starts a word but may run on ("rate limited", "TimeoutError",
@@ -175,7 +181,11 @@ def _word_pattern(word: str) -> re.Pattern[str]:
 def _phrase_in(text: str, word: str) -> bool:
     """An ASCII keyword must start a word (suffixes are allowed); Chinese matches as a substring."""
     if word.isascii():
-        return _word_pattern(word).search(text) is not None
+        for match in _word_pattern(word).finditer(text):
+            if word == "empty" and match.start() >= 4 and text[match.start() - 4 : match.start()] == "non ":
+                continue
+            return True
+        return False
     return word in text
 
 

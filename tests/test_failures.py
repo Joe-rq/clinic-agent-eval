@@ -138,6 +138,18 @@ class KeywordBoundaryTests(unittest.TestCase):
         event = failed("catalog_search", "too many requests", errorCode="INVALID_INPUT")
         self.assertEqual(classify_failure(event), "E10")
 
+    def test_camel_case_and_negated_forms(self) -> None:
+        cases = [
+            ("question_asked", "ReadTimeout", "E11"),
+            ("question_asked", "ConnectTimeoutError", "E11"),
+            ("question_asked", "catalog: ReadTimeout", "E11"),
+        ]
+        for tool, text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(classify_failure(failed(tool, text, errorCode="CALL_FAILED")), expected)
+        negated = failed("question_asked", "non-empty response", errorCode="CALL_FAILED")
+        self.assertIsNone(classify_failure(negated))
+
     def test_a_keyword_inside_a_longer_word_is_not_a_match(self) -> None:
         event = failed("catalog_search", "unexpected nonempty response", errorCode="CALL_FAILED")
         self.assertIsNone(classify_failure(event))

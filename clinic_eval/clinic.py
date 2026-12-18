@@ -14,6 +14,7 @@ import math
 import os
 import re
 import stat
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -23,8 +24,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from .casefile import CATALOG_KINDS, CaseSpec, CatalogItem, doses_per_day
-from .common import MAX_DEPTH, is_number, nesting_depth, write_text
+from .casefile import CATALOG_KINDS, MAX_BUDGET_SECONDS, CaseSpec, CatalogItem, doses_per_day
+from .common import MAX_DEPTH, has_visible_text, is_number, nesting_depth
 from .privacy import privacy_problems, private_content
 from .schema import CERTAINTY_VALUES, CHART_LIST_FIELDS, CHART_TEXT_FIELDS
 
@@ -83,14 +84,19 @@ def _number_fraction(value: Any) -> Fraction | None:
     """An exact fraction from a number or a plain numeric string; None when it is not one."""
     if isinstance(value, bool):
         return None
+    if isinstance(value, str) and len(value.strip()) > 40:
+        return None
     try:
         if isinstance(value, (int, float)):
-            number = Decimal(str(value))
+            text = str(value)
+            if len(text) > 40:
+                return None
+            number = Decimal(text)
         elif isinstance(value, str) and _NUMERIC.fullmatch(value.strip()):
             number = Decimal(value.strip())
         else:
             return None
-    except (InvalidOperation, ValueError):
+    except (InvalidOperation, ValueError, OverflowError):
         return None
     if not number.is_finite():
         return None
@@ -147,17 +153,18 @@ class Session:
         if private_content(run_id):
             raise ValueError("runId contains private content")
         budget = case.time_budget_seconds if budget_seconds is None else budget_seconds
-        if not is_number(budget) or budget <= 0:
-            raise ValueError("time budget must be a positive number")
+        if not is_number(budget) or budget <= 0 or budget > MAX_BUDGET_SECONDS:
+            raise ValueError(f"time budget must be a positive number up to {MAX_BUDGET_SECONDS}")
         if private_content(str(budget)):
             raise ValueError("time budget contains private content")
         self.case = case
         self.run_id = run_id
         self.budget = float(budget)
-        self.budget_us = int(round(Decimal(str(budget)) * 1_000_000))
+        self.budget_us = math.ceil(Decimal(str(budget)) * 1_000_000)
         self._clock = clock or _utc_now
         self._trace_path: Path | None = None
         self._trace_dir_id: tuple[int, int] | None = None
+        self._trace_file_id: tuple[int, int] | None = None
         if trace_path is not None:
             # ``missing/../x`` names x: normalize before the existence check.
             self._trace_path = Path(os.path.normpath(os.path.abspath(trace_path)))
@@ -207,6 +214,8 @@ class Session:
                 os.close(handle)
                 parent = os.stat(self._trace_path.parent)
                 self._trace_dir_id = (parent.st_dev, parent.st_ino)
+                claimed = os.lstat(self._trace_path)
+                self._trace_file_id = (claimed.st_dev, claimed.st_ino)
             now = self._tick()
             self._started_at = now
             try:
@@ -223,6 +232,7 @@ class Session:
             except BaseException:
                 self._started_at = None
                 self._trace_dir_id = None
+                self._trace_file_id = None
                 if self._trace_path is not None and not self._events:
                     self._trace_path.unlink(missing_ok=True)
                 raise
@@ -231,6 +241,9 @@ class Session:
         moment = self._clock()
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=timezone.utc)
+        # One instant in UTC: elapsed time is real time across DST changes, and
+        # serialized timestamps always carry the plain Z form.
+        moment = moment.astimezone(timezone.utc)
         if self._last_ts is not None and moment < self._last_ts:
             moment = self._last_ts
         self._last_ts = moment
@@ -283,20 +296,37 @@ class Session:
         }
 
     def _write_trace(self, events: list[dict[str, Any]]) -> None:
-        """Rewrite the trace file, refusing a path that changed under the session."""
-        if self._trace_path is None:
+        """Rewrite the trace atomically without following symlinks; its identity must be unchanged."""
+        path = self._trace_path
+        if path is None:
             return
+        temporary: Path | None = None
         try:
-            parent = os.stat(self._trace_path.parent)
+            parent = os.stat(path.parent)
             if self._trace_dir_id is not None and (parent.st_dev, parent.st_ino) != self._trace_dir_id:
                 raise OSError("trace directory changed")
-            status = os.lstat(self._trace_path)
-            if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+            current = os.lstat(path)
+            if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
                 raise OSError("trace path is not a regular file")
-            text = "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in events)
-            write_text(self._trace_path, text)
+            if self._trace_file_id is not None and (current.st_dev, current.st_ino) != self._trace_file_id:
+                raise OSError("trace file was replaced")
+            data = "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in events)
+            handle = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
+            temporary = Path(handle.name)
+            with handle:
+                handle.write(data.encode("utf-8", errors="backslashreplace"))
+            os.chmod(temporary, stat.S_IMODE(current.st_mode))
+            os.replace(temporary, path)
+            temporary = None
+            written = os.lstat(path)
+            self._trace_file_id = (written.st_dev, written.st_ino)
+            if not stat.S_ISREG(written.st_mode):
+                raise OSError("trace path is not a regular file")
         except (OSError, ValueError) as error:
             raise OSError(str(error)) from None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _append_events(self, new_events: list[dict[str, Any]]) -> None:
         """Write the new events to disk first, then publish them in memory."""
@@ -336,7 +366,7 @@ class Session:
             try:
                 if self._started_at is None:
                     self.start()
-                needed = 3 if tool == "case_submitted" else 1
+                needed = 3 if (tool == "case_submitted" and not self._submitted) else 1
                 if len(self._events) + needed > MAX_EVENTS:
                     return {"status": "failed", "errorCode": "SESSION_LIMIT", "output": {}}
                 now = self._tick()
@@ -362,7 +392,7 @@ class Session:
 
     def _question_asked(self, payload: dict[str, Any], now: datetime, t0: float) -> dict[str, Any]:
         question = payload.get("question")
-        if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION_CHARS:
+        if not isinstance(question, str) or len(question) > MAX_QUESTION_CHARS or not has_visible_text(question):
             recorded = {"question": question} if isinstance(question, str) and len(question) <= 200 else {}
             event = self._record("question_asked", recorded, {}, "failed", "INVALID_INPUT", now=now, t0=t0)
             return _response(event)
@@ -396,7 +426,7 @@ class Session:
         rejected: list[dict[str, Any]] = []
         new_tests: list[str] = []
         for index, name in enumerate(names):
-            if not isinstance(name, str) or not name.strip():
+            if not isinstance(name, str) or len(name) > MAX_ROW_TEXT or not name.strip():
                 rejected.append({"index": index, "reason": "invalid name"})
             elif name in existing:
                 rejected.append({"index": index, "reason": "already ordered"})

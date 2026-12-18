@@ -19,6 +19,7 @@ from .common import (
     dump_json,
     emit_json,
     ensure_distinct_output,
+    has_visible_text,
     in_time_order,
     is_number,
     load_json,
@@ -368,7 +369,7 @@ def _is_valid_question(event: dict[str, Any]) -> bool:
     if event_type(event) != "question_asked" or event.get("status") != "success":
         return False
     question = _block(event, "input").get("question")
-    return isinstance(question, str) and bool(question.strip())
+    return has_visible_text(question)
 
 
 def _where(mismatch: dict[str, Any]) -> str:

@@ -10,6 +10,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -74,6 +75,23 @@ def in_time_order(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return (try_parse_ts(item[1].get("ts")) or _THE_END, item[0])
 
     return [item for _, item in sorted(enumerate(items), key=key)]
+
+
+def has_visible_text(value: Any) -> bool:
+    """True when a string holds at least one visible character.
+
+    Whitespace, control characters and format characters (zero-width space,
+    BOM) do not count: a question made of them is not a question.
+    """
+    if not isinstance(value, str):
+        return False
+    for ch in value:
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch)[0] in ("C", "Z"):
+            continue
+        return True
+    return False
 
 
 def is_number(value: Any) -> bool:

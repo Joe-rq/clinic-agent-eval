@@ -353,7 +353,7 @@ class ReviewFixTests(unittest.TestCase):
             trace = Path(tmp) / "trace.jsonl"
             session = Session(make_case(), trace_path=trace, clock=FakeClock())
             phone_question = {"question": "电话是 " + "138" + "00138000 吗"}
-            with mock.patch("clinic_eval.clinic.write_text", side_effect=OSError("disk full")):
+            with mock.patch("clinic_eval.clinic.os.replace", side_effect=OSError("disk full")):
                 for action, payload in (
                     ("ask_patient", []),
                     ("ask_patient", phone_question),
@@ -404,6 +404,57 @@ class ReviewFixTests(unittest.TestCase):
             self.assertEqual(len(load_jsonl(trace)), 2)
             self.assertEqual(validate(session.events)[0], [])
 
+    def test_an_invisible_question_is_refused(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        for text in ("\u200b", "\u0000", "\ufeff"):
+            with self.subTest(text=repr(text)):
+                response = session.invoke("ask_patient", {"question": text})
+                self.assertEqual(response["errorCode"], "INVALID_INPUT")
+        self.assertEqual(validate(session.events)[0], [])
+
+    def test_an_oversized_or_sub_microsecond_budget(self) -> None:
+        with self.assertRaises(ValueError):
+            Session(make_case(), budget_seconds=2e10, clock=FakeClock())
+        with self.assertRaises(ValueError):
+            make_case(timeBudgetSeconds=20000000000)
+        clock = FakeClock()
+        session = Session(make_case(), budget_seconds=0.0000004, clock=clock)
+        response = session.invoke("submit", {})
+        self.assertIs(response["output"]["timeBudgetExhausted"], False)
+        self.assertGreater(response["output"]["remainingSeconds"], 0)
+
+    def test_an_unusual_clock_offset_is_written_in_utc(self) -> None:
+        moment = datetime(2026, 1, 1, tzinfo=timezone(timedelta(seconds=30)))
+        session = Session(make_case(), clock=lambda: moment)
+        self.assertTrue(session.events[0]["ts"].endswith("Z"))
+        self.assertEqual(validate(session.events)[0], [])
+
+    def test_an_absurdly_long_dose_literal_is_rejected(self) -> None:
+        session = Session(make_case(), clock=FakeClock())
+        long_dose = "1." + "0" * 50 + "1"
+        response = session.invoke(
+            "prescribe",
+            {
+                "rows": [
+                    {"medication": "med-alpha", "dose": 2, "days": 1},
+                    {"medication": "med-alpha", "dose": long_dose, "days": 1},
+                ]
+            },
+        )
+        self.assertEqual(response["status"], "partial")
+        self.assertEqual(response["output"]["rejected"][0]["reason"], "invalid dose")
+
+    def test_a_replaced_trace_file_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            session = Session(make_case(), trace_path=trace, clock=FakeClock())
+            moved = Path(tmp) / "moved.jsonl"
+            trace.rename(moved)
+            other = Session(make_case(), trace_path=trace, clock=FakeClock())
+            self.assertEqual(session.invoke("list_chart", {})["errorCode"], "STORAGE_ERROR")
+            self.assertEqual(len(load_jsonl(moved)), 1)
+            self.assertEqual(other.invoke("list_chart", {})["status"], "success")
+
     def test_trace_path_is_reported_normalized(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             session = Session(make_case(), trace_path=Path(tmp) / "missing" / ".." / "t.jsonl", clock=FakeClock())
@@ -413,7 +464,7 @@ class ReviewFixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "trace.jsonl"
             session = Session(make_case(), trace_path=trace, clock=FakeClock())
-            with mock.patch("clinic_eval.clinic.write_text", side_effect=OSError("disk full")):
+            with mock.patch("clinic_eval.clinic.os.replace", side_effect=OSError("disk full")):
                 failed = session.invoke("save_instructions", {"instructions": "新嘱托"})
                 self.assertEqual((failed["status"], failed["errorCode"]), ("failed", "STORAGE_ERROR"))
                 stored = session.invoke("submit", {})
