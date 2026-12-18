@@ -1,0 +1,87 @@
+[
+  {
+    "method": "read_chart",
+    "arguments": {}
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "咳嗽和发热多久了？痰是什么颜色？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有药物过敏史？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有胸痛或呼吸困难？"
+    }
+  },
+  {
+    "method": "search_catalog",
+    "arguments": {
+      "kind": "tests",
+      "query": "血常规"
+    }
+  },
+  {
+    "method": "order_tests",
+    "arguments": {
+      "names": [
+        "test-cbc",
+        "test-crp",
+        "test-chest-xray"
+      ]
+    }
+  },
+  {
+    "method": "read_results",
+    "arguments": {}
+  },
+  {
+    "method": "search_catalog",
+    "arguments": {
+      "kind": "diagnoses",
+      "query": "肺炎"
+    }
+  },
+  {
+    "method": "save_diagnosis",
+    "arguments": {
+      "items": [
+        {
+          "name": "dx-cap",
+          "certainty": "confirmed"
+        }
+      ]
+    }
+  },
+  {
+    "method": "prescribe",
+    "arguments": {
+      "rows": [
+        {
+          "medication": "med-amoxicillin",
+          "route": "口服",
+          "dose": 2,
+          "frequency": "每日3次",
+          "days": 7
+        }
+      ]
+    }
+  },
+  {
+    "method": "save_instructions",
+    "arguments": {
+      "instructions": "阿莫西林每次2粒，每日3次，连续7天，症状好转后也请完成疗程。多饮水、注意休息。若出现呼吸困难、胸痛或高热不退，请及时复诊。"
+    }
+  },
+  {
+    "method": "submit",
+    "arguments": {}
+  }
+]

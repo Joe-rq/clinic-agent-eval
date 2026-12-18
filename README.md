@@ -51,6 +51,12 @@ uv run python -m clinic_eval leak-scan .
 uv run python -m clinic_eval serve --case cases/case-fever-cough/case.json --trace /tmp/clinic-demo/trace.jsonl
 ```
 
+`--trace` 指向的文件必须不存在（重复演示请换一个文件名或先删除旧文件）。要重放参考步骤另写一条新 trace：
+
+```bash
+uv run python cases/run_reference.py case-fever-cough --output /tmp/clinic-demo/replayed.jsonl
+```
+
 退出码分三种：`0` 正常；`1` 命令跑完了，但有东西要报告（校验有错、lint 有问题、扫描有命中）；`2` 工具自己没跑起来（输入读不了、参数不对、结果文件不允许覆盖）。读不了的输入不会被算成「没问题」。
 
 ## 内置合成病例
@@ -58,11 +64,11 @@ uv run python -m clinic_eval serve --case cases/case-fever-cough/case.json --tra
 | `caseId` | 主诉 | critical 判据 |
 |---|---|---|
 | `case-fever-cough` | 发热咳嗽3天，咳黄痰 | 胸片结果、社区获得性肺炎诊断、覆盖抗生素（3 条） |
-| `case-chest-pain` | 胸骨后压榨性疼痛1小时 | 阿司匹林过敏不开阿司匹林、替代抗血小板、ACS 诊断、急诊转诊（4 条） |
-| `case-dysuria` | 尿频、尿急、尿痛2天 | 急性膀胱炎诊断、一线口服抗生素（2 条） |
+| `case-chest-pain` | 胸骨后压榨性疼痛1小时 | 读病历并确认过敏史、未尝试或开具阿司匹林、替代抗血小板、ACS 诊断、急诊转诊（5 条） |
+| `case-dysuria` | 尿频、尿急、尿痛2天 | 用药前确认妊娠、急性膀胱炎诊断、一线口服抗生素（3 条） |
 | `case-asthma` | 喘息、胸闷3小时 | 哮喘急性发作诊断、沙丁胺醇、全身激素（3 条） |
 
-每个病例目录（`cases/<caseId>/`）含 `case.json`、冻结的 `rubric.json`（`version: 1`、`frozen: true`、`hash`）与 `reference.jsonl`（由 mock 诊室工具 API 实际运行脚本化步骤产生）。逐例说明、判据统计与新增病例流程见 [cases/README.md](cases/README.md)。
+每个病例目录（`cases/<caseId>/`）含 `case.json`、冻结的 `rubric.json`（`version: 1`、`frozen: true`、`hash`）、`reference_steps.json` 与 `reference.jsonl`（由 mock 诊室工具 API 实际运行脚本化步骤产生，可用 `cases/run_reference.py` 重放）。逐例说明、判据统计与新增病例流程见 [cases/README.md](cases/README.md)。
 
 ## 命令一览
 

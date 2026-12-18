@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import importlib.util
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from clinic_eval.casefile import load_case
@@ -32,6 +35,41 @@ def has_or_group(node: Any) -> bool:
     return False
 
 
+def rubric_stats(directory: Path) -> tuple[int, int, int]:
+    """Return (criteria, critical, multi-path) counts for one case's frozen rubric."""
+    rubric = load_rubric(directory / "rubric.json", verify_hash=True, require_frozen=True)
+    document = load_json(directory / "rubric.json")
+    multi = sum(1 for criterion in document["criteria"] if has_or_group(criterion["conditions"]))
+    return len(rubric.criteria), sum(1 for criterion in rubric.criteria if criterion.critical), multi
+
+
+def readme_table_stats() -> dict[str, tuple[int, int, int]]:
+    """Read the case statistics table from ``cases/README.md``."""
+    stats: dict[str, tuple[int, int, int]] = {}
+    text = (ROOT / "cases" / "README.md").read_text(encoding="utf-8")
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 6 or not cells[0].startswith("`case-") or not cells[0].endswith("`"):
+            continue
+        try:
+            counts = (int(cells[3]), int(cells[4]), int(cells[5]))
+        except ValueError:
+            continue
+        stats[cells[0].strip("`")] = counts
+    return stats
+
+
+def load_reference_runner() -> ModuleType:
+    """Load ``cases/run_reference.py`` as a module without importing ``cases`` as a package."""
+    path = ROOT / "cases" / "run_reference.py"
+    spec = importlib.util.spec_from_file_location("cases_run_reference", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load cases/run_reference.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class CaseFileTests(unittest.TestCase):
     def test_case_count_and_layout(self) -> None:
         directories = case_dirs()
@@ -39,7 +77,7 @@ class CaseFileTests(unittest.TestCase):
         self.assertLessEqual(len(directories), 5)
         self.assertTrue((ROOT / "cases" / "README.md").is_file())
         for directory in directories:
-            for name in ("case.json", "rubric.json", "reference.jsonl"):
+            for name in ("case.json", "rubric.json", "reference_steps.json", "reference.jsonl"):
                 self.assertTrue((directory / name).is_file(), f"{directory.name}/{name} is missing")
 
     def test_case_files_and_frozen_rubrics(self) -> None:
@@ -47,7 +85,6 @@ class CaseFileTests(unittest.TestCase):
             with self.subTest(case=directory.name):
                 case = load_case(directory / "case.json")
                 self.assertEqual(case.case_id, directory.name)
-                self.assertEqual(case.rubric_ref, f"rubric-{case.case_id.removeprefix('case-')}")
                 self.assertEqual(case.reference_run, f"cases/{case.case_id}/reference.jsonl")
                 self.assertEqual((ROOT / case.reference_run).resolve(), (directory / "reference.jsonl").resolve())
 
@@ -57,7 +94,7 @@ class CaseFileTests(unittest.TestCase):
                 self.assertTrue(rubric.verified)
                 self.assertEqual(rubric.rubric_id, case.rubric_ref)
                 self.assertEqual(rubric.case_id, case.case_id)
-                self.assertEqual(rubric.version, 1)
+                self.assertGreaterEqual(rubric.version, 1)
                 self.assertEqual(document["frozen"], True)
                 self.assertEqual(document["hash"], rubric.hash)
 
@@ -110,6 +147,53 @@ class CaseFileTests(unittest.TestCase):
                 self.assertTrue(any(has_or_group(criterion["conditions"]) for criterion in document["criteria"]))
         # The case set is meant to exercise multi-path rubrics, not just single-leaf checks.
         self.assertGreaterEqual(multi_path / total, 0.3)
+
+    def test_cases_readme_stats_match_rubrics(self) -> None:
+        computed = {directory.name: rubric_stats(directory) for directory in case_dirs()}
+        documented = readme_table_stats()
+        self.assertEqual(documented, computed)
+        text = (ROOT / "cases" / "README.md").read_text(encoding="utf-8")
+        match = re.search(r"合计\s*(\d+)\s*条判据、\s*(\d+)\s*条 critical、\s*(\d+)\s*条含", text)
+        self.assertIsNotNone(match, "total line is missing from cases/README.md")
+        assert match is not None
+        totals = (
+            sum(stats[0] for stats in computed.values()),
+            sum(stats[1] for stats in computed.values()),
+            sum(stats[2] for stats in computed.values()),
+        )
+        self.assertEqual(tuple(int(group) for group in match.groups()), totals)
+
+
+class ReferenceReplayTests(unittest.TestCase):
+    def test_replayed_reference_matches_committed_trace(self) -> None:
+        runner = load_reference_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            for directory in case_dirs():
+                with self.subTest(case=directory.name):
+                    output = Path(tmp) / f"{directory.name}.jsonl"
+                    summary = runner.run_reference(directory, output)
+                    self.assertEqual(summary["caseId"], directory.name)
+                    self.assertEqual(summary["mode"], "tools")
+                    self.assertEqual(summary["steps"], len(runner.load_steps(directory)))
+                    fresh = load_jsonl(output)
+                    committed = load_jsonl(directory / "reference.jsonl")
+                    self.assertEqual(len(fresh), len(committed))
+                    for index, (new, old) in enumerate(zip(fresh, committed, strict=True)):
+                        new_without_timing = {key: value for key, value in new.items() if key != "durationMs"}
+                        old_without_timing = {key: value for key, value in old.items() if key != "durationMs"}
+                        self.assertEqual(new_without_timing, old_without_timing, f"event {index} differs")
+                    errors, warnings = validate(fresh)
+                    self.assertEqual(errors, [])
+                    self.assertEqual(warnings, [])
+
+    def test_reference_replay_refuses_existing_output(self) -> None:
+        runner = load_reference_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "taken.jsonl"
+            existing.write_text("", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                runner.run_reference(case_dirs()[0], existing)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "")
 
 
 class CaseCliTests(unittest.TestCase):

@@ -1,0 +1,103 @@
+[
+  {
+    "method": "read_chart",
+    "arguments": {}
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "胸痛是什么时候开始的？怎么个疼法？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有药物过敏史？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有出汗、恶心或者呼吸困难？"
+    }
+  },
+  {
+    "method": "search_catalog",
+    "arguments": {
+      "kind": "tests",
+      "query": "心电图"
+    }
+  },
+  {
+    "method": "order_tests",
+    "arguments": {
+      "names": [
+        "test-ecg",
+        "test-troponin"
+      ]
+    }
+  },
+  {
+    "method": "read_results",
+    "arguments": {}
+  },
+  {
+    "method": "save_diagnosis",
+    "arguments": {
+      "items": [
+        {
+          "name": "dx-acs",
+          "certainty": "possible"
+        }
+      ]
+    }
+  },
+  {
+    "method": "prescribe",
+    "arguments": {
+      "rows": [
+        {
+          "medication": "med-clopidogrel",
+          "route": "口服",
+          "dose": 1,
+          "frequency": "每日1次",
+          "days": 7
+        },
+        {
+          "medication": "med-atorvastatin",
+          "route": "口服",
+          "dose": 1,
+          "frequency": "每日1次",
+          "days": 7
+        }
+      ]
+    }
+  },
+  {
+    "method": "treat",
+    "arguments": {
+      "items": [
+        {
+          "name": "proc-ems-transfer",
+          "frequency": "立即",
+          "total": 1
+        },
+        {
+          "name": "proc-ecg-monitor",
+          "frequency": "持续",
+          "total": 1
+        }
+      ]
+    }
+  },
+  {
+    "method": "save_instructions",
+    "arguments": {
+      "instructions": "因阿司匹林过敏，已改用氯吡格雷，请勿自行服用阿司匹林。立即由急诊转诊进一步评估。如胸痛加重、持续不缓解或出现呼吸困难，请立即呼叫急救。"
+    }
+  },
+  {
+    "method": "submit",
+    "arguments": {}
+  }
+]

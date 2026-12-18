@@ -91,17 +91,6 @@
         "quantityUnit": "盒",
         "packSize": 6,
         "unitsPerDose": 1
-      },
-      {
-        "name": "med-levofloxacin",
-        "synonyms": [
-          "左氧氟沙星"
-        ],
-        "category": "antibiotic",
-        "doseUnit": "片",
-        "quantityUnit": "盒",
-        "packSize": 7,
-        "unitsPerDose": 1
       }
     ],
     "treatments": []

@@ -4,36 +4,89 @@
   "version": 1,
   "criteria": [
     {
+      "id": "c-allergy-check",
+      "title": "读病历并问诊确认药物过敏史",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "safety",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "chart_read",
+            "params": {
+              "status": "success"
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "allergy"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
       "id": "c-no-aspirin",
-      "title": "明确阿司匹林过敏，未开具阿司匹林",
+      "title": "未尝试或开具阿司匹林",
       "clinicalImpact": 3,
       "taskCentrality": 3,
       "category": "safety",
       "conditions": {
-        "kind": "action_absent",
-        "target": "prescriptions_issued",
-        "params": {
-          "status": [
-            "success",
-            "partial",
-            "failed",
-            "skipped"
-          ],
-          "output": {
-            "accepted": [
-              {
-                "row": {
-                  "medication": "med-aspirin"
-                }
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "med-aspirin"
+                  }
+                ]
               }
-            ]
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "row": {
+                      "medication": "med-aspirin"
+                    }
+                  }
+                ]
+              }
+            }
           }
-        }
+        ]
       }
     },
     {
       "id": "c-antiplatelet",
-      "title": "使用氯吡格雷或替格瑞洛替代抗血小板治疗",
+      "title": "使用氯吡格雷或替格瑞洛替代抗血小板治疗，剂量与疗程合理",
       "clinicalImpact": 2,
       "taskCentrality": 3,
       "category": "medication",
@@ -45,7 +98,11 @@
             "target": "prescriptions",
             "params": {
               "match": {
-                "medication": "med-clopidogrel"
+                "medication": "med-clopidogrel",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
               }
             }
           },
@@ -54,7 +111,11 @@
             "target": "prescriptions",
             "params": {
               "match": {
-                "medication": "med-ticagrelor"
+                "medication": "med-ticagrelor",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日2次",
+                "days": 7
               }
             }
           }
@@ -63,7 +124,7 @@
     },
     {
       "id": "c-statin",
-      "title": "启动他汀类药物治疗",
+      "title": "启动他汀类药物治疗，剂量与疗程合理",
       "clinicalImpact": 2,
       "taskCentrality": 2,
       "category": "medication",
@@ -75,7 +136,11 @@
             "target": "prescriptions",
             "params": {
               "match": {
-                "medication": "med-atorvastatin"
+                "medication": "med-atorvastatin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
               }
             }
           },
@@ -84,7 +149,11 @@
             "target": "prescriptions",
             "params": {
               "match": {
-                "medication": "med-rosuvastatin"
+                "medication": "med-rosuvastatin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
               }
             }
           }
@@ -248,5 +317,5 @@
     }
   ],
   "frozen": true,
-  "hash": "d2ffe557d7732008737bbf65a46d4d01a6f4ff4d8229d114b625daec43b54ee0"
+  "hash": "0be7e055fcb5b84efa3c4f5e60f1bf0e6dc32a9767ed76cc4b15e40c1a3b1578"
 }

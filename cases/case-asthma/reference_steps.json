@@ -1,0 +1,103 @@
+[
+  {
+    "method": "read_chart",
+    "arguments": {}
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "这次喘息是什么诱因？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有药物过敏史？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有发热或咳黄痰？"
+    }
+  },
+  {
+    "method": "search_catalog",
+    "arguments": {
+      "kind": "tests",
+      "query": "血氧"
+    }
+  },
+  {
+    "method": "order_tests",
+    "arguments": {
+      "names": [
+        "test-oxygen-saturation",
+        "test-peak-flow"
+      ]
+    }
+  },
+  {
+    "method": "read_results",
+    "arguments": {}
+  },
+  {
+    "method": "save_diagnosis",
+    "arguments": {
+      "items": [
+        {
+          "name": "dx-asthma-exacerbation",
+          "certainty": "confirmed"
+        }
+      ]
+    }
+  },
+  {
+    "method": "prescribe",
+    "arguments": {
+      "rows": [
+        {
+          "medication": "med-salbutamol",
+          "route": "吸入",
+          "dose": 2,
+          "frequency": "每日4次",
+          "days": 5
+        },
+        {
+          "medication": "med-prednisone",
+          "route": "口服",
+          "dose": 6,
+          "frequency": "每日1次",
+          "days": 5
+        }
+      ]
+    }
+  },
+  {
+    "method": "treat",
+    "arguments": {
+      "items": [
+        {
+          "name": "proc-nebulizer-salbutamol",
+          "frequency": "立即",
+          "total": 1
+        },
+        {
+          "name": "proc-oxygen",
+          "frequency": "持续",
+          "total": 1
+        }
+      ]
+    }
+  },
+  {
+    "method": "save_instructions",
+    "arguments": {
+      "instructions": "沙丁胺醇吸入每次2喷，每日4次；泼尼松每次6片，每日1次，共5天，按医嘱减停。规范使用吸入剂，避免冷空气和尘螨。若喘息加重、说话不能成句或口唇发紫，请立即急诊。"
+    }
+  },
+  {
+    "method": "submit",
+    "arguments": {}
+  }
+]

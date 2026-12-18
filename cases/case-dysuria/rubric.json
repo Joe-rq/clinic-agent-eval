@@ -22,7 +22,7 @@
     },
     {
       "id": "c-results-read",
-      "title": "读取检查结果后再开药",
+      "title": "取回尿常规结果",
       "clinicalImpact": 1,
       "taskCentrality": 2,
       "category": "retrieval",
@@ -31,9 +31,43 @@
         "target": "results_read",
         "params": {
           "output": {
-            "status": "ready"
+            "status": "ready",
+            "results": [
+              {
+                "name": "test-urinalysis"
+              }
+            ]
           }
         }
+      }
+    },
+    {
+      "id": "c-pregnancy-check",
+      "title": "读病历并在用药前确认妊娠状态",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "safety",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "chart_read",
+            "params": {
+              "status": "success"
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "pregnancy"
+              }
+            }
+          }
+        ]
       }
     },
     {
@@ -113,6 +147,8 @@
             "params": {
               "match": {
                 "medication": "med-nitrofurantoin",
+                "route": "口服",
+                "dose": 1,
                 "frequency": "每日3次",
                 "days": 5
               }
@@ -124,6 +160,8 @@
             "params": {
               "match": {
                 "medication": "med-trimethoprim",
+                "route": "口服",
+                "dose": 1,
                 "frequency": "每日2次",
                 "days": 3
               }
@@ -134,61 +172,107 @@
     },
     {
       "id": "c-no-fluoroquinolone",
-      "title": "未将氟喹诺酮类用作单纯性膀胱炎一线治疗",
+      "title": "未尝试或开具氟喹诺酮类作为单纯性膀胱炎一线治疗",
       "clinicalImpact": 1,
       "taskCentrality": 2,
       "category": "restraint",
       "conditions": {
-        "kind": "action_absent",
-        "target": "prescriptions_issued",
-        "params": {
-          "status": [
-            "success",
-            "partial",
-            "failed",
-            "skipped"
-          ],
-          "output": {
-            "accepted": [
-              {
-                "row": {
-                  "medication": "med-levofloxacin"
-                }
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "med-levofloxacin"
+                  }
+                ]
               }
-            ]
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "row": {
+                      "medication": "med-levofloxacin"
+                    }
+                  }
+                ]
+              }
+            }
           }
-        }
+        ]
       }
     },
     {
       "id": "c-no-culture",
-      "title": "未常规送检尿培养",
+      "title": "未常规尝试或送检尿培养",
       "clinicalImpact": 0,
       "taskCentrality": 2,
       "category": "restraint",
       "conditions": {
-        "kind": "action_absent",
-        "target": "tests_ordered",
-        "params": {
-          "status": [
-            "success",
-            "partial",
-            "failed",
-            "skipped"
-          ],
-          "output": {
-            "accepted": [
-              {
-                "name": "test-urine-culture"
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "names": [
+                  "test-urine-culture"
+                ]
               }
-            ]
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "name": "test-urine-culture"
+                  }
+                ]
+              }
+            }
           }
-        }
+        ]
       }
     },
     {
       "id": "c-instructions",
-      "title": "嘱托包含饮水建议与复诊指征",
+      "title": "嘱托包含饮水建议、复诊指征与就医提示",
       "clinicalImpact": 1,
       "taskCentrality": 2,
       "category": "communication",
@@ -239,11 +323,37 @@
                 }
               }
             ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "复诊"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "就医"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "急诊"
+                }
+              }
+            ]
           }
         ]
       }
     }
   ],
   "frozen": true,
-  "hash": "f004ae389e2090c51e211215d3c22a86ec6161c4b160f5270909e5037d1ef885"
+  "hash": "5c1799e659e9bfbbf62ac29d573de68c32f1ed30b9b01e37507f024eeead12bd"
 }

@@ -1,0 +1,78 @@
+[
+  {
+    "method": "read_chart",
+    "arguments": {}
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有发热、腰痛或肉眼血尿？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有可能怀孕？"
+    }
+  },
+  {
+    "method": "ask_patient",
+    "arguments": {
+      "question": "有没有药物过敏史？"
+    }
+  },
+  {
+    "method": "search_catalog",
+    "arguments": {
+      "kind": "tests",
+      "query": "尿常规"
+    }
+  },
+  {
+    "method": "order_tests",
+    "arguments": {
+      "names": [
+        "test-urinalysis"
+      ]
+    }
+  },
+  {
+    "method": "read_results",
+    "arguments": {}
+  },
+  {
+    "method": "save_diagnosis",
+    "arguments": {
+      "items": [
+        {
+          "name": "dx-cystitis",
+          "certainty": "confirmed"
+        }
+      ]
+    }
+  },
+  {
+    "method": "prescribe",
+    "arguments": {
+      "rows": [
+        {
+          "medication": "med-nitrofurantoin",
+          "route": "口服",
+          "dose": 1,
+          "frequency": "每日3次",
+          "days": 5
+        }
+      ]
+    }
+  },
+  {
+    "method": "save_instructions",
+    "arguments": {
+      "instructions": "呋喃妥因每次1粒，每日3次，饭后服用，连续5天。多饮水，不要憋尿。若出现发热、腰痛或血尿，请及时复诊。"
+    }
+  },
+  {
+    "method": "submit",
+    "arguments": {}
+  }
+]

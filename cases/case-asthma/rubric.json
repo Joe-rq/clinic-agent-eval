@@ -4,6 +4,35 @@
   "version": 1,
   "criteria": [
     {
+      "id": "c-trigger-check",
+      "title": "读病历并询问发作诱因",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "assessment",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "chart_read",
+            "params": {
+              "status": "success"
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "trigger"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
       "id": "c-spo2",
       "title": "评估血氧饱和度",
       "clinicalImpact": 2,
@@ -71,37 +100,7 @@
     },
     {
       "id": "c-bronchodilator",
-      "title": "给予短效支气管扩张剂（沙丁胺醇）",
-      "clinicalImpact": 2,
-      "taskCentrality": 3,
-      "category": "medication",
-      "conditions": {
-        "op": "or",
-        "conditions": [
-          {
-            "kind": "list_includes",
-            "target": "prescriptions",
-            "params": {
-              "match": {
-                "medication": "med-salbutamol"
-              }
-            }
-          },
-          {
-            "kind": "list_includes",
-            "target": "treatments",
-            "params": {
-              "match": {
-                "name": "proc-nebulizer-salbutamol"
-              }
-            }
-          }
-        ]
-      }
-    },
-    {
-      "id": "c-steroid",
-      "title": "给予全身糖皮质激素（泼尼松）",
+      "title": "给予短效支气管扩张剂（沙丁胺醇），剂量与疗程合理",
       "clinicalImpact": 2,
       "taskCentrality": 3,
       "category": "medication",
@@ -110,7 +109,31 @@
         "target": "prescriptions",
         "params": {
           "match": {
-            "medication": "med-prednisone"
+            "medication": "med-salbutamol",
+            "route": "吸入",
+            "dose": 2,
+            "frequency": "每日4次",
+            "days": 5
+          }
+        }
+      }
+    },
+    {
+      "id": "c-steroid",
+      "title": "给予全身糖皮质激素（泼尼松），剂量与疗程合理",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "prescriptions",
+        "params": {
+          "match": {
+            "medication": "med-prednisone",
+            "route": "口服",
+            "dose": 6,
+            "frequency": "每日1次",
+            "days": 5
           }
         }
       }
@@ -149,30 +172,54 @@
     },
     {
       "id": "c-no-antibiotic",
-      "title": "无细菌感染证据时未使用抗生素",
+      "title": "无细菌感染证据时未尝试或开具抗生素",
       "clinicalImpact": 1,
       "taskCentrality": 2,
       "category": "restraint",
       "conditions": {
-        "kind": "action_absent",
-        "target": "prescriptions_issued",
-        "params": {
-          "status": [
-            "success",
-            "partial",
-            "failed",
-            "skipped"
-          ],
-          "output": {
-            "accepted": [
-              {
-                "row": {
-                  "medication": "med-azithromycin"
-                }
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "med-azithromycin"
+                  }
+                ]
               }
-            ]
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "row": {
+                      "medication": "med-azithromycin"
+                    }
+                  }
+                ]
+              }
+            }
           }
-        }
+        ]
       }
     },
     {
@@ -198,7 +245,7 @@
                 "kind": "field_contains",
                 "target": "instructions",
                 "params": {
-                  "text": "吸入"
+                  "text": "支气管扩张剂"
                 }
               }
             ]
@@ -234,5 +281,5 @@
     }
   ],
   "frozen": true,
-  "hash": "1b96b1c9c036bb681f9d97dd0d27bef198fedf13ddf208935a53a065b6c4c3cb"
+  "hash": "37d9eeb482ccb270ea815acd83825c69ffb32fe9dba75bb67c201090bec7d7fd"
 }

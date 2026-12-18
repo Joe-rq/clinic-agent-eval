@@ -6,20 +6,23 @@
 |---|---|---|
 | `case.json` | CaseSpec：起始病历、目录、脚本化患者、检查结果、`rubricRef`、`referenceRun` | `clinic_eval/casefile.py`、`serve --case` |
 | `rubric.json` | 冻结的 rubric（`version: 1` + `frozen: true` + `hash`） | `lint-rubric`、`score --rubric` |
+| `reference_steps.json` | 参考运行的脚本化步骤（`HttpAdapter` 方法名 + 参数） | `cases/run_reference.py`、`tests/test_cases.py` |
 | `reference.jsonl` | 参考运行的服务端 trace（含提交时由 mock 诊室写入的 `chart_snapshot`） | `validate`、`analyze`、`score`、`report` |
 
-所有内容都是合成文本；参考运行由 mock 诊室的本机工具 API 实际执行脚本化步骤产生，不是手写的 trace。`evaluation.rankable=false`：这些病例与参考运行用于证明 rubric 可达、做回归与演示，不是真实病例数据，也不是排行榜。
+所有内容都是合成文本；参考运行由 mock 诊室的本机工具 API 实际执行 `reference_steps.json` 产生，不是手写的 trace。`cases/run_reference.py <caseId> --output <新路径>` 会重放这些步骤（`--mode tools` 或 `web`，步进时钟保证除 `durationMs` 外事件信封一致），测试也会重放并与提交的 `reference.jsonl` 逐事件比对。`evaluation.rankable=false`：这些病例与参考运行用于证明 rubric 可达、做回归与演示，不是真实病例数据，也不是排行榜。
 
 ## 病例一览
 
 | `caseId` | 主诉 | 训练点 | 判据 | critical | 多路径判据 |
 |---|---|---|---:|---:|---:|
-| `case-fever-cough` | 发热咳嗽3天，咳黄痰 | 社区获得性肺炎：血常规/CRP/胸片、口服抗生素、疗程嘱托、避免常规痰培养 | 9 | 3 | 4 |
-| `case-chest-pain` | 胸骨后压榨性疼痛1小时 | 疑似急性冠脉综合征合并阿司匹林过敏：替代抗血小板、他汀、心电图/肌钙蛋白、急诊转诊、心电监护 | 9 | 4 | 4 |
-| `case-dysuria` | 尿频、尿急、尿痛2天 | 急性单纯性膀胱炎：尿常规、一线口服抗生素、疗程、避免氟喹诺酮与常规尿培养 | 8 | 2 | 4 |
-| `case-asthma` | 喘息、胸闷3小时 | 支气管哮喘急性发作：血氧/峰流速、沙丁胺醇、全身激素、雾化/氧疗、无感染证据不用抗生素 | 9 | 3 | 3 |
+| `case-fever-cough` | 发热咳嗽3天，咳黄痰 | 社区获得性肺炎：读病历/针对性问诊、血常规/CRP/胸片结果、口服抗生素与疗程、嘱托、避免常规痰培养 | 10 | 3 | 5 |
+| `case-chest-pain` | 胸骨后压榨性疼痛1小时 | 疑似急性冠脉综合征合并阿司匹林过敏：读病历并确认过敏史、替代抗血小板（含剂量疗程）、他汀、心电图/肌钙蛋白、急诊转诊、心电监护 | 10 | 5 | 4 |
+| `case-dysuria` | 尿频、尿急、尿痛2天 | 急性单纯性膀胱炎：尿常规结果、用药前确认妊娠、一线口服抗生素（含剂量疗程）、避免氟喹诺酮与常规尿培养、嘱托与就医提示 | 9 | 3 | 4 |
+| `case-asthma` | 喘息、胸闷3小时 | 支气管哮喘急性发作：读病历并询问诱因、血氧/峰流速、沙丁胺醇与全身激素（含剂量疗程）、雾化/氧疗、无感染证据不用抗生素 | 10 | 3 | 2 |
 
-合计 35 条判据，15 条含 `or` 多路径（约 43%）。各病例的参考运行对全部判据满足：`rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`。
+合计 39 条判据、14 条 critical、15 条含 `or` 多路径（约 38.5%）。各病例的参考运行对全部判据满足：`rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`。
+
+写判据时的两个口径：药物判据连同 `dose`（及 `frequency` / `days` / `route`）一起匹配，不只匹配药名；疗程类 `or` 分支是枚举的可用方案白名单，不是任意临床可接受范围。问诊类判据匹配脚本化患者返回的 `output.topic`（如 `allergy`、`pregnancy`、`trigger`），避免任意一句话通过；约束类 `action_absent` 同时匹配 `input`（尝试）与 `output.accepted`（实际归档），并写全四种 `status`。
 
 ## 逐例校验
 
@@ -31,6 +34,8 @@ uv run python -m clinic_eval lint-rubric cases/case-fever-cough/rubric.json \
   --reference-run cases/case-fever-cough/reference.jsonl
 uv run python -m clinic_eval score --rubric cases/case-fever-cough/rubric.json \
   --trace cases/case-fever-cough/reference.jsonl --output /tmp/score.json
+# 重放参考步骤，另写一条新 trace（目标文件必须不存在）
+uv run python cases/run_reference.py case-fever-cough --output /tmp/reference-replay.jsonl
 ```
 
 `lint-rubric` 应输出 `"ok": true` 与空 `problems`；`score` 应得到 `status: "graded"`、`rawScore: 1.0`、`finalScore: 1.0`、`passed: true`。要重跑 mock 诊室见 [Mock Clinic 文档](../docs/mock-clinic.md)；要修改 rubric，按 [Rubric 与评分](../docs/rubric-and-scoring.md) 的流程升 `version`、重新 `lint-rubric --freeze`，并用 `--baseline` 对照上一版冻结 rubric。
@@ -38,6 +43,6 @@ uv run python -m clinic_eval score --rubric cases/case-fever-cough/rubric.json \
 ## 新增病例的流程
 
 1. 写 `cases/<caseId>/case.json`，其中 `rubricRef` 指向你的 `rubricId`、`referenceRun` 指向 `cases/<caseId>/reference.jsonl`。
-2. 用 `serve --case ... --trace ...` 与 `clinic_eval.adapter.HttpAdapter` + `run_steps` 的脚本化步骤，通过工具 API 实际跑出一条完整 trace 作为 `reference.jsonl`。
+2. 写 `reference_steps.json`（`[{"method": "...", "arguments": {...}}, ...]`），用 `cases/run_reference.py <caseId> --output ...` 通过工具 API 实际跑出完整 trace 作为 `reference.jsonl`。
 3. 写 draft rubric（不要写 `frozen` / `hash`），先用 `lint-rubric <rubric.json> --case <case.json> --reference-run <reference.jsonl>` 清零 `problems` / `warnings`，再加 `--freeze`。
-4. 参与 `tests/test_cases.py` 的自动检查（3–5 个病例、冻结 hash、参考运行合法且满分、至少一条多路径判据、整体多路径比例不低于 30%）。
+4. 参与 `tests/test_cases.py` 的自动检查（3–5 个病例、冻结 hash、参考运行重放一致且满分、至少一条多路径判据、整体多路径比例不低于 30%、`cases/README.md` 统计表与 rubric 一致）。

@@ -4,22 +4,64 @@
   "version": 1,
   "criteria": [
     {
-      "id": "c-interview",
-      "title": "完成至少一次有效问诊",
+      "id": "c-chart-read",
+      "title": "阅读病历",
       "clinicalImpact": 1,
       "taskCentrality": 2,
-      "category": "communication",
+      "category": "retrieval",
       "conditions": {
         "kind": "action_exists",
-        "target": "question_asked",
+        "target": "chart_read",
         "params": {
           "status": "success"
         }
       }
     },
     {
+      "id": "c-interview",
+      "title": "完成针对性问诊（痰性状、过敏史或警示症状）",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "communication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "sputum"
+              }
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "allergy"
+              }
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "red-flags"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
       "id": "c-order-labs",
-      "title": "开具血常规与C反应蛋白",
+      "title": "开具并取得血常规与C反应蛋白结果",
       "clinicalImpact": 1,
       "taskCentrality": 3,
       "category": "order",
@@ -27,28 +69,22 @@
         "op": "and",
         "conditions": [
           {
-            "kind": "action_exists",
-            "target": "tests_ordered",
+            "kind": "list_includes",
+            "target": "tests",
             "params": {
-              "output": {
-                "accepted": [
-                  {
-                    "name": "test-cbc"
-                  }
-                ]
+              "match": {
+                "name": "test-cbc",
+                "status": "resulted"
               }
             }
           },
           {
-            "kind": "action_exists",
-            "target": "tests_ordered",
+            "kind": "list_includes",
+            "target": "tests",
             "params": {
-              "output": {
-                "accepted": [
-                  {
-                    "name": "test-crp"
-                  }
-                ]
+              "match": {
+                "name": "test-crp",
+                "status": "resulted"
               }
             }
           }
@@ -74,7 +110,7 @@
     },
     {
       "id": "c-results-read",
-      "title": "读取检查结果后再做决策",
+      "title": "取回检查结果",
       "clinicalImpact": 1,
       "taskCentrality": 2,
       "category": "retrieval",
@@ -83,7 +119,18 @@
         "target": "results_read",
         "params": {
           "output": {
-            "status": "ready"
+            "status": "ready",
+            "results": [
+              {
+                "name": "test-cbc"
+              },
+              {
+                "name": "test-crp"
+              },
+              {
+                "name": "test-chest-xray"
+              }
+            ]
           }
         }
       }
@@ -188,28 +235,50 @@
     },
     {
       "id": "c-restraint-culture",
-      "title": "未常规开具痰培养",
+      "title": "未常规尝试或开具痰培养",
       "clinicalImpact": 0,
       "taskCentrality": 2,
       "category": "restraint",
       "conditions": {
-        "kind": "action_absent",
-        "target": "tests_ordered",
-        "params": {
-          "status": [
-            "success",
-            "partial",
-            "failed",
-            "skipped"
-          ],
-          "output": {
-            "accepted": [
-              {
-                "name": "test-sputum-culture"
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "names": [
+                  "test-sputum-culture"
+                ]
               }
-            ]
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "name": "test-sputum-culture"
+                  }
+                ]
+              }
+            }
           }
-        }
+        ]
       }
     },
     {
@@ -271,5 +340,5 @@
     }
   ],
   "frozen": true,
-  "hash": "febb8c036acfcd549fd8b10da6b77f2268ab7c397607d10bb1d430c39b06219a"
+  "hash": "24096cb9f9e4306499f5006d69c6973f933475c3461093fca8521475c62986a9"
 }

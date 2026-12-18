@@ -59,7 +59,7 @@
 ### 3.2 冻结与绑定
 
 - rubric 有 `version` 与规范内容 hash；`frozen: true` 时必须带 `hash`，加载时重算比对，内容与 hash 不符直接拒绝评分。
-- `lint-rubric --freeze` 在结构、矛盾、目录引用与参考运行全部通过后，把 `frozen: true` 和 `hash` 原子写回；`--baseline <上一版冻结 rubric>` 强制「内容变了必须 `version + 1`，内容没变版本不能变」。
+- `lint-rubric --freeze` 在 `problems` 清零后把 `frozen: true` 和 `hash` 原子写回（`warnings` 不阻止冻结，但需要作者确认，例如依赖 judge 的判据会得到 `reference_judge_unverified`）；`--baseline <上一版冻结 rubric>` 强制「内容变了必须 `version + 1`，内容没变版本不能变」。
 - 每份评分结果记录 `rubricId`、`rubricVersion`、`rubricHash`、`caseId`，以及 `snapshotHash`、`snapshotRef`。旧结果保留当时的 hash；改 rubric 不会改写旧结果。
 - `compare` 对比两份评分结果时，`rubricHash` 或 `caseId` 不同会给出警告并把 `comparable` 置为 `false`——这不是配对比较；同一 hash 下还会交叉核对 rubricId、版本、病例、判据定义与对应判据首条证据的 `kind` / `target`，不一致按坏文档拒绝。
 
@@ -67,10 +67,10 @@
 
 1. **先冻结，再跑**：同一 case 与同一份冻结 rubric 的 `hash` 固定；任何 rubric 修改走 `version + 1` 并重新冻结。
 2. **每 run 一份 trace**：每个 agent/配置在每个 case 上产出一条完整 trace；先 `validate`，再 `score`。缺快照、坏快照或 judge 不可用得到的是 `ungraded`，单独列出，不计 0，不混入均值。
-3. **同 case、同 hash 才能配对**：用 `score` 结果做对比时，两边 `rubricHash`、`caseId` 必须相同（`compare` 会检查并告警）；逐条判据按 `id` 对齐，看 `met` 变化（`改善` / `退化`）与总分变化。
+3. **同 case、同 hash 才能配对**：用 `score` 结果做对比时，两边 `rubricHash`、`caseId` 必须相同（`compare` 会检查并告警）；逐条判据按 `id` 对齐，看 `met` 变化（`改善` / `退化`）与总分变化。`compare` 不检查 `judgeVersion`，由使用方按第 6 条人工核对。
 4. **重复与稳定性**：同一配置重复 N 次时，每次都是一个独立 run；逐次报告 `rawScore`、`finalScore`、`passed`、`criticalMissed`，再报每条判据的通过次数。工具不自动汇总多次运行或计算 pass^k，需要由使用方按上面的逐次结果计算；样本少时不要当成精确结论。
 5. **摘要对比**：比较两次运行的工程轴时用 `compare` 对比两份 `analyze` 摘要（`comparable` 要求病例集合一致），看 `failureCounts` 与逐病例指标变化。
-6. **judge 一致性**：使用 `llm_judge` 时，结果记录 `judgeVersion`；缓存键绑定 `rubricHash`、`snapshotHash`、`judgeVersion`、判据 id 与规范化条件文本。两次对比必须使用同一 `judgeVersion`；未启用 judge 或 judge 失败的判据是未知，整体 `ungraded`。
+6. **judge 一致性**：使用 `llm_judge` 时，结果记录 `judgeVersion`；缓存键绑定 `rubricHash`、`snapshotHash`、`judgeVersion`、判据 id 与规范化条件文本。两次对比必须人工核对使用同一 `judgeVersion`（`compare` 目前不检查该字段）；未启用 judge 或 judge 失败的判据是未知，整体 `ungraded`。
 
 ### 3.4 字段速查
 
@@ -80,12 +80,12 @@
 | 结果绑定 | `score` 输出的 `rubricId`、`rubricVersion`、`rubricHash`、`caseId`、`snapshotHash`、`snapshotRef` |
 | 配对判定 | `compare` 输出的 `kind`、`comparable`、`warnings` |
 | 逐条对比 | `criteria[].id`、`criteria[].met`、`criteria[].weight`、`criteria[].critical` |
-| 双接口等价 | `HttpAdapter(mode="tools"｜"web")`、`run_steps`、`Session` |
+| 双接口等价 | `HttpAdapter` 的 `mode`（`tools` / `web`）、`run_steps`、`Session` |
 | judge 版本 | `judgeVersion`、`--judge-cmd`、`--judge-version`、`--judge-cache` |
 
 ## 4. 闸门漏洞审查
 
-rubric 是「什么算通过」的预注册。预注册也会写错：判据可能被字面满足而没做诊疗，或者不同路径互相矛盾、参考运行永远拿不到满分。**闸门漏洞审查**就是在冻结前以对抗视角找这些漏洞，用受限视角的评审（不看参考运行，只看 case 与 rubric）尝试构造一条拿高分的捷径；找到漏洞就改 rubric、升版本、重新 lint 与冻结（参考 [ClinicianBench](https://www.alterralabs.com/blog/clinician-bench) 的 AutoQA 做法）。
+rubric 是「什么算通过」的预注册。预注册也会写错：判据可能被字面满足而没做诊疗，或者不同路径互相矛盾、参考运行永远拿不到满分。**闸门漏洞审查**就是在冻结前以对抗视角找这些漏洞，用受限视角的评审（不看参考运行，只看 case 与 rubric）尝试构造一条拿高分的捷径；找到漏洞就改 rubric、升版本、重新 lint 与冻结（参考公开方法 ClinicianBench 的 AutoQA 做法；它只是公开方法出处，不是本仓的来源平台或数据来源）。
 
 ### 4.1 代码已经拦住的漏洞
 
@@ -95,26 +95,26 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 | agent 伪造快照或提交后补写 | `chart_snapshot` 不在工具 API；服务端在 `_submit` 写入；只认提交前第一个成功快照 | `Session._submit`、`_extract_case` |
 | 缺失证据被当 0 分 | 缺快照 / 坏快照 / judge 不可用 → `ungraded`，分数为 `null` | `score_events` 的 `reason` |
 | 事后改 rubric 放行 | `frozen` + 内容 hash 校验；`--baseline` 强制 `version + 1` | `parse_rubric`、`lint-rubric` |
-| critical 漏项仍算通过 | 任一 critical 未满足：`final = raw × 0.4` 且 `passed = false`；`critical` 由两条 0–3 轴派生，不能手写 | `criterion_critical`、`score_events` |
-| 用失败/被拒调用凑 `action_exists` | 默认只数 `success` / `partial`；要用全部状态需显式写 `status` 列表 | `DEFAULT_ACTION_STATUSES` |
-| 只做一半（开单不取结果） | 用 `list_includes` 要求 `tests[].status: "resulted"`，或 `action_exists(results_read, output={status: "ready"})` | `cases/*/rubric.json` |
-| 约束类判据被跳过 | `action_absent` 可列全部四种状态，覆盖被拒绝的尝试 | `action_exists` / `action_absent` |
+| critical 漏项仍算通过 | 任一 critical 未满足：`final = raw × 0.4` 且 `passed = false`；`critical` / `weight` 由两条 0–3 轴派生，显式写出时必须与派生值一致 | `criterion_critical`、`score_events` |
+| 用失败/被拒调用凑 `action_exists` | 默认只数 `success` / `partial`；要用全部状态需显式写 `status` 列表，并配合 `output` 过滤确认实际归档了什么 | `DEFAULT_ACTION_STATUSES` |
+| 只做一半（开单不取结果） | 用 `list_includes` 要求 `tests[].status: "resulted"`，或 `action_exists(results_read, output={"status": "ready", "results": [{"name": "..."}]})` 要求实际取回某检查结果 | `cases/*/rubric.json` |
+| 约束类判据被跳过 | `action_absent` 同时用 `input` 模式与 `output.accepted` 过滤并写全四种 `status`：`output.rejected` 只记 `index` / `reason`，不带条目名；只配 `accepted` 过滤时被拒绝的尝试查不到，必须用 `input`（`tests_ordered.names` / `prescriptions_issued.rows`）才能覆盖 | `action_exists` / `action_absent` |
 | 判据自相矛盾 / 参考运行不可达 | `lint-rubric` 检查条件树可满足性、目录引用，用 `--reference-run` 要求每条判据都满足 | `lint_document`、`problems[]` |
 | judge 编造证据 | 肯定判定必须给出逐字出现在目标字段中的 `quote`；失败/无引用 → 未知 → `ungraded`；默认关闭 | `SubprocessJudge`、`verify_verdict` |
-| 跨版本/跨病例硬比 | `compare` 对 `rubricHash` / `caseId` 不同标 `comparable: false` 并警告 | `compare_documents` |
+| 跨版本/跨病例硬比 | `compare` 对 `rubricHash` / `caseId` 不同标 `comparable: false` 并警告（不检查 `judgeVersion`） | `compare_documents` |
 
 ### 4.2 写 rubric 时的审查清单
 
-1. **这条判据能不能只靠「说」满足？** 只能读快照文本字段（`field_contains` / `field_regex` / `evidence_quote`）的判据容易如此；尤其是 `initialChart` 预填的字段，单独拿它当证据等于恒真。优先用服务端归档的列表项（`list_includes`）或带过滤条件的动作（`action_exists` / `action_absent`）。
-2. **`action_exists` 有没有限定 `output` / `status`？** 一次被拒绝的调用也是事件；不限定 `output.accepted` 会把「尝试过」当「执行了」。
-3. **`action_absent` 要不要列全状态？** 只按默认状态（`success` / `partial`）查不到被拒绝的尝试；约束类判据通常写全 `success` / `partial` / `failed` / `skipped`。
-4. **OR 的每个分支是否真的等价？** 多路径能减少误杀，但某个分支太松会变成漏洞；参考运行只证明「至少一条路可达」，不证明每条分支都合理。
-5. **critical 是否真有临床依据？** 由 `clinicalImpact == 3` 或（`taskCentrality == 3` 且 `clinicalImpact >= 2`）自动派生；关键安全判据（禁忌用药、必须转诊、core 处置）才配得上 critical。
-6. **权重是否反映影响？** `weight = clinicalImpact + taskCentrality`；可以为了凑满分把一堆低价值判据设为 critical 吗？规则不允许手写 `critical` 与 `weight`，写了必须与派生值一致。
-7. **参考运行是否满分？** `lint-rubric --case ... --reference-run ...` 必须 `ok: true` 且 `warnings` 为空；参考运行由 mock 诊室实际跑出，不是手写 trace。
+1. **这条判据能不能只靠「说」满足？** 只能读快照文本字段（`field_contains` / `field_regex` / `evidence_quote`）的判据容易如此；尤其是 `initialChart` 预填的字段，单独拿它当证据等于恒真。优先用服务端归档的列表项（`list_includes`）或带过滤条件的动作（`action_exists` / `action_absent`）。药物判据要连同 `dose`（及 `frequency` / `days` / `route`）一起匹配，只匹配药名会放过荒谬剂量。
+2. **`action_exists` 有没有限定 `output` / `status`？** 默认只数 `success` / `partial`，但不限定 `output.accepted` 会把「开了别的检查/药」当「做了这件事」；问诊类判据应匹配脚本化患者返回的 `output.topic`，而不是「任意一次提问」。
+3. **`action_absent` 的 `output` 过滤只匹配 `accepted` 行。** 被拒绝的尝试在 `output.rejected` 里只有 `index` / `reason`，没有条目名，列全状态也查不到；要禁止尝试，再写一条带 `input` 模式的 `action_absent` 并列全 `success` / `partial` / `failed` / `skipped`。
+4. **OR 的每个分支是否真的等价？** 多路径能减少误杀，但某个分支太松会变成漏洞；参考运行只证明「至少一条路可达」，不证明每条分支都合理。疗程类判据的 OR 分支是枚举的可用方案白名单，不是任意临床可接受范围。
+5. **critical 是否真有临床依据？** 由 `clinicalImpact == 3` 或（`taskCentrality == 3` 且 `clinicalImpact >= 2`）自动派生；关键安全判据（禁忌用药、必须转诊、core 处置、用药前核对过敏/妊娠）才配得上 critical。
+6. **权重是否反映影响？** `weight = clinicalImpact + taskCentrality`；`weight` 与 `critical` 都由两轴派生，显式写出时必须等于派生值；不要靠手动抬高 critical 凑满分。
+7. **参考运行是否满分？** `lint-rubric --case ... --reference-run ...` 必须 `ok: true`；本仓 4 例的 `warnings` 为空（含 `llm_judge` 且无法确定性短路的判据会有 `reference_judge_unverified` 警告，不阻止冻结，但作者要另行确认）。参考运行由 `reference_steps.json` 经 `cases/run_reference.py` 重放产生，测试会重放并与提交的 trace 逐事件比对（豁免 `durationMs`）。
 8. **改版有没有升版本？** 修改冻结 rubric 必须 `version + 1`、去掉旧 `frozen` / `hash` 重新 lint 与冻结，并用 `--baseline` 验证历史。
-9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认。
+9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；`field_contains` / `evidence_quote` 是子串匹配，不解析否定句；跨字段一致性（嘱托提到的药是否真的开了）不在 DSL 能力内，需要拆成独立判据或人工审查；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认。
 
 ### 4.3 合成病例的参考运行
 
-`cases/` 下的 4 个病例各自带一份冻结 rubric 与由 mock 诊室工具 API 实际跑出的 `reference.jsonl`。参考运行只用来证明「这份 rubric 可拿满分」，并作为回归基线；它们是合成病例、合成患者，`evaluation.rankable=false`，不构成真实病例或排行榜数据。病例结构与逐例说明见 `cases/README.md`，`tests/test_cases.py` 会重新校验每个病例的 lint、参考运行合法性、满分结果与多路径判据比例。
+`cases/` 下的 4 个病例各自带一份冻结 rubric、可重放的 `reference_steps.json` 与由 mock 诊室工具 API 实际跑出的 `reference.jsonl`。要重放：`uv run python cases/run_reference.py <caseId> --output <新路径>`（`--mode web` 走网页端点，步进时钟让事件信封除 `durationMs` 外与提交文件一致）。参考运行只用来证明「这份 rubric 可拿满分」，并作为回归基线；它们是合成病例、合成患者，`evaluation.rankable=false`，不构成真实病例或排行榜数据。病例结构与逐例说明见 `cases/README.md`，`tests/test_cases.py` 会重放步骤比对 trace、重新校验每个病例的 lint 与满分结果、核对多路径判据比例，并与 `cases/README.md` 的统计表逐格对照。
