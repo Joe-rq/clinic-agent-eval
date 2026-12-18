@@ -136,7 +136,7 @@ def _check_records(items: Any, where: str, required: tuple[str, ...] = ()) -> No
                 raise ValueError(f"{where}: {key} must be a string")
 
 
-def _check_summary(summary: Any, what: str) -> None:
+def check_summary(summary: Any, what: str) -> None:
     """Raise ``ValueError`` unless ``summary`` has the shape ``analyze`` writes.
 
     A report built from a wrong document (an empty config, say) would look
@@ -212,9 +212,9 @@ def _check_summary(summary: Any, what: str) -> None:
 
 def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
     """Return the Markdown report for one summary, optionally against a baseline summary."""
-    _check_summary(summary, "summary")
+    check_summary(summary, "summary")
     if baseline is not None:
-        _check_summary(baseline, "baseline")
+        check_summary(baseline, "baseline")
     cases: dict[str, Any] = summary["cases"]
     lines: list[str] = [
         "# 临床问诊 Agent 评测复盘",

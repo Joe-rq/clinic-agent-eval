@@ -1,10 +1,10 @@
 # clinic-agent-eval
 
-**English summary:** A self-contained evaluation harness for clinical consultation agents (in progress). Shipped so far: server-authoritative traces with a mandatory final chart snapshot, a trace validator/analyzer/reporter/redactor and leak scanner, and a mock clinic (tool API plus a simple web page driven by one session engine). A weighted rubric format with critical-criterion gating, a clinical-axis grader and reproducible synthetic cases arrive in later parts; the two-axis failure taxonomy is defined in the docs, with the harness axis implemented. Standard library only. `evaluation.rankable=false`: it is a method demo and regression harness, not a leaderboard.
+**English summary:** A self-contained evaluation harness for clinical consultation agents (in progress). Shipped so far: server-authoritative traces with a mandatory final chart snapshot, a trace validator/analyzer/reporter/redactor and leak scanner, a mock clinic (tool API plus a simple web page driven by one session engine), and a frozen weighted rubric DSL with a deterministic grader (critical-criterion gating, three-valued optional LLM judge with verbatim-quote checks and caching), a rubric linter/reference-run checker and a score/summary comparator. Reproducible synthetic cases arrive in a later part; the two-axis failure taxonomy is defined in the docs, with the harness axis implemented. Standard library only. `evaluation.rankable=false`: it is a method demo and regression harness, not a leaderboard.
 
 ---
 
-> 状态：建设中。trace 工具链与 mock 诊室已到位；rubric 评分器与合成病例在后续 PR 陆续补齐，README 最后统一重写。
+> 状态：建设中。trace 工具链、mock 诊室与 rubric 评分器已到位；合成病例与最终 README 在后续 PR 补齐。
 
 ## 现在可以运行
 
@@ -15,6 +15,9 @@ uv run python -m clinic_eval report    <summary.json> --output report.md [--base
 uv run python -m clinic_eval redact    <trace.jsonl> --output redacted.jsonl
 uv run python -m clinic_eval leak-scan . [--denylist <file>] [--exclude <dir>] [--history]
 uv run python -m clinic_eval serve --case <case.json> --trace <trace.jsonl> [--run-id ...] [--budget-seconds ...]
+uv run python -m clinic_eval score --rubric <rubric.json> --trace <trace.jsonl> [--output score.json] [--judge-cmd ...]
+uv run python -m clinic_eval lint-rubric <rubric.json> [--case <case.json>] [--reference-run <trace.jsonl>] [--freeze]
+uv run python -m clinic_eval compare <baseline.json> <current.json> [--output delta.md]
 uv run python -m unittest discover -s tests -v                  # 单测
 ```
 
@@ -36,4 +39,5 @@ uv run python -m unittest discover -s tests -v                  # 单测
 
 - [Trace Schema v1](docs/trace-schema.md)
 - [Mock Clinic（合成病例会话引擎）](docs/mock-clinic.md)
+- [Rubric 与评分（lint-rubric / score / compare）](docs/rubric-and-scoring.md)
 - [双轴失效分类](docs/failure-taxonomy.md)

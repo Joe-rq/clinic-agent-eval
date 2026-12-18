@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import unittest
+
+from clinic_eval.rubric import (
+    CATEGORIES,
+    content_hash,
+    criterion_critical,
+    criterion_weight,
+    parse_rubric,
+)
+from helpers import criterion, group, leaf, rubric_document
+
+
+class RubricParseTests(unittest.TestCase):
+    def test_minimal_document_and_derived_fields(self) -> None:
+        rubric = parse_rubric(rubric_document())
+        self.assertEqual(rubric.rubric_id, "rubric-demo")
+        self.assertEqual(rubric.case_id, "case-1")
+        self.assertEqual(rubric.version, 1)
+        self.assertFalse(rubric.frozen)
+        self.assertEqual(len(rubric.hash), 64)
+        entry = rubric.criteria[0]
+        self.assertEqual(entry.weight, criterion_weight(1, 1))
+        self.assertEqual(entry.weight, 2)
+        self.assertFalse(entry.critical)
+        self.assertEqual(content_hash(rubric), rubric.hash)
+
+    def test_bare_condition_is_an_and_group_of_one(self) -> None:
+        shorthand = rubric_document(criterion("c1", conditions=leaf("field_contains", "allergy", text="过敏")))
+        explicit = rubric_document(
+            criterion("c1", conditions=group("and", leaf("field_contains", "allergy", text="过敏")))
+        )
+        first = parse_rubric(shorthand)
+        second = parse_rubric(explicit)
+        self.assertEqual(first.criteria[0].conditions.op, "and")
+        self.assertEqual(first.hash, second.hash)
+
+    def test_nested_groups_parse(self) -> None:
+        conditions = group(
+            "and",
+            leaf("field_contains", "allergy", text="否认"),
+            group(
+                "or",
+                leaf("list_includes", "diagnosis", match={"name": "dx-alpha"}),
+                leaf("list_includes", "diagnosis", match={"name": "dx-beta"}),
+            ),
+        )
+        rubric = parse_rubric(rubric_document(criterion("c1", conditions=conditions)))
+        root = rubric.criteria[0].conditions
+        self.assertEqual(root.op, "and")
+        self.assertEqual(len(root.items), 2)
+        branch = root.items[1]
+        self.assertEqual(branch.op, "or")
+        self.assertEqual(len(branch.items), 2)
+
+    def test_derived_fields_may_be_written_when_they_match(self) -> None:
+        plain = parse_rubric(rubric_document(criterion("c1", clinicalImpact=2, taskCentrality=3)))
+        written = parse_rubric(
+            rubric_document(criterion("c1", clinicalImpact=2, taskCentrality=3, weight=5, critical=True))
+        )
+        self.assertEqual(plain.hash, written.hash)
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", clinicalImpact=2, taskCentrality=3, weight=4)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", clinicalImpact=2, taskCentrality=3, critical=False)))
+
+    def test_critical_rule(self) -> None:
+        cases = {
+            (0, 0): False,
+            (3, 0): True,
+            (3, 3): True,
+            (2, 3): True,
+            (1, 3): False,
+            (2, 2): False,
+        }
+        for (impact, centrality), expected in cases.items():
+            self.assertIs(criterion_critical(impact, centrality), expected, (impact, centrality))
+        self.assertTrue(criterion_critical(3, 1))
+
+    def test_every_category_is_accepted_and_others_rejected(self) -> None:
+        for category in CATEGORIES:
+            parse_rubric(rubric_document(criterion("c1", category=category)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", category="billing")))
+
+    def test_structure_errors(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_rubric([])
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(extra=1))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criteria=[]))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", surprise=1)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1"), criterion("c1")))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", clinicalImpact=4)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", clinicalImpact=-1)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", clinicalImpact=True)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", taskCentrality=1.5)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", title="")))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", title="x" * 501)))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(rubricId="", caseId="case-1"))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(version=0))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(version=True))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(version=1_000_001))
+
+    def test_total_weight_must_be_positive(self) -> None:
+        zero = criterion("c1", clinicalImpact=0, taskCentrality=0)
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(zero))
+
+    def test_criteria_count_limit(self) -> None:
+        entries = [criterion(f"c{index}") for index in range(201)]
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(*entries))
+
+    def test_condition_group_errors(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions={"op": "xor", "conditions": []})))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions={"op": "and", "conditions": []})))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions={"op": "and", "conditions": [], "x": 1})))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions={"kind": "field_equals"})))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("nope", "allergy"))))
+        too_many = group("and", *[leaf("field_equals", "allergy", value="x") for _ in range(51)])
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=too_many)))
+
+    def test_condition_depth_limit(self) -> None:
+        node: dict = leaf("field_equals", "allergy", value="x")
+        for _ in range(8):
+            node = group("and", node)
+        parse_rubric(rubric_document(criterion("c1", conditions=node)))
+        node = group("and", node)
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=node)))
+
+    def test_text_condition_targets_and_params(self) -> None:
+        for kind in ("field_equals", "field_contains", "field_regex", "evidence_quote", "llm_judge"):
+            with self.assertRaises(ValueError):
+                parse_rubric(rubric_document(criterion("c1", conditions=leaf(kind, "diagnosis", value="x"))))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("field_equals", "allergy", value=3))))
+        parse_rubric(rubric_document(criterion("c1", conditions=leaf("field_equals", "allergy", value=""))))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("field_contains", "allergy", text=""))))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("field_contains", "allergy", text="x", z=1))))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="("))))
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="x", flags="g")))
+            )
+        parsed = parse_rubric(
+            rubric_document(criterion("c1", conditions=leaf("field_regex", "allergy", pattern="x", flags="im")))
+        )
+        condition = parsed.criteria[0].conditions.items[0]
+        self.assertIsNotNone(condition.pattern)
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("evidence_quote", "allergy", quote=""))))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("llm_judge", "allergy"))))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("llm_judge", "allergy", prompt=""))))
+
+    def test_list_condition_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("list_includes", "allergy", match={"a": 1}))))
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("list_includes", "diagnosis", match={}))))
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(criterion("c1", conditions=leaf("list_includes", "diagnosis", match={"nope": "x"})))
+            )
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(criterion("c1", conditions=leaf("list_includes", "diagnosis", match={"name": {}})))
+            )
+        parse_rubric(
+            rubric_document(criterion("c1", conditions=leaf("list_includes", "diagnosis", match={"name": "dx"})))
+        )
+
+    def test_action_condition_validation(self) -> None:
+        for target in ("not_a_tool", "run_started", "run_completed"):
+            with self.assertRaises(ValueError):
+                parse_rubric(rubric_document(criterion("c1", conditions=leaf("action_exists", target))))
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(criterion("c1", conditions=leaf("action_exists", "tests_ordered", status="done")))
+            )
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("action_exists", "tests_ordered", status=[]))))
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(
+                    criterion("c1", conditions=leaf("action_exists", "tests_ordered", status=["success", 1]))
+                )
+            )
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("action_exists", "tests_ordered", input=[]))))
+        with self.assertRaises(ValueError):
+            parse_rubric(
+                rubric_document(
+                    criterion("c1", conditions=leaf("action_exists", "tests_ordered", input={"x": float("nan")}))
+                )
+            )
+        with self.assertRaises(ValueError):
+            parse_rubric(rubric_document(criterion("c1", conditions=leaf("action_exists", "tests_ordered", other={}))))
+        parse_rubric(
+            rubric_document(
+                criterion(
+                    "c1",
+                    conditions=leaf(
+                        "action_exists",
+                        "tests_ordered",
+                        status=["success", "partial"],
+                        input={"names": ["test-alpha"]},
+                        output={"accepted": [{"name": "test-alpha"}]},
+                    ),
+                )
+            )
+        )
+        parse_rubric(rubric_document(criterion("c1", conditions=leaf("action_absent", "treatments_issued"))))
+
+
+class RubricHashTests(unittest.TestCase):
+    def test_hash_is_stable_across_key_order(self) -> None:
+        first = rubric_document(
+            criterion("c1", conditions=leaf("action_exists", "tests_ordered", input={"names": ["a", "b"]}))
+        )
+        second = rubric_document(
+            criterion(
+                "c1",
+                conditions={
+                    "target": "tests_ordered",
+                    "params": {"input": {"names": ["a", "b"]}},
+                    "kind": "action_exists",
+                },
+            )
+        )
+        self.assertEqual(parse_rubric(first).hash, parse_rubric(second).hash)
+
+    def test_hash_changes_with_content_or_version(self) -> None:
+        base = parse_rubric(rubric_document()).hash
+        self.assertNotEqual(base, parse_rubric(rubric_document(version=2)).hash)
+        self.assertNotEqual(base, parse_rubric(rubric_document(rubricId="other")).hash)
+        self.assertNotEqual(base, parse_rubric(rubric_document(criterion("c1", title="别的标题"))).hash)
+        self.assertNotEqual(base, parse_rubric(rubric_document(criterion("c1", clinicalImpact=2))).hash)
+
+    def test_frozen_requires_hash_and_matching_content(self) -> None:
+        document = rubric_document()
+        rubric = parse_rubric(document)
+        with self.assertRaises(ValueError):
+            parse_rubric({**document, "frozen": True})
+        with self.assertRaises(ValueError):
+            parse_rubric({**document, "frozen": "yes"})
+        with self.assertRaises(ValueError):
+            parse_rubric({**document, "hash": "abc"})
+        frozen = {**document, "frozen": True, "hash": rubric.hash}
+        parsed = parse_rubric(frozen, require_frozen=True)
+        self.assertTrue(parsed.frozen)
+        self.assertEqual(parsed.hash, rubric.hash)
+        tampered = {**frozen, "criteria": [criterion("c1", title="改过的标题")]}
+        with self.assertRaises(ValueError):
+            parse_rubric(tampered)
+        unchecked = parse_rubric(tampered, verify_hash=False)
+        self.assertNotEqual(unchecked.hash, rubric.hash)
+        with self.assertRaises(ValueError):
+            parse_rubric(document, require_frozen=True)
+        with self.assertRaises(ValueError):
+            parse_rubric({**document, "hash": rubric.hash.replace("a", "b") if "a" in rubric.hash else "0" * 64})
+
+    def test_wrong_hash_without_frozen_is_still_rejected(self) -> None:
+        document = rubric_document()
+        wrong = "0" * 64 if parse_rubric(document).hash != "0" * 64 else "1" * 64
+        with self.assertRaises(ValueError):
+            parse_rubric({**document, "hash": wrong})
+
+
+if __name__ == "__main__":
+    unittest.main()

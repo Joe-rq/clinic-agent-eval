@@ -16,18 +16,24 @@ import sys
 from . import PROG, __version__
 from .analyze import main as analyze_main
 from .common import emit_json
+from .compare import main as compare_main
 from .leakscan import main as leakscan_main
+from .lint_rubric import main as lint_rubric_main
 from .privacy import mask_text
 from .redact import main as redact_main
 from .report import main as report_main
+from .score import main as score_main
 from .serve import main as serve_main
 from .validate import main as validate_main
 
 COMMANDS = {
     "analyze": analyze_main,
+    "compare": compare_main,
     "leak-scan": leakscan_main,
+    "lint-rubric": lint_rubric_main,
     "redact": redact_main,
     "report": report_main,
+    "score": score_main,
     "serve": serve_main,
     "validate": validate_main,
 }

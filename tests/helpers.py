@@ -221,3 +221,50 @@ def make_case(**overrides: Any) -> Any:
     from clinic_eval.casefile import parse_case
 
     return parse_case(case_document(**overrides))
+
+
+def leaf(kind: str, target: str, **params: Any) -> dict[str, Any]:
+    """A rubric condition leaf."""
+    return {"kind": kind, "target": target, "params": params}
+
+
+def group(op: str, *conditions: Any) -> dict[str, Any]:
+    """An ``and`` / ``or`` condition group."""
+    return {"op": op, "conditions": list(conditions)}
+
+
+def criterion(identifier: str = "c1", **overrides: Any) -> dict[str, Any]:
+    """A rubric criterion; the default condition matches ``complete()``."""
+    entry: dict[str, Any] = {
+        "id": identifier,
+        "title": f"判据 {identifier}",
+        "clinicalImpact": 1,
+        "taskCentrality": 1,
+        "category": "assessment",
+        "conditions": leaf("field_equals", "allergy", value="否认药物过敏史"),
+    }
+    entry.update(overrides)
+    return entry
+
+
+def rubric_document(*criteria: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+    """A synthetic rubric document targeting ``case-1``."""
+    document: dict[str, Any] = {
+        "rubricId": "rubric-demo",
+        "caseId": "case-1",
+        "version": 1,
+        "criteria": list(criteria) if criteria else [criterion()],
+    }
+    document.update(overrides)
+    return document
+
+
+def freeze_rubric(document: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a draft rubric document with ``frozen`` and its hash set."""
+    from clinic_eval.rubric import parse_rubric
+
+    rubric = parse_rubric(document, verify_hash=False)
+    frozen = dict(document)
+    frozen["frozen"] = True
+    frozen["hash"] = rubric.hash
+    return frozen
