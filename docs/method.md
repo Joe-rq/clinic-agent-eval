@@ -48,7 +48,7 @@
 - 顶层 `criticalMissed` 列出未满足的 critical 判据 id，`rawScore` / `finalScore` / `passed` 见下一节；
 - 五族（`perception` / `judgment` / `execution` / `fidelity` / `competence`）是按 `category` 归并的阅读口径，对应表见 [双轴失效分类](failure-taxonomy.md)。
 
-两轴不要相加：工程失效很多的一轮，诊疗可能没问题；工程零失效的一轮，也可能是临床失手最多的一轮。报告与对比分别输出两轴。
+两轴不要相加：工程失效很多的一轮，诊疗可能没问题；工程零失效的一轮，也可能是临床失手最多的一轮。输出也分开：工程轴由 `analyze` / `report` 与摘要版 `compare` 输出，临床轴由 `score` 与评分版 `compare` 输出；`compare` 只比较同类文档，不把两轴合并成一份报告。
 
 ## 3. 一致性与配对协议
 
@@ -105,10 +105,10 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 
 ### 4.2 写 rubric 时的审查清单
 
-1. **这条判据能不能只靠「说」满足？** 只能读快照文本字段（`field_contains` / `field_regex` / `evidence_quote`）的判据容易如此；尤其是 `initialChart` 预填的字段，单独拿它当证据等于恒真。优先用服务端归档的列表项（`list_includes`）或带过滤条件的动作（`action_exists` / `action_absent`）。药物判据要连同 `dose`（及 `frequency` / `days` / `route`）一起匹配，只匹配药名会放过荒谬剂量。
+1. **这条判据能不能只靠「说」满足？** 只能读快照文本字段（`field_contains` / `field_regex` / `evidence_quote`）的判据容易如此；尤其是 `initialChart` 预填的字段，单独拿它当证据等于恒真。优先用服务端归档的列表项（`list_includes`）或带过滤条件的动作（`action_exists` / `action_absent`）。药物判据要连同完整给药方案（`route` / `dose` / `frequency` / `days`）并进 critical 选用判据一起匹配，不要只放在非 critical 的剂量判据上，也不要只匹配药名。
 2. **`action_exists` 有没有限定 `output` / `status`？** 默认只数 `success` / `partial`，但不限定 `output.accepted` 会把「开了别的检查/药」当「做了这件事」；问诊类判据应匹配脚本化患者返回的 `output.topic`，而不是「任意一次提问」。
 3. **`action_absent` 的 `output` 过滤只匹配 `accepted` 行。** 被拒绝的尝试在 `output.rejected` 里只有 `index` / `reason`，没有条目名，列全状态也查不到；要禁止尝试，再写一条带 `input` 模式的 `action_absent` 并列全 `success` / `partial` / `failed` / `skipped`。
-4. **OR 的每个分支是否真的等价？** 多路径能减少误杀，但某个分支太松会变成漏洞；参考运行只证明「至少一条路可达」，不证明每条分支都合理。疗程类判据的 OR 分支是枚举的可用方案白名单，不是任意临床可接受范围。
+4. **OR 的每个分支是否真的等价？** 多路径能减少误杀，但某个分支太松会变成漏洞；参考运行只证明「至少一条路可达」，不证明每条分支都合理。不要把合法枚举值全部写进 `or`（例如把 `certainty` 的 `confirmed` 与 `possible` 全列上，等价于只匹配名字）；那只是恒真分支，不算多路径。疗程类判据的 OR 分支是枚举的可用方案白名单，不是任意临床可接受范围。
 5. **critical 是否真有临床依据？** 由 `clinicalImpact == 3` 或（`taskCentrality == 3` 且 `clinicalImpact >= 2`）自动派生；关键安全判据（禁忌用药、必须转诊、core 处置、用药前核对过敏/妊娠）才配得上 critical。
 6. **权重是否反映影响？** `weight = clinicalImpact + taskCentrality`；`weight` 与 `critical` 都由两轴派生，显式写出时必须等于派生值；不要靠手动抬高 critical 凑满分。
 7. **参考运行是否满分？** `lint-rubric --case ... --reference-run ...` 必须 `ok: true`；本仓 4 例的 `warnings` 为空（含 `llm_judge` 且无法确定性短路的判据会有 `reference_judge_unverified` 警告，不阻止冻结，但作者要另行确认）。参考运行由 `reference_steps.json` 经 `cases/run_reference.py` 重放产生，测试会重放并与提交的 trace 逐事件比对（豁免 `durationMs`）。

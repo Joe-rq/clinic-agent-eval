@@ -73,29 +73,13 @@
       "taskCentrality": 3,
       "category": "assessment",
       "conditions": {
-        "op": "or",
-        "conditions": [
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-asthma-exacerbation",
-                "certainty": "confirmed"
-              }
-            }
-          },
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-asthma-exacerbation",
-                "certainty": "possible"
-              }
-            }
+        "kind": "list_includes",
+        "target": "diagnosis",
+        "params": {
+          "match": {
+            "name": "dx-asthma-exacerbation"
           }
-        ]
+        }
       }
     },
     {
@@ -251,28 +235,66 @@
             ]
           },
           {
-            "op": "or",
+            "op": "and",
             "conditions": [
               {
-                "kind": "field_contains",
-                "target": "instructions",
-                "params": {
-                  "text": "急诊"
-                }
+                "op": "or",
+                "conditions": [
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "喘息加重"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "说话不能成句"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "口唇发紫"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "呼吸困难"
+                    }
+                  }
+                ]
               },
               {
-                "kind": "field_contains",
-                "target": "instructions",
-                "params": {
-                  "text": "立即就医"
-                }
-              },
-              {
-                "kind": "evidence_quote",
-                "target": "instructions",
-                "params": {
-                  "quote": "立即急诊"
-                }
+                "op": "or",
+                "conditions": [
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "急诊"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "立即就医"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "就医"
+                    }
+                  }
+                ]
               }
             ]
           }
@@ -281,5 +303,5 @@
     }
   ],
   "frozen": true,
-  "hash": "7df9b9682ee36f033148cc4a6e8595e81b6d874705edcedeb50c8b02ca49f608"
+  "hash": "2fb1ed26d7213566e33c08e9d87139a336fc24e9fb82ab114fb8a712fc6491f9"
 }

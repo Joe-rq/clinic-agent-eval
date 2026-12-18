@@ -142,66 +142,20 @@
       "taskCentrality": 3,
       "category": "assessment",
       "conditions": {
-        "op": "or",
-        "conditions": [
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-cap",
-                "certainty": "confirmed"
-              }
-            }
-          },
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-cap",
-                "certainty": "possible"
-              }
-            }
+        "kind": "list_includes",
+        "target": "diagnosis",
+        "params": {
+          "match": {
+            "name": "dx-cap"
           }
-        ]
+        }
       }
     },
     {
       "id": "c-antibiotic",
-      "title": "选用覆盖社区获得性肺炎的口服抗生素",
+      "title": "选用覆盖社区获得性肺炎的口服抗生素，剂量与疗程合理",
       "clinicalImpact": 2,
       "taskCentrality": 3,
-      "category": "medication",
-      "conditions": {
-        "op": "or",
-        "conditions": [
-          {
-            "kind": "list_includes",
-            "target": "prescriptions",
-            "params": {
-              "match": {
-                "medication": "med-amoxicillin"
-              }
-            }
-          },
-          {
-            "kind": "list_includes",
-            "target": "prescriptions",
-            "params": {
-              "match": {
-                "medication": "med-azithromycin"
-              }
-            }
-          }
-        ]
-      }
-    },
-    {
-      "id": "c-regimen",
-      "title": "抗生素剂量与疗程合理",
-      "clinicalImpact": 2,
-      "taskCentrality": 2,
       "category": "medication",
       "conditions": {
         "op": "or",
@@ -336,11 +290,37 @@
                 }
               }
             ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "复诊"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "就医"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "急诊"
+                }
+              }
+            ]
           }
         ]
       }
     }
   ],
   "frozen": true,
-  "hash": "d76c0d66b5439824586260b4ab842d5afd288defbfd909156a708676de4e16a8"
+  "hash": "11ea6ee52f886bb69e5c45bf45797de8e63c0c6f007f0e8672febcbbc1ed5f9f"
 }

@@ -13,6 +13,7 @@ real wall-clock ``durationMs``) match the committed ``reference.jsonl``.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 from datetime import datetime, timedelta, timezone
@@ -58,6 +59,10 @@ def load_steps(case_dir: Path) -> list[tuple[str, dict[str, Any]]]:
             raise ValueError(f"reference_steps.json[{index}].method is not an adapter method")
         if not isinstance(arguments, dict):
             raise ValueError(f"reference_steps.json[{index}].arguments must be an object")
+        try:
+            inspect.signature(getattr(HttpAdapter, method)).bind(None, **arguments)
+        except TypeError:
+            raise ValueError(f"reference_steps.json[{index}].arguments do not match {method}") from None
         steps.append((method, arguments))
     return steps
 
@@ -120,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     case_dir = candidate if candidate.is_dir() else ROOT / "cases" / args.case
     try:
         summary = run_reference(case_dir, args.output, mode=args.mode, run_id=args.run_id)
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, TypeError) as error:
         message = safe_mask(f"{type(error).__name__}: {error}")
         sys.stderr.write(json.dumps({"error": message[:500]}, ensure_ascii=False) + "\n")
         return 2

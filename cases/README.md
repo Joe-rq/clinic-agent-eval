@@ -15,14 +15,14 @@
 
 | `caseId` | 主诉 | 训练点 | 判据 | critical | 多路径判据 |
 |---|---|---|---:|---:|---:|
-| `case-fever-cough` | 发热咳嗽3天，咳黄痰 | 社区获得性肺炎：读病历/针对性问诊、血常规/CRP/胸片结果、口服抗生素与疗程、嘱托、避免常规痰培养 | 10 | 3 | 5 |
-| `case-chest-pain` | 胸骨后压榨性疼痛1小时 | 疑似急性冠脉综合征合并阿司匹林过敏：读病历并确认过敏史、替代抗血小板（含剂量疗程）、他汀、心电图/肌钙蛋白、急诊转诊、心电监护 | 10 | 5 | 4 |
-| `case-dysuria` | 尿频、尿急、尿痛2天 | 急性单纯性膀胱炎：尿常规结果、读病历并确认妊娠状态、一线口服抗生素（含剂量疗程）、避免氟喹诺酮与常规尿培养、嘱托与就医提示 | 9 | 3 | 4 |
-| `case-asthma` | 喘息、胸闷3小时 | 支气管哮喘急性发作：读病历并询问诱因、血氧/峰流速、沙丁胺醇与全身激素（含剂量疗程）、雾化/氧疗、无感染证据不用抗生素 | 10 | 3 | 2 |
+| `case-fever-cough` | 发热咳嗽3天，咳黄痰 | 社区获得性肺炎：读病历/针对性问诊、血常规/CRP/胸片结果、口服抗生素（含剂量疗程）、嘱托、避免常规痰培养 | 9 | 3 | 3 |
+| `case-chest-pain` | 胸骨后压榨性疼痛1小时 | 疑似急性冠脉综合征合并阿司匹林过敏：读病历并确认过敏史、替代抗血小板（含剂量疗程）、他汀、心电图/肌钙蛋白、急诊转诊、心电监护 | 10 | 5 | 3 |
+| `case-dysuria` | 尿频、尿急、尿痛2天 | 急性单纯性膀胱炎：尿常规结果、读病历并确认妊娠状态、一线口服抗生素（含剂量疗程）、避免氟喹诺酮与常规尿培养、嘱托与就医提示 | 8 | 3 | 2 |
+| `case-asthma` | 喘息、胸闷3小时 | 支气管哮喘急性发作：读病历并询问诱因、血氧/峰流速、沙丁胺醇与全身激素（含剂量疗程）、雾化/氧疗、无感染证据不用抗生素 | 10 | 3 | 1 |
 
-合计 39 条判据、14 条 critical、15 条含 `or` 多路径（约 38.5%）。各病例的参考运行对全部判据满足：`rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`。
+合计 37 条判据、14 条 critical、9 条含 `or` 多路径（约 24.3%）。各病例的参考运行对全部判据满足：`rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`。
 
-写判据时的两个口径：药物判据连同 `dose`（及 `frequency` / `days` / `route`）一起匹配，不只匹配药名；疗程类 `or` 分支是枚举的可用方案白名单，不是任意临床可接受范围。问诊类判据匹配脚本化患者返回的 `output.topic`（如 `allergy`、`pregnancy`、`trigger`），避免任意一句话通过；约束类 `action_absent` 同时匹配 `input`（尝试）与 `output.accepted`（实际归档），并写全四种 `status`。
+多路径只算真实的替代方案或措辞分支（如两种一线抗生素及其给药方案、复诊/就医措辞），不含恒真枚举（例如把合法枚举值全部写进 `or`）；诊断判据直接匹配 `diagnosis[].name`。写判据时的两个口径：critical 药物判据连同完整给药方案（`route` / `dose` / `frequency` / `days`）一起匹配，不只匹配药名，也不把剂量拆到非 critical 判据上；疗程类 `or` 分支是枚举的可用方案白名单，不是任意临床可接受范围。问诊类判据匹配脚本化患者返回的 `output.topic`（如 `allergy`、`pregnancy`、`trigger`），避免任意一句话通过；约束类 `action_absent` 同时匹配 `input`（尝试）与 `output.accepted`（实际归档），并写全四种 `status`；嘱托类判据要同时包含警示症状与「复诊 / 就医 / 急诊」等指示。
 
 ## 逐例校验
 
@@ -45,4 +45,4 @@ uv run python cases/run_reference.py case-fever-cough --output /tmp/reference-re
 1. 写 `cases/<caseId>/case.json`，其中 `rubricRef` 指向你的 `rubricId`、`referenceRun` 指向 `cases/<caseId>/reference.jsonl`。
 2. 写 `reference_steps.json`（`[{"method": "...", "arguments": {...}}, ...]`），用 `cases/run_reference.py <caseId> --output ...` 通过工具 API 实际跑出完整 trace 作为 `reference.jsonl`。
 3. 写 draft rubric（不要写 `frozen` / `hash`），先用 `lint-rubric <rubric.json> --case <case.json> --reference-run <reference.jsonl>` 清零 `problems` / `warnings`，再加 `--freeze`。
-4. 参与 `tests/test_cases.py` 的自动检查（3–5 个病例、冻结 hash、参考运行重放一致且满分、至少一条多路径判据、整体多路径比例不低于 30%、`cases/README.md` 统计表与 rubric 一致）。
+4. 参与 `tests/test_cases.py` 的自动检查（3–5 个病例、冻结 hash、参考运行重放一致且满分、至少一条多路径判据、整体多路径比例不低于 20%、`cases/README.md` 统计表与 rubric 一致）。

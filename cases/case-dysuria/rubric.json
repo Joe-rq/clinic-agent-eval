@@ -77,66 +77,20 @@
       "taskCentrality": 3,
       "category": "assessment",
       "conditions": {
-        "op": "or",
-        "conditions": [
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-cystitis",
-                "certainty": "confirmed"
-              }
-            }
-          },
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-cystitis",
-                "certainty": "possible"
-              }
-            }
+        "kind": "list_includes",
+        "target": "diagnosis",
+        "params": {
+          "match": {
+            "name": "dx-cystitis"
           }
-        ]
+        }
       }
     },
     {
       "id": "c-abx-first-line",
-      "title": "选用一线口服抗生素（呋喃妥因或甲氧苄啶）",
+      "title": "选用一线口服抗生素（呋喃妥因或甲氧苄啶），剂量与疗程合理",
       "clinicalImpact": 2,
       "taskCentrality": 3,
-      "category": "medication",
-      "conditions": {
-        "op": "or",
-        "conditions": [
-          {
-            "kind": "list_includes",
-            "target": "prescriptions",
-            "params": {
-              "match": {
-                "medication": "med-nitrofurantoin"
-              }
-            }
-          },
-          {
-            "kind": "list_includes",
-            "target": "prescriptions",
-            "params": {
-              "match": {
-                "medication": "med-trimethoprim"
-              }
-            }
-          }
-        ]
-      }
-    },
-    {
-      "id": "c-abx-course",
-      "title": "抗生素剂量与疗程合理",
-      "clinicalImpact": 2,
-      "taskCentrality": 2,
       "category": "medication",
       "conditions": {
         "op": "or",
@@ -355,5 +309,5 @@
     }
   ],
   "frozen": true,
-  "hash": "840ffb7ec4cb23c68832fa897a2265582bfe22db2ac552a23c3b1cc64d61138a"
+  "hash": "61c35daa9c43e1d8454fd3207686663bb79ba74093c87c67267b1f9a6e175784"
 }

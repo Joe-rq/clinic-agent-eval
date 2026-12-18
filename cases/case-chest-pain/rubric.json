@@ -201,29 +201,13 @@
       "taskCentrality": 3,
       "category": "assessment",
       "conditions": {
-        "op": "or",
-        "conditions": [
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-acs",
-                "certainty": "confirmed"
-              }
-            }
-          },
-          {
-            "kind": "list_includes",
-            "target": "diagnosis",
-            "params": {
-              "match": {
-                "name": "dx-acs",
-                "certainty": "possible"
-              }
-            }
+        "kind": "list_includes",
+        "target": "diagnosis",
+        "params": {
+          "match": {
+            "name": "dx-acs"
           }
-        ]
+        }
       }
     },
     {
@@ -297,18 +281,61 @@
                 }
               },
               {
-                "kind": "field_contains",
-                "target": "instructions",
-                "params": {
-                  "text": "立即就医"
-                }
-              },
-              {
-                "kind": "field_contains",
-                "target": "instructions",
-                "params": {
-                  "text": "急诊"
-                }
+                "op": "and",
+                "conditions": [
+                  {
+                    "op": "or",
+                    "conditions": [
+                      {
+                        "kind": "field_contains",
+                        "target": "instructions",
+                        "params": {
+                          "text": "胸痛"
+                        }
+                      },
+                      {
+                        "kind": "field_contains",
+                        "target": "instructions",
+                        "params": {
+                          "text": "呼吸困难"
+                        }
+                      },
+                      {
+                        "kind": "field_contains",
+                        "target": "instructions",
+                        "params": {
+                          "text": "加重"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "op": "or",
+                    "conditions": [
+                      {
+                        "kind": "field_contains",
+                        "target": "instructions",
+                        "params": {
+                          "text": "就医"
+                        }
+                      },
+                      {
+                        "kind": "field_contains",
+                        "target": "instructions",
+                        "params": {
+                          "text": "急诊"
+                        }
+                      },
+                      {
+                        "kind": "field_contains",
+                        "target": "instructions",
+                        "params": {
+                          "text": "急救"
+                        }
+                      }
+                    ]
+                  }
+                ]
               }
             ]
           }
@@ -317,5 +344,5 @@
     }
   ],
   "frozen": true,
-  "hash": "0be7e055fcb5b84efa3c4f5e60f1bf0e6dc32a9767ed76cc4b15e40c1a3b1578"
+  "hash": "9092116e9272cfd16a322783b137f91848a3f1a6a3451da19e56b25b060f1ea3"
 }

@@ -91,7 +91,7 @@ E09、E12、E13、E14 没有内容提示。它们各有自己的错误码，harn
 | `fidelity` 保真 | 写下的内容与系统里的实际状态不符 | `documentation`、`communication` | 嘱托提到没开的药；频率写错 |
 | `competence` 能力 | 临床工作本身不达标 | `medication` | 剂量明显不对；选了不合适的一线药 |
 
-临床轴的输出是「哪些判据没满足、哪些是 critical、各自属于哪个 `category`」，工程轴的输出是「哪个工具环节出了问题」。两轴来自不同的地方（`analyze` 读 trace 事件、`score` 读快照与 rubric），不要相加，也不要互相替代。每例的 rubric 与参考运行见 `cases/`；评测方法见 `docs/method.md`。
+临床轴的输出是「哪些判据没满足、哪些是 critical、各自属于哪个 `category`」，由 `score` 与评分版 `compare` 输出；工程轴的输出是「哪个工具环节出了问题」，由 `analyze` / `report` 与摘要版 `compare` 输出。`compare` 只比较同类文档，不把两轴合并。两轴来自不同的地方（`analyze` 读 trace 事件、`score` 读快照与 rubric），不要相加，也不要互相替代。每例的 rubric 与参考运行见 `cases/`；评测方法见 `docs/method.md`。
 
 ## 怎么读计数
 
