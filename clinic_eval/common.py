@@ -151,7 +151,7 @@ def write_text(path: Path | str, text: str) -> Path:
         if target.exists():
             shutil.copymode(target, temporary)
         else:
-            temporary.chmod(_new_file_mode())
+            temporary.chmod(new_file_mode())
         os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -159,7 +159,7 @@ def write_text(path: Path | str, text: str) -> Path:
     return target
 
 
-def _new_file_mode() -> int:
+def new_file_mode() -> int:
     """The mode a plain open() would give a new file: 0666 without the umask bits."""
     umask = os.umask(0)
     os.umask(umask)
@@ -174,11 +174,11 @@ def ensure_distinct_output(output: Path | str, *sources: Path | str) -> None:
     resolved path otherwise.
     """
     for source in sources:
-        if _same_file(Path(output), Path(source)):
+        if same_file(Path(output), Path(source)):
             raise ValueError(f"--output must differ from the input file ({source})")
 
 
-def _same_file(left: Path, right: Path) -> bool:
+def same_file(left: Path, right: Path) -> bool:
     # ``dir/../x`` names x even when dir does not exist yet.
     left_norm = os.path.normpath(os.path.abspath(left))
     right_norm = os.path.normpath(os.path.abspath(right))

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from . import PROG
+from .analyze import _clip, _dict_items
 from .common import emit_json, ensure_distinct_output, is_number, load_json, write_text
 from .failures import failure_label
+from .schema import RESULTED
 
 # How a failure was identified, from the most to the least direct evidence.
 SOURCE_LABELS = {"tagged": "显式标签", "error_code": "错误码", "content": "内容", "audit": "审计"}
@@ -29,9 +32,14 @@ def fmt(value: Any) -> str:
         value = json.dumps(value, ensure_ascii=False)
     # Backslashes first: otherwise a literal ``\|`` would let the ``|`` split the cell.
     text = str(value).replace("\\", "\\\\")
+    # Escape Markdown punctuation so a cell renders as text: emphasis, code
+    # spans and strikethrough cannot take shape. Underscores are escaped only
+    # at word boundaries (intraword ``_`` never starts emphasis in Markdown).
+    text = text.replace("`", "\\`").replace("*", "\\*").replace("~", "\\~")
+    text = re.sub(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", r"\\_", text)
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = text.replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
-    return text.replace("](", "]\\(")
+    return text.replace("[", "\\[").replace("]", "\\]")
 
 
 def format_duration(seconds: Any) -> str:
@@ -136,7 +144,7 @@ def _check_records(items: Any, where: str, required: tuple[str, ...] = ()) -> No
                 raise ValueError(f"{where}: {key} must be a string")
 
 
-def _check_summary(summary: Any, what: str) -> None:
+def check_summary(summary: Any, what: str) -> None:
     """Raise ``ValueError`` unless ``summary`` has the shape ``analyze`` writes.
 
     A report built from a wrong document (an empty config, say) would look
@@ -173,12 +181,60 @@ def _check_summary(summary: Any, what: str) -> None:
             raise ValueError(f"{where}.finalState must be an object or null")
         if (final_state is not None) != case["hasSnapshot"]:
             raise ValueError(f"{where}.hasSnapshot does not match finalState")
+        if final_state is not None and not final_state:
+            raise ValueError(f"{where}.finalState must not be empty")
         _check_records(case.get("failures"), f"{where}.failures", ("failureId", "tool", "source"))
         _check_records(case.get("planStateMismatches"), f"{where}.planStateMismatches", ("field",))
         _check_records(case.get("gapsGe60s"), f"{where}.gapsGe60s", ("from", "to"))
         for gap in case["gapsGe60s"]:
             if not is_number(gap.get("seconds")):
                 raise ValueError(f"{where}.gapsGe60s: seconds must be a number")
+        if case["questionCount"] > case["questionAttemptCount"]:
+            raise ValueError(f"{where}: questionCount exceeds questionAttemptCount")
+        if case["questionAttemptCount"] > case["eventCount"]:
+            raise ValueError(f"{where}: questionAttemptCount exceeds eventCount")
+        minimum_events = case["questionAttemptCount"] + int(case["submitted"]) + int(case["hasSnapshot"])
+        if minimum_events > case["eventCount"]:
+            raise ValueError(f"{where}: eventCount is too small for the questions, submission, and snapshot")
+        if len(case["questions"]) != case["questionAttemptCount"]:
+            raise ValueError(f"{where}: questions does not match questionAttemptCount")
+        for position, question in enumerate(case["questions"]):
+            if (
+                not isinstance(question, dict)
+                or set(question) != {"ts", "question"}
+                or not isinstance(question.get("question"), str)
+                or (question.get("ts") is not None and not isinstance(question.get("ts"), str))
+            ):
+                raise ValueError(f"{where}.questions[{position}] has an invalid record shape")
+        if case["testsResulted"] > case["testsOrdered"]:
+            raise ValueError(f"{where}: testsResulted exceeds testsOrdered")
+        if final_state is None:
+            if (
+                case["testsOrdered"] != 0
+                or case["testsResulted"] != 0
+                or case["diagnosis"] != []
+                or case["prescriptionCount"] != 0
+                or case["treatmentCount"] != 0
+                or case["instructionsLength"] != 0
+            ):
+                raise ValueError(f"{where}: a case without a snapshot must have zero chart statistics")
+        else:
+            tests = _dict_items(final_state.get("tests"))
+            expected_ordered = len(tests)
+            expected_resulted = sum(item.get("status") == RESULTED for item in tests)
+            if case["testsOrdered"] != expected_ordered or case["testsResulted"] != expected_resulted:
+                raise ValueError(f"{where}: test counts do not match finalState")
+            expected_diagnosis = [_clip(item.get("name")) for item in _dict_items(final_state.get("diagnosis"))]
+            if json.dumps(case["diagnosis"], sort_keys=True, ensure_ascii=False) != json.dumps(
+                expected_diagnosis, sort_keys=True, ensure_ascii=False
+            ):
+                raise ValueError(f"{where}: diagnosis does not match finalState")
+            if case["prescriptionCount"] != len(_dict_items(final_state.get("prescriptions"))):
+                raise ValueError(f"{where}: prescriptionCount does not match finalState")
+            if case["treatmentCount"] != len(_dict_items(final_state.get("treatments"))):
+                raise ValueError(f"{where}: treatmentCount does not match finalState")
+            if case["instructionsLength"] != len(str(final_state.get("instructions") or "")):
+                raise ValueError(f"{where}: instructionsLength does not match finalState")
     failure_counts = summary.get("failureCounts")
     if not isinstance(failure_counts, dict) or not all(
         isinstance(key, str) and _nonneg_int(count) for key, count in failure_counts.items()
@@ -187,12 +243,35 @@ def _check_summary(summary: Any, what: str) -> None:
     completeness = summary.get("schemaCompleteness")
     if not isinstance(completeness, dict):
         raise ValueError(f"{what}: schemaCompleteness must be an object")
-    if not _nonneg_int(completeness.get("completeEvents")):
+    if "completeEvents" not in completeness or not _nonneg_int(completeness.get("completeEvents")):
         raise ValueError(f"{what}: schemaCompleteness.completeEvents must be a nonnegative integer")
+    if completeness["completeEvents"] > summary["eventCount"]:
+        raise ValueError(f"{what}: schemaCompleteness.completeEvents exceeds eventCount")
     for key in ("completeness", "zeroDurationRate"):
+        if key not in completeness:
+            raise ValueError(f"{what}: schemaCompleteness.{key} is missing")
         value = completeness.get(key)
-        if value is not None and (not is_number(value) or not 0 <= value <= 1):
-            raise ValueError(f"{what}: schemaCompleteness.{key} must be a ratio or null")
+        if summary["eventCount"] == 0:
+            if value is not None:
+                raise ValueError(f"{what}: schemaCompleteness.{key} must be null for an empty run")
+        elif not is_number(value) or not 0 <= value <= 1:
+            raise ValueError(f"{what}: schemaCompleteness.{key} must be a ratio between 0 and 1")
+    if summary["eventCount"] > 0:
+        try:
+            expected = round(completeness["completeEvents"] / summary["eventCount"], 4)
+            zero_rate = completeness["zeroDurationRate"]
+            zero_count = round(zero_rate * summary["eventCount"])
+            zero_ok = (
+                0 <= zero_count <= summary["eventCount"] and round(zero_count / summary["eventCount"], 4) == zero_rate
+            )
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError(f"{what}: schemaCompleteness counts cannot be checked") from None
+        if not is_number(completeness["completeness"]) or completeness["completeness"] != expected:
+            raise ValueError(f"{what}: schemaCompleteness.completeness does not match completeEvents/eventCount")
+        if not zero_ok:
+            raise ValueError(
+                f"{what}: schemaCompleteness.zeroDurationRate cannot come from {summary['eventCount']} events"
+            )
     if "runFailures" not in summary:
         raise ValueError(f"{what}: runFailures is missing")
     _check_records(summary["runFailures"], f"{what}: runFailures", ("failureId", "tool", "source"))
@@ -212,9 +291,9 @@ def _check_summary(summary: Any, what: str) -> None:
 
 def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
     """Return the Markdown report for one summary, optionally against a baseline summary."""
-    _check_summary(summary, "summary")
+    check_summary(summary, "summary")
     if baseline is not None:
-        _check_summary(baseline, "baseline")
+        check_summary(baseline, "baseline")
     cases: dict[str, Any] = summary["cases"]
     lines: list[str] = [
         "# 临床问诊 Agent 评测复盘",

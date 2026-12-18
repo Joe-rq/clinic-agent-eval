@@ -819,5 +819,163 @@ class RegressionSixTests(unittest.TestCase):
         self.assertEqual(email_hits[0]["line"], 1)
 
 
+class R3LeakscanTests(unittest.TestCase):
+    def test_structured_cookie_shapes_are_found_raw_and_decoded(self) -> None:
+        token = "synthetic" + "TokenXY"
+        payloads = [
+            {"Cookie": {"sid": token}},
+            {"Set-Cookie": [["sid=" + token]]},
+            {"headers": [["Cookie", "sid=" + token]]},
+        ]
+        for payload in payloads:
+            with self.subTest(payload=list(payload)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp) / "root"
+                    root.mkdir()
+                    (root / "d.json").write_text(json.dumps(payload), encoding="utf-8")
+                    hits = scan_tree(root)["hits"]
+                self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+                self.assertNotIn(token, json.dumps(hits))
+
+    def test_placeholder_only_cookie_json_is_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            payload = {"Cookie": {"sid": "[TOKEN]"}, "headers": [["Cookie", "[TOKEN]"]]}
+            (root / "d.json").write_text(json.dumps(payload), encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        self.assertEqual(hits, [])
+
+    def test_a_legal_rubric_hash_with_phone_like_digits_is_clean(self) -> None:
+        from clinic_eval.rubric import parse_rubric
+        from helpers import rubric_document
+
+        document = rubric_document(version=166)
+        rubric = parse_rubric(document)
+        document = {**document, "frozen": True, "hash": rubric.hash}
+        self.assertIsNotNone(re.search(r"139\d{8}", rubric.hash))
+        dump = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        self.assertEqual(scan_text(dump), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "rubric.json").write_text(dump, encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        self.assertEqual(hits, [])
+        self.assertTrue(scan_text('{"hash": "' + "139" + "00138000" + '"}'))
+        bad = '{"hash": "' + "a" * 64 + '", "note": "' + "139" + "00138000" + '"}'
+        self.assertTrue(scan_text(bad))
+        phone_digits = "139" + "33201048"
+        self.assertIn(phone_digits, rubric.hash)
+        rule = [Rule("rule-1", re.compile(re.escape(phone_digits)))]
+        hits = scan_text(dump, rule)
+        self.assertTrue(any(hit["rule"] == "rule-1" for hit in hits), hits)
+        self.assertFalse(any(hit["rule"] == "phone" for hit in hits), hits)
+
+
+class R4LeakscanTests(unittest.TestCase):
+    def test_structured_cookie_shapes_produce_token_hits(self) -> None:
+        token = "synthetic" + "TokenXY"
+        padded = "demo" + "VALUE="
+        payloads = [
+            {"Cookie": padded},
+            {"Cookie": {"sid": padded}},
+            {"Cookie": "demoVALUE"},
+            {"Cookie": 123},
+            {"Cookie": [["demo" + "VALUE"]]},
+            {"headers": [["Cookie", "demo" + "VALUE"]]},
+            {"headers": ["Cookie", token]},
+            {"headers": {"name": "Cookie", "value": token}},
+            {"headers": [{"name": "Cookie", "value": True}]},
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp) / "root"
+                    root.mkdir()
+                    (root / "d.json").write_text(json.dumps(payload), encoding="utf-8")
+                    hits = scan_tree(root)["hits"]
+                dumped = json.dumps(hits)
+                self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+                self.assertNotIn(padded, dumped)
+                self.assertNotIn(token, dumped)
+                self.assertNotIn("demoVALUE", dumped)
+                self.assertTrue(all(hit["excerpt"] in ("[json]",) for hit in hits), hits)
+
+    def test_cookie_value_does_not_leak_through_another_rules_excerpt(self) -> None:
+        token = "synthetic" + "TokenXY"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            payload = {"Cookie": {"sid": token}, "note": EMAIL_LIKE}
+            (root / "d.json").write_text(json.dumps(payload), encoding="utf-8")
+            hits = scan_tree(root)["hits"]
+        dumped = json.dumps(hits)
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertTrue(any(hit["rule"] == "email" for hit in hits), hits)
+        self.assertNotIn(token, dumped)
+        self.assertNotIn(EMAIL_LIKE, dumped)
+
+    def test_special_fields_still_scan_siblings_duplicates_and_denylist(self) -> None:
+        token = "synthetic" + "TokenXY"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            rules = [Rule("rule-1", re.compile("forbiddenTerm"))]
+            doc = '{"headers": [["Cookie", "' + token + '"], "\u0066orbiddenTerm"]}'
+            (root / "a.json").write_text(doc, encoding="utf-8")
+            hits = scan_tree(root, rules)["hits"]
+            self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+            self.assertTrue(any(hit["rule"] == "rule-1" for hit in hits), hits)
+            self.assertNotIn(token, json.dumps(hits))
+
+            dup = '{"Cookie": {"sid": "' + token + '"}, "Cookie": null}'
+            (root / "a.json").write_text(dup, encoding="utf-8")
+            hits = scan_tree(root, rules)["hits"]
+            self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+            self.assertNotIn(token, json.dumps(hits))
+
+            escaped_hash = "\u0061" + "a" * 63
+            hash_doc = '{"hash": "' + escaped_hash + '"}'
+            hash_rule = [Rule("rule-1", re.compile("a" * 64))]
+            (root / "a.json").write_text(hash_doc, encoding="utf-8")
+            hits = scan_tree(root, hash_rule)["hits"]
+            self.assertTrue(any(hit["rule"] == "rule-1" for hit in hits), hits)
+            self.assertFalse(any(hit["rule"] == "phone" for hit in hits), hits)
+
+
+class R4HistoryJsonTests(unittest.TestCase):
+    def _deleted_json_repo(self, payload: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            init_repo(root)
+            (root / "data.json").write_text(payload, encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-q", "-m", "add json")
+            (root / "data.json").unlink()
+            git(root, "commit", "-q", "-am", "remove json")
+            return scan_history(root)
+        return {}
+
+    def test_deleted_compact_json_cookie_is_found_without_exposing_value(self) -> None:
+        token = "demo" + "VALUE"
+        payload = json.dumps({"Cookie": {"sid": token}, "note": EMAIL_LIKE})
+        history = self._deleted_json_repo(payload)
+        hits = history["hits"]
+        dumped = json.dumps(hits)
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertNotIn(token, dumped)
+        self.assertNotIn(EMAIL_LIKE, dumped)
+        self.assertTrue(all(hit["excerpt"] in ("[json]",) for hit in hits if hit["path"] == "data.json"), hits)
+
+    def test_deleted_pretty_json_cookie_is_found_via_commit_blob(self) -> None:
+        token = "demo" + "VALUE"
+        payload = json.dumps({"Cookie": {"sid": token}}, indent=2) + "\n"
+        history = self._deleted_json_repo(payload)
+        hits = history["hits"]
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+        self.assertNotIn(token, json.dumps(hits))
+
+
 if __name__ == "__main__":
     unittest.main()

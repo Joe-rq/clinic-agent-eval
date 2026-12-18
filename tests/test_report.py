@@ -13,7 +13,7 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(fmt(""), "—")
         self.assertEqual(fmt("a|b\nc"), "a\\|b<br>c")
         self.assertEqual(fmt("a\rb"), "ab")
-        self.assertEqual(fmt(["x"]), '["x"]')
+        self.assertEqual(fmt(["x"]), '\\["x"\\]')
 
     def test_a_backslash_before_a_pipe_stays_inside_the_cell(self) -> None:
         self.assertEqual(fmt("a\\|b"), "a\\\\\\|b")
@@ -46,7 +46,7 @@ class RenderTests(unittest.TestCase):
             "## 6. 证据边界",
         ):
             self.assertIn(heading, report)
-        self.assertIn('| case-1 | 3 | 0分00秒 | 1 | 1 | 1 | ["dx-alpha"] | 0 | 0 | 0 | 已提交 | 否 | 有 |', report)
+        self.assertIn('| case-1 | 3 | 0分00秒 | 1 | 1 | 1 | \\["dx-alpha"\\] | 0 | 0 | 0 | 已提交 | 否 | 有 |', report)
         self.assertIn("| agent | scripted |", report)
         self.assertIn("| 交互模式 | tools |", report)
         self.assertIn("| 未记录到工程失效 | 0 |", report)
@@ -195,8 +195,8 @@ class RenderTests(unittest.TestCase):
 
     def test_cells_cannot_inject_markup(self) -> None:
         report = render(summarize([envelope("chart_read", case_id="![x](https://example.org/pixel)")]))
-        self.assertNotIn("](https://", report)
-        self.assertIn("![x]\\(https://example.org/pixel)", report)
+        self.assertNotIn("![x](", report)
+        self.assertIn("!\\[x\\](https://example.org/pixel)", report)
         report = render(summarize([envelope("chart_read", case_id="<img src=https://example.org/pixel>")]))
         self.assertNotIn("<img", report)
         self.assertIn("&lt;img", report)
@@ -228,6 +228,17 @@ class SummaryShapeTests(unittest.TestCase):
         summary["cases"]["case-1"]["eventCount"] = summary["eventCount"] + 1
         with self.assertRaisesRegex(ValueError, "case eventCounts exceed"):
             render(summary)
+
+
+class R3FormatTests(unittest.TestCase):
+    def test_square_brackets_and_emphasis_are_always_escaped(self) -> None:
+        self.assertEqual(fmt("[p]"), "\\[p\\]")
+        self.assertEqual(fmt("[p] [q]"), "\\[p\\] \\[q\\]")
+        self.assertEqual(fmt("[p][q]"), "\\[p\\]\\[q\\]")
+        self.assertEqual(fmt("**bold** `code` ~strike~"), "\\*\\*bold\\*\\* \\`code\\` \\~strike\\~")
+        self.assertEqual(fmt("a_b"), "a_b")
+        self.assertEqual(fmt("_a"), "\\_a")
+        self.assertEqual(fmt("[x](y)"), "\\[x\\](y)")
 
 
 if __name__ == "__main__":

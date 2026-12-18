@@ -18,10 +18,13 @@ from .privacy import (
     MAX_MASK_PASSES,
     PLACEHOLDERS,
     RAW_TEXT_KEY,
-    SECRET_FIELD_KEYS,
+    cookie_pair_dict_name,
+    cookie_pair_list_name,
+    cookie_value_has_content,
     mask_text,
     masked_segments,
     sanitize,
+    secret_field_value,
 )
 
 
@@ -46,6 +49,30 @@ def _literal_strings(value: Any) -> set[str]:
         elif isinstance(item, list):
             stack.extend(item)
     return found
+
+
+NUMERIC_SNAPSHOT_KEYS = frozenset({"dose", "days", "quantity", "total", "remainingSeconds"})
+SNAPSHOT_ROW_GUARDS = {"prescriptions": frozenset({"dose", "days", "quantity"}), "treatments": frozenset({"total"})}
+
+
+def _numeric_field_sensitive(value: Any) -> bool:
+    """True when masking a numeric snapshot field would change its value or type."""
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, bool):
+            continue
+        if isinstance(item, (int, float)):
+            if masked_segments(str(item)):
+                return True
+        elif isinstance(item, str):
+            if masked_segments(item):
+                return True
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+    return False
 
 
 class Redactor:
@@ -133,6 +160,75 @@ class Redactor:
                 raise ValueError("text could not be fully masked")
         raise ValueError("text could not be fully masked")
 
+    def _clean_cookie(self, value: Any) -> Any:
+        """Mask every credential leaf of a structured Cookie / Set-Cookie value."""
+        if isinstance(value, str):
+            if not cookie_value_has_content(value):
+                return self.text(value)
+            return self._placeholder("token", value)
+        if isinstance(value, list):
+            return [self._clean_cookie(item) for item in value]
+        if isinstance(value, dict):
+            cleaned: dict[str, Any] = {}
+            for key, item in value.items():
+                if key == RAW_TEXT_KEY or key in IDENTITY_KEYS:
+                    continue
+                name = self._unique_name(cleaned, key)
+                cleaned[name] = self._clean_cookie(item)
+            return cleaned
+        if value is None:
+            return None
+        return self._placeholder("token", str(value))
+
+    def _unique_name(self, cleaned: dict[str, Any], key: Any) -> Any:
+        base_name = self.text(key) if isinstance(key, str) else key
+        name, suffix = base_name, 2
+        while name in cleaned:
+            name = f"{base_name} ({suffix})"
+            suffix += 1
+        return name
+
+    def _clean_dict(
+        self,
+        value: dict[str, Any],
+        *,
+        guard_keys: frozenset[str] = frozenset(),
+        children: dict[str, Any] | None = None,
+        cookie_value_key: str | None = None,
+    ) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == RAW_TEXT_KEY or key in IDENTITY_KEYS:
+                continue
+            if key in guard_keys and _numeric_field_sensitive(item):
+                raise ValueError(
+                    "refusing to redact: a numeric chart field holds sensitive content that cannot be "
+                    "rewritten without changing its type"
+                )
+            name = self._unique_name(cleaned, key)
+            if secret_field_value(key, item) or (cookie_value_key is not None and key == cookie_value_key):
+                cleaned[name] = self._clean_cookie(item)
+            elif children is not None and key in children:
+                cleaned[name] = children[key](item)
+            else:
+                cleaned[name] = self.value(item)
+        return cleaned
+
+    def _clean_snapshot(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        def rows_guard(guards: frozenset[str]) -> Any:
+            def clean_rows(rows: Any) -> Any:
+                if not isinstance(rows, list):
+                    return self.value(rows)
+                return [
+                    self._clean_dict(row, guard_keys=guards) if isinstance(row, dict) else self.value(row)
+                    for row in rows
+                ]
+
+            return clean_rows
+
+        children = {key: rows_guard(guards) for key, guards in SNAPSHOT_ROW_GUARDS.items()}
+        return self._clean_dict(snapshot, guard_keys=frozenset({"remainingSeconds"}), children=children)
+
     def value(self, value: Any) -> Any:
         if isinstance(value, str):
             return self.text(value)
@@ -142,32 +238,17 @@ class Redactor:
             segments = masked_segments(text)
             return self.text(text) if segments else value
         if isinstance(value, list):
+            if cookie_pair_list_name(value) is not None:
+                return [self.text(value[0]), self._clean_cookie(value[1]), *[self.value(rest) for rest in value[2:]]]
             return [self.value(item) for item in value]
         if isinstance(value, dict):
-            cleaned: dict[str, Any] = {}
-            for key, item in value.items():
-                if key == RAW_TEXT_KEY or key in IDENTITY_KEYS:
-                    continue
-                base_name = self.text(key)
-                # A masked key can still collide with another key; a suffix with a
-                # space cannot extend a credential or phone pattern. Neither entry is dropped.
-                name, suffix = base_name, 2
-                while name in cleaned:
-                    name = f"{base_name} ({suffix})"
-                    suffix += 1
-                if str(key).lower() in SECRET_FIELD_KEYS:
-                    if isinstance(item, str) and "=" in item:
-                        cleaned[name] = self._placeholder("token", item)
-                    elif isinstance(item, list) and any(isinstance(p, str) and "=" in p for p in item):
-                        cleaned[name] = [
-                            self._placeholder("token", p) if isinstance(p, str) and "=" in p else self.value(p)
-                            for p in item
-                        ]
-                    else:
-                        cleaned[name] = self.value(item)
-                else:
-                    cleaned[name] = self.value(item)
-            return cleaned
+            pair_cookie = cookie_pair_dict_name(value) is not None
+            children: dict[str, Any] = {}
+            if value.get("tool") == "chart_snapshot":
+                children["output"] = lambda item: (
+                    self._clean_snapshot(item) if isinstance(item, dict) else self.value(item)
+                )
+            return self._clean_dict(value, children=children, cookie_value_key="value" if pair_cookie else None)
         return value
 
 

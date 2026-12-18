@@ -547,7 +547,7 @@ class PlanStateMismatchTests(unittest.TestCase):
         self.assertEqual(len(mismatch["actual"]["note"]), 201)
         questions = summarize([envelope("question_asked", action="q-1", input={"question": {"note": "x" * 1000}})])
         question = questions["cases"]["case-1"]["questions"][0]["question"]
-        self.assertEqual(len(question["note"]), 201)
+        self.assertEqual(question, "")
 
     def test_long_values_are_clipped(self) -> None:
         mismatch = plan_state_mismatches(

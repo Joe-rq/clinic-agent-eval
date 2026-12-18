@@ -20,8 +20,8 @@ PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?!\d)")
 # "I ate a Cookie: two of them" is not a credential.
 TOKEN = re.compile(
     r"(?:(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"
-    r"|(?<![\w-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"""|(?<![\w-])["']?(?:set-)?cookie["']?\s*:\s*(?:"(?=[^"\n]*=[^"\n"]+)[^"\n]*"|[A-Za-z0-9_.\-]+=[^\n]*))""",
+    r"|(?<![A-Za-z0-9_-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"""|(?<![A-Za-z0-9_-])["']?(?:set-)?cookie["']?\s*:\s*(?:"(?=[^"\n]*=[^"\n"]+)[^"\n]*"|[A-Za-z0-9_.\-]+=[^\n]*))""",
     re.IGNORECASE,
 )
 # A parsed header object carries the same secret under one of these key names.
@@ -153,6 +153,42 @@ def mask_text(text: str) -> str:
     raise ValueError("text could not be fully masked")
 
 
+def safe_mask(text: str) -> str:
+    """``mask_text`` that never raises: text that cannot be fully masked becomes a placeholder."""
+    try:
+        return mask_text(text)
+    except ValueError:
+        return "[MASKED]"
+
+
+def masked_slice(text: str, start: int, end: int) -> str:
+    """The masked form of ``text[start:end]``, judged with the context of the whole text.
+
+    A slice that overlaps a sensitive span (for example the token part of
+    ``Bearer <token>``) is replaced by that span's placeholder, so extracting a
+    fragment can never show less masking than the full text would.
+    """
+    if not (isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(text)):
+        raise ValueError("slice is out of range")
+    if start == end:
+        return ""
+    segments = masked_segments(text)
+    pieces: list[str] = []
+    position = start
+    for seg_start, seg_end, kind in segments:
+        if seg_end <= start or seg_start >= end:
+            continue
+        overlap_start = max(start, seg_start)
+        overlap_end = min(end, seg_end)
+        if overlap_start > position:
+            pieces.append(text[position:overlap_start])
+        pieces.append(PLACEHOLDERS[kind])
+        position = overlap_end
+    if position < end:
+        pieces.append(text[position:end])
+    return safe_mask("".join(pieces))
+
+
 # An unpaired surrogate can come out of json.loads for an escape such as "\ud800";
 # it is not a character and cannot be written as UTF-8.
 _SURROGATES = re.compile("[\ud800-\udfff]")
@@ -182,6 +218,105 @@ def private_content(text: str) -> list[str]:
     return kinds
 
 
+_COOKIE_PLACEHOLDER = re.compile(r"\[(?:EMAIL|PHONE|TOKEN|PATH|MASKED)\](?:_\d+)?\Z")
+
+
+def _is_placeholder_text(text: str) -> bool:
+    return _COOKIE_PLACEHOLDER.fullmatch(text.strip()) is not None
+
+
+def cookie_value_has_content(value: Any) -> bool:
+    """True when a structured Cookie / Set-Cookie value has a non-placeholder leaf.
+
+    In a structured field (object, nested array, header pair) every string is a
+    standalone credential value, not a ``name=value`` header line: only an
+    empty string or a complete fixed placeholder is safe. Any non-null scalar,
+    including a boolean or number, is content.
+    """
+    if isinstance(value, str):
+        stripped = value.strip()
+        return bool(stripped) and not _is_placeholder_text(stripped)
+    if isinstance(value, (list, tuple)):
+        return any(cookie_value_has_content(item) for item in value)
+    if isinstance(value, dict):
+        return any(cookie_value_has_content(item) for item in value.values())
+    return value is not None
+
+
+def is_cookie_field(key: Any) -> bool:
+    """True for a ``Cookie`` / ``Set-Cookie`` field name (case-insensitive)."""
+    return isinstance(key, str) and key.lower() in SECRET_FIELD_KEYS
+
+
+def cookie_pair_list_name(value: Any) -> str | None:
+    """The cookie header name when ``value`` itself is a ``[name, value, ...]`` pair."""
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) >= 2
+        and isinstance(value[0], str)
+        and value[0].lower() in SECRET_FIELD_KEYS
+    ):
+        return value[0]
+    return None
+
+
+def cookie_pair_dict_name(value: Any) -> str | None:
+    """The cookie header name when ``value`` itself is a ``{name/key, value}`` pair object."""
+    if not isinstance(value, dict) or "value" not in value:
+        return None
+    for field_name in ("name", "key"):
+        name = value.get(field_name)
+        if isinstance(name, str) and name.lower() in SECRET_FIELD_KEYS:
+            return name
+    return None
+
+
+def secret_field_value(key: Any, item: Any) -> bool:
+    """True when a Cookie / Set-Cookie field holds any non-placeholder content."""
+    return is_cookie_field(key) and cookie_value_has_content(item)
+
+
+def document_private_problem(document: Any, root: str = "document") -> str | None:
+    """Describe the first private content in a JSON document, or return None.
+
+    Keys, string values and numbers written as text are checked with
+    :func:`private_content`; structured Cookie / Set-Cookie fields (any JSON
+    shape, including header pair arrays and ``{name, value}`` objects) and
+    identity keys are checked like trace privacy. The description never
+    repeats the offending value.
+    """
+    stack: list[tuple[Any, str]] = [(document, root)]
+    while stack:
+        item, where = stack.pop()
+        if isinstance(item, str):
+            kinds = private_content(item)
+            if kinds:
+                return f"{where}: contains {kinds[0]}"
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            kinds = private_content(str(item))
+            if kinds:
+                return f"{where}: contains {kinds[0]}"
+        elif isinstance(item, dict):
+            if cookie_pair_dict_name(item) is not None and cookie_value_has_content(item.get("value")):
+                return f"{where}: contains token"
+            for key, value in item.items():
+                if isinstance(key, str):
+                    kinds = private_content(key)
+                    if kinds:
+                        return f"{where}: a key contains {kinds[0]}"
+                    if key in IDENTITY_KEYS:
+                        return f"{where}: a key contains identity"
+                if secret_field_value(key, value):
+                    return f"{where}: contains token"
+                stack.append((value, f"{where}.{key}" if isinstance(key, str) else where))
+        elif isinstance(item, list):
+            if cookie_pair_list_name(item) is not None and cookie_value_has_content(item[1]):
+                return f"{where}: contains token"
+            for index, value in enumerate(item):
+                stack.append((value, f"{where}[{index}]"))
+    return None
+
+
 def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
     """Every kind of privacy problem in ``event``, as ``(kind, path)``.
 
@@ -208,6 +343,8 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
             prefix = f"{path}." if path else ""
             if RAW_TEXT_KEY in value:
                 note("raw_text", prefix + RAW_TEXT_KEY)
+            if cookie_pair_dict_name(value) is not None and cookie_value_has_content(value.get("value")):
+                note("token", path)
             for key, item in value.items():
                 # A key can itself be sensitive: every path below names it masked,
                 # shortened and made printable, never raw.
@@ -215,13 +352,13 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
                 location = prefix + (name if len(name) <= 60 else name[:60] + "…")
                 if key in IDENTITY_KEYS:
                     note("identity", location)
-                if str(key).lower() in SECRET_FIELD_KEYS:
-                    parts = item if isinstance(item, list) else [item]
-                    if any(isinstance(part, str) and "=" in part for part in parts):
-                        note("token", location)
+                if secret_field_value(key, item):
+                    note("token", location)
                 scan(str(key), location)
                 walk(item, location)
         elif isinstance(value, list):
+            if cookie_pair_list_name(value) is not None and cookie_value_has_content(value[1]):
+                note("token", path)
             for index, item in enumerate(value):
                 walk(item, f"{path}[{index}]")
         elif isinstance(value, str):

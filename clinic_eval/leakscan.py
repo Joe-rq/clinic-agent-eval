@@ -40,10 +40,12 @@ from .privacy import (
     PHONE,
     PRIVATE_KEY_END,
     PRIVATE_KEY_LINE,
-    SECRET_FIELD_KEYS,
     SOURCE_HOME_PATH,
     TOKEN,
+    cookie_pair_list_name,
+    cookie_value_has_content,
     has_lone_surrogate,
+    is_cookie_field,
 )
 
 
@@ -115,6 +117,7 @@ def _clean_environment() -> dict[str, str]:
 # Each commit header starts with a control character that no message line
 # begins with, so a message that quotes a patch can never look like a header.
 _COMMIT_LINE = re.compile("\x01([0-9a-f]{40,64})\\Z")
+_DIFF_COMMIT_LINE = re.compile("\x01([0-9a-f]{40,64})(?: ([0-9a-f ]*))?\\Z")
 _HUNK_LINE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BINARY_LINE = re.compile(r"Binary files (.*) and (.*) differ\Z")
 
@@ -223,6 +226,13 @@ def _mask_path(text: str, all_rules: list[Rule]) -> str:
     return "/".join(_mask(part, all_rules) for part in whole.split("/"))
 
 
+_MACHINE_HASH_FIELD = re.compile(r'("hash"\s*:\s*")([0-9a-f]{64})(")')
+
+
+def _machine_hash_spans(text: str) -> list[tuple[int, int]]:
+    return [(match.start(2), match.end(2)) for match in _MACHINE_HASH_FIELD.finditer(text)]
+
+
 def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
     """One hit per rule ``text`` matches.
 
@@ -230,7 +240,22 @@ def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, 
     the output never repeats what it found, including on CI logs. A match far
     to the right of a long line would not show in the head of the line.
     """
-    names = [rule.name for rule in all_rules if any(_counted(rule, match) for match in _rule_matches(rule, text))]
+    hash_spans = _machine_hash_spans(text)
+
+    def matches_for(rule: Rule) -> list[re.Match[str]]:
+        matches = _rule_matches(rule, text)
+        if rule not in BUILTIN_RULES:
+            return matches
+        # A valid 64-hex ``hash`` field is a machine digest: its digits are not a
+        # phone number. Only the built-in free-text rules are exempt; a denylist
+        # rule can still forbid a digest that matches a private term.
+        return [
+            match
+            for match in matches
+            if not any(start <= match.start() and match.end() <= end for start, end in hash_spans)
+        ]
+
+    names = [rule.name for rule in all_rules if any(_counted(rule, match) for match in matches_for(rule))]
     if not names:
         return []
     masked, first = _mask_spans(text, all_rules)
@@ -263,85 +288,160 @@ def scan_text(text: str, rules: list[Rule] | None = None, **origin: object) -> l
     return hits
 
 
-def _json_strings(text: str, suffix: str) -> list[tuple[int | None, str]]:
-    """Decoded strings of a JSON or JSONL document, each with its file line (None for .json).
+class _JsonObject(list):
+    """A JSON object as ordered ``(key, value)`` pairs, so duplicate keys keep their relation."""
 
-    A JSON string hides newlines and quotes behind escapes, and a raw line
-    scan cannot see a credential that follows an escaped newline. Duplicate
-    keys keep the value that was overwritten too, and numbers keep their
-    literal text, so the decoded pass loses nothing the raw pass would see.
-    A record that does not parse is skipped: the caller scans the raw text
-    anyway. Only "\\n" ends a JSONL record, as in scan_text.
+
+_BAD_DOCUMENT = object()
+
+
+def _parse_json_document(document: str) -> object:
+    try:
+        return json.loads(
+            document,
+            object_pairs_hook=lambda pairs: _JsonObject(pairs),
+            parse_float=str,
+            parse_int=str,
+        )
+    except (ValueError, RecursionError):
+        return _BAD_DOCUMENT
+
+
+def _json_pair_dict_cookie(value: _JsonObject) -> bool:
+    if not any(key == "value" for key, _ in value):
+        return False
+    for name_key in ("name", "key"):
+        for key, child in value:
+            if key == name_key and is_cookie_field(child):
+                return True
+    return False
+
+
+def _text_leaves(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        out.append(value.encode("utf-8", "replace").decode("utf-8"))
+    elif isinstance(value, _JsonObject):
+        for key, child in value:
+            out.append(str(key))
+            _text_leaves(child, out)
+    elif isinstance(value, list):
+        for child in value:
+            _text_leaves(child, out)
+
+
+def _cookie_content(value: Any) -> bool:
+    """cookie_value_has_content for parsed JSON, where objects are _JsonObject pairs."""
+    if isinstance(value, _JsonObject):
+        return any(_cookie_content(child) for _, child in value)
+    if isinstance(value, list):
+        return any(_cookie_content(child) for child in value)
+    return cookie_value_has_content(value)
+
+
+def _scan_decoded_pieces(
+    pieces: list[tuple[int | None, str]], rules: list[Rule], **origin: object
+) -> list[dict[str, object]]:
+    """Scan decoded strings line by line; JSON excerpts use a fixed placeholder."""
+    hits: list[dict[str, object]] = []
+    in_pem = False
+    for line_no, piece in pieces:
+        for line in piece.split("\n"):
+            line = line.lstrip("\ufeff").rstrip("\r")
+            if in_pem:
+                for hit in _hits(line, rules, line=line_no, **origin):
+                    hits.append({**hit, "excerpt": "[private_key]"})
+                if PRIVATE_KEY_END.search(line):
+                    in_pem = False
+                continue
+            for hit in _hits(line, rules, line=line_no, **origin):
+                hits.append({**hit, "excerpt": "[json]"})
+            if PRIVATE_KEY_LINE.search(line) and not PRIVATE_KEY_END.search(line):
+                in_pem = True
+    return hits
+
+
+def _scan_json_record(
+    document: str, line_no: int | None, all_rules: list[Rule], **origin: object
+) -> list[dict[str, object]] | None:
+    """Scan one parsed JSON value, preserving duplicate keys and separating cookie contexts.
+
+    Structured Cookie / Set-Cookie fields produce a direct ``token`` finding
+    with a fixed ``[json]`` excerpt (never a text window around the value);
+    their leaves are still offered to external denylist rules but not to the
+    built-in free-text rules. Sibling fields are scanned normally.
     """
+    if not document.strip():
+        return None
+    value = _parse_json_document(document)
+    if value is _BAD_DOCUMENT:
+        return None
+    normal_pieces: list[tuple[int | None, str]] = []
+    restricted_pieces: list[tuple[int | None, str]] = []
+    fixed_hits: list[dict[str, object]] = []
+
+    def token_hit() -> None:
+        fixed_hits.append({**origin, "line": line_no, "rule": "token", "excerpt": "[json]"})
+
+    def restricted(value_item: Any) -> None:
+        leaves: list[str] = []
+        _text_leaves(value_item, leaves)
+        restricted_pieces.extend((line_no, leaf) for leaf in leaves)
+
+    def walk(item: Any) -> None:
+        if isinstance(item, str):
+            normal_pieces.append((line_no, item.encode("utf-8", "replace").decode("utf-8")))
+        elif isinstance(item, _JsonObject):
+            pair_cookie = _json_pair_dict_cookie(item)
+            for key, child in item:
+                normal_pieces.append((line_no, str(key)))
+                if is_cookie_field(key):
+                    if _cookie_content(child):
+                        token_hit()
+                    restricted(child)
+                    continue
+                if key == "hash" and isinstance(child, str) and re.fullmatch(r"[0-9a-f]{64}", child):
+                    restricted_pieces.append((line_no, child))
+                    continue
+                if pair_cookie and key == "value":
+                    if _cookie_content(child):
+                        token_hit()
+                    restricted(child)
+                    continue
+                walk(child)
+        elif isinstance(item, list):
+            if cookie_pair_list_name(item) is not None:
+                normal_pieces.append((line_no, item[0]))
+                if _cookie_content(item[1]):
+                    token_hit()
+                restricted(item[1])
+                for extra in item[2:]:
+                    walk(extra)
+                return
+            for child in item:
+                walk(child)
+
+    walk(value)
+    hits: list[dict[str, object]] = list(fixed_hits)
+    hits += _scan_decoded_pieces(normal_pieces, all_rules, **origin)
+    denylist_rules = [rule for rule in all_rules if rule not in BUILTIN_RULES]
+    if denylist_rules:
+        hits += _scan_decoded_pieces(restricted_pieces, denylist_rules, **origin)
+    return hits
+
+
+def _scan_json_text(text: str, suffix: str, all_rules: list[Rule], **origin: object) -> list[dict[str, object]]:
+    """Scan decoded JSON or JSONL records, keeping each record's line (None for .json)."""
     if suffix == ".json":
         documents: list[tuple[int | None, str]] = [(None, text)]
     elif suffix == ".jsonl":
         documents = [(number, line.rstrip("\r")) for number, line in enumerate(text.split("\n"), start=1)]
     else:
         return []
-    found: list[tuple[int | None, str]] = []
-    for line_no, document in documents:
-        if not document.strip():
-            continue
-        duplicates: list[object] = []
-
-        def collect(pairs: list[tuple[str, Any]], seen: list[object] = duplicates) -> dict[str, Any]:
-            out: dict[str, Any] = {}
-            for key, value in pairs:
-                if key in out:
-                    seen.append(key)
-                    seen.append(out[key])
-                out[key] = value
-            return out
-
-        try:
-            value = json.loads(document, object_pairs_hook=collect, parse_float=str, parse_int=str)
-        except (ValueError, RecursionError):
-            continue
-        stack: list[object] = [value, *duplicates]
-        while stack:
-            item = stack.pop()
-            if isinstance(item, str):
-                found.append((line_no, item.encode("utf-8", "replace").decode("utf-8")))
-            elif isinstance(item, dict):
-                for key, child in item.items():
-                    name = str(key)
-                    found.append((line_no, name))
-                    if name.lower() in SECRET_FIELD_KEYS:
-                        # A secret field is scanned as a header only: the same text
-                        # scanned on its own would leak in its excerpt under
-                        # another rule (an email inside the cookie, say).
-                        parts = child if isinstance(child, list) else [child]
-                        for part in parts:
-                            if isinstance(part, str) and "=" in part:
-                                found.append((line_no, f"cookie: {part}"))
-                            elif isinstance(part, str):
-                                stack.append(part)
-                        continue
-                    stack.append(child)
-            elif isinstance(item, list):
-                stack.extend(item)
-    return found
-
-
-def _scan_pieces(
-    pieces: list[tuple[int | None, str]], all_rules: list[Rule], **origin: object
-) -> list[dict[str, object]]:
-    """Scan decoded strings line by line, with the same key-block rule as scan_text."""
     hits: list[dict[str, object]] = []
-    in_pem = False
-    for line_no, piece in pieces:
-        for line in piece.split("\n"):
-            line = line.lstrip("﻿").rstrip("\r")
-            if in_pem:
-                for hit in _hits(line, all_rules, line=line_no, **origin):
-                    hits.append({**hit, "excerpt": "[private_key]"})
-                if PRIVATE_KEY_END.search(line):
-                    in_pem = False
-                continue
-            hits += _hits(line, all_rules, line=line_no, **origin)
-            if PRIVATE_KEY_LINE.search(line) and not PRIVATE_KEY_END.search(line):
-                in_pem = True
+    for line_no, document in documents:
+        found = _scan_json_record(document, line_no, all_rules, **origin)
+        if found:
+            hits.extend(found)
     return hits
 
 
@@ -475,7 +575,7 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
                     # Raw text (for rules that match JSON syntax) and decoded
                     # text both: the raw pass has no excerpt of its own.
                     hits += _scan_raw_json(text, all_rules, path=relative)
-                    hits += _scan_pieces(_json_strings(text, suffix), all_rules, path=relative)
+                    hits += _scan_json_text(text, suffix, all_rules, path=relative)
                 else:
                     hits += scan_text(text, rules, path=relative)
     not_scanned += [{"path": _relative(path, base), "reason": reason} for reason, path in problems]
@@ -562,6 +662,9 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     not_scanned: list[dict[str, object]] = []
     undecodable: set[str] = set()
     commit = ""
+    commit_full = ""
+    parents: list[str] = []
+    json_blobs_scanned: set[tuple[str, str, str]] = set()
 
     def decode(raw: bytes) -> str:
         raw = raw.rstrip(b"\n")
@@ -610,7 +713,7 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         "--no-textconv",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        "--format=\x01%H",
+        "--format=\x01%H %P",
     )
     in_diff = False
     in_pem = False
@@ -618,11 +721,61 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
     added: tuple[str | None, int] = (None, 0)  # (file, line) of the next added line
     left = (0, 0)  # lines the current hunk still has to show on each side
 
-    def content_hits(text: str, path: str | None, number: int | None) -> list[dict[str, object]]:
+    def scan_json_blob(path: str | None, side: str) -> list[dict[str, object]]:
+        if path is None:
+            return []
+        suffix = Path(path).suffix.lower()
+        if suffix not in (".json", ".jsonl"):
+            return []
+        key = (commit_full, side, path)
+        if key in json_blobs_scanned:
+            return []
+        json_blobs_scanned.add(key)
+        if side == "new":
+            revisions = [commit_full]
+        else:
+            revisions = list(parents) if parents else ([commit_full + "^"] if commit_full else [])
+        for revision in revisions:
+            try:
+                completed = subprocess.run(
+                    _git_command(root, "show", f"{revision}:{path}"),
+                    capture_output=True,
+                    env=environment,
+                )
+            except OSError:
+                continue
+            if completed.returncode != 0:
+                continue
+            raw = completed.stdout
+            if len(raw) > MAX_FILE_BYTES or b"\0" in raw:
+                continue
+            try:
+                blob = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                continue
+            found = _scan_raw_json(blob, all_rules, commit=commit, path=path)
+            found += _scan_json_text(blob, suffix, all_rules, commit=commit, path=path)
+            return found
+        return []
+
+    def content_hits(
+        text: str, path: str | None, number: int | None, side: str | None = None
+    ) -> list[dict[str, object]]:
         """Hits of one file-content line; inside a key block the excerpt is a fixed text."""
         nonlocal in_pem
         if text.startswith("\ufeff"):
             text = text[1:]
+        suffix = Path(path).suffix.lower() if path else ""
+        if suffix in (".json", ".jsonl"):
+            raw_hits = [
+                {**hit, "excerpt": "[json]"} for hit in _hits(text, all_rules, commit=commit, path=path, line=number)
+            ]
+            parsed = _scan_json_record(text, number, all_rules, commit=commit, path=path)
+            if parsed is not None:
+                return raw_hits + parsed
+            if suffix == ".json" and side is not None:
+                return raw_hits + scan_json_blob(path, side)
+            return raw_hits
         found = _hits(text, all_rules, commit=commit, path=path, line=number)
         if in_pem:
             if PRIVATE_KEY_END.search(text):
@@ -634,9 +787,11 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
 
     for raw in _git_lines(diffs, environment, all_rules):
         line = decode(raw)
-        header = _COMMIT_LINE.fullmatch(line)
-        if header is not None:
-            commit = header.group(1)[:12]
+        diff_header = _DIFF_COMMIT_LINE.fullmatch(line)
+        if diff_header is not None:
+            commit_full = diff_header.group(1)
+            commit = commit_full[:12]
+            parents = diff_header.group(2).split() if diff_header.group(2) else []
             in_diff, left = False, (0, 0)
             in_pem = False
             removed = added = (None, 0)
@@ -647,16 +802,16 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
                 continue
             if line.startswith("+") and new_left:
                 left = (old_left, new_left - 1)
-                hits += content_hits(line[1:], added[0], added[1])
+                hits += content_hits(line[1:], added[0], added[1], "new")
                 added = (added[0], added[1] + 1)
             elif line.startswith("-") and old_left:
                 left = (old_left - 1, new_left)
-                hits += content_hits(line[1:], removed[0], removed[1])
+                hits += content_hits(line[1:], removed[0], removed[1], "old")
                 removed = (removed[0], removed[1] + 1)
             else:  # a context line, which some git versions print empty
                 left = (max(old_left - 1, 0), max(new_left - 1, 0))
                 where = added if added[0] is not None else removed
-                hits += content_hits(line[1:], where[0], where[1])
+                hits += content_hits(line[1:], where[0], where[1], "new" if added[0] is not None else "old")
                 removed = (removed[0], removed[1] + 1)
                 added = (added[0], added[1] + 1)
             continue
@@ -682,7 +837,7 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
             added = (added[0], int(hunk.group(3)))
             left = (int(hunk.group(2) or 1), int(hunk.group(4) or 1))
             # What follows "@@" is a line of the file: the one git names the hunk by.
-            hits += content_hits(line[hunk.end() :], added[0], None)
+            hits += content_hits(line[hunk.end() :], added[0], None, "new" if added[0] is not None else "old")
             continue
         elif binary is not None:
             # A binary file has no ``---`` or ``+++`` header: its name is on this line.

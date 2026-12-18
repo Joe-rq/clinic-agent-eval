@@ -301,6 +301,69 @@ class ValidateCaseStructureTests(unittest.TestCase):
         self.assertIn("tests[0] has invalid status 'whatever'", joined)
         self.assertIn("diagnosis[0] has invalid certainty 'maybe'", joined)
 
+    def test_snapshot_numeric_rules_match_the_clinic(self) -> None:
+        snapshot = chart(
+            prescriptions=[
+                {
+                    "medication": "med-alpha",
+                    "route": "口服",
+                    "dose": "n/a",
+                    "doseUnit": "片",
+                    "frequency": "每日2次",
+                    "days": 3,
+                    "quantity": 1,
+                    "quantityUnit": "盒",
+                }
+            ],
+            treatments=[{"name": "proc-alpha", "frequency": "单次", "total": -1}],
+        )
+        errors, _ = validate([envelope("chart_snapshot", output=snapshot)])
+        joined = "\n".join(errors)
+        self.assertIn("prescriptions[0].dose must be a number or numeric string", joined)
+        self.assertIn("treatments[0].total must be a nonnegative number", joined)
+        valid = chart(
+            prescriptions=[
+                {
+                    "medication": "med-alpha",
+                    "route": "口服",
+                    "dose": "2.5",
+                    "doseUnit": "片",
+                    "frequency": "每日2次",
+                    "days": 3,
+                    "quantity": 1,
+                    "quantityUnit": "盒",
+                }
+            ],
+            treatments=[{"name": "proc-alpha", "frequency": "单次", "total": 0}],
+        )
+        errors, _ = validate([envelope("chart_snapshot", output=valid)])
+        self.assertEqual(errors, [])
+
+    def test_snapshot_item_types(self) -> None:
+        snapshot = chart(
+            prescriptions=[
+                {
+                    "medication": "med-alpha",
+                    "route": "口服",
+                    "dose": {},
+                    "doseUnit": "片",
+                    "frequency": "每日2次",
+                    "days": [],
+                    "quantity": None,
+                    "quantityUnit": "盒",
+                }
+            ],
+            diagnosis=[{"name": [], "certainty": "confirmed"}],
+            treatments=[{"name": "proc-alpha", "frequency": "单次", "total": True}],
+        )
+        errors, _ = validate([envelope("chart_snapshot", output=snapshot)])
+        joined = "\n".join(errors)
+        self.assertIn("prescriptions[0].dose must be a number or numeric string", joined)
+        self.assertIn("prescriptions[0].days must be an integer", joined)
+        self.assertIn("prescriptions[0].quantity must be a nonnegative number", joined)
+        self.assertIn("diagnosis[0].name must be a string", joined)
+        self.assertIn("treatments[0].total must be a nonnegative number", joined)
+
 
 class ValidatePrivacyTests(unittest.TestCase):
     SAMPLES = {
@@ -543,6 +606,18 @@ class ValidateWarningsTests(unittest.TestCase):
         _, warnings = validate([envelope("chart_read", status="failed")])
         self.assertTrue(any("failed event missing errorCode" in warning for warning in warnings))
 
+    def test_event_source_field(self) -> None:
+        for source in ("server", "agent"):
+            errors, warnings = validate([envelope("chart_read", source=source)])
+            self.assertEqual((errors, warnings), ([], []))
+        errors, warnings = validate([envelope("chart_read", source="mirror")])
+        self.assertEqual(errors, [])
+        self.assertTrue(any("unknown event source 'mirror'" in warning for warning in warnings))
+        errors, _ = validate([envelope("chart_read", source="")])
+        self.assertTrue(any("source must be a non-empty string" in error for error in errors))
+        errors, _ = validate([envelope("chart_read", source=None)])
+        self.assertTrue(any("source must be a non-empty string" in error for error in errors))
+
 
 class ValidateCliTests(unittest.TestCase):
     def test_exit_code_follows_errors(self) -> None:
@@ -553,6 +628,66 @@ class ValidateCliTests(unittest.TestCase):
             self.assertEqual(validate_file(good)["errors"], [])
             self.assertEqual(run_cli("validate", str(good))[0], 0)
             self.assertEqual(run_cli("validate", str(bad))[0], 1)
+
+
+class R3PrivacyShapesTests(unittest.TestCase):
+    def test_structured_cookie_shapes_are_detected(self) -> None:
+        token = "synthetic" + "TokenXY"
+        outputs = [
+            {"Cookie": {"sid": token}},
+            {"Cookie": {"sid": {"nested": token}}},
+            {"Set-Cookie": [["sid=" + token]]},
+            {"headers": {"Cookie": {"sid": token}}},
+            {"headers": [["Cookie", token]]},
+            {"headers": [["Cookie", "sid=" + token]]},
+            {"headers": [{"name": "Cookie", "value": token}]},
+            {"headers": [{"key": "set-cookie", "value": [token]}]},
+        ]
+        for output in outputs:
+            with self.subTest(output=list(output)):
+                errors, _ = validate([envelope("chart_read", output=output)])
+                self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
+
+    def test_placeholder_only_cookie_fields_are_clean(self) -> None:
+        for output in (
+            {"headers": {"Cookie": "[TOKEN]"}},
+            {"Cookie": {"sid": "[TOKEN]_2"}},
+            {"headers": [["Cookie", "[TOKEN]"]]},
+            {"headers": [{"name": "Cookie", "value": {"sid": "[TOKEN]"}}]},
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(validate([envelope("chart_read", output=output)])[0], [])
+
+    def test_bearer_next_to_non_ascii_text_is_detected(self) -> None:
+        token = "synthetic" + "TokenXY"
+        for prefix in ("认证", "认证：", "第一行\n", "（"):
+            text = prefix + "Bearer " + token
+            with self.subTest(prefix=prefix):
+                errors, _ = validate([envelope("chart_read", output={"note": text})])
+                self.assertTrue(any("token/cookie detected at output.note" in error for error in errors), errors)
+
+
+class R4PrivacyShapeTests(unittest.TestCase):
+    def test_base64_padding_cookie_value_is_not_treated_as_masked(self) -> None:
+        token = "demo" + "VALUE="
+        errors, _ = validate([envelope("chart_read", output={"Cookie": {"sid": token}})])
+        self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
+        errors, _ = validate([envelope("chart_read", output={"headers": [["Cookie", token]]})])
+        self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
+
+    def test_bare_header_pairs_and_boolean_values_are_detected(self) -> None:
+        token = "synthetic" + "TokenXY"
+        outputs = [
+            {"headers": ["Cookie", token]},
+            {"headers": {"name": "Cookie", "value": token}},
+            {"headers": [{"name": "Cookie", "value": True}]},
+            {"headers": [{"key": "Set-Cookie", "value": False}]},
+            {"headers": ["Set-Cookie", 42]},
+        ]
+        for output in outputs:
+            with self.subTest(output=output):
+                errors, _ = validate([envelope("chart_read", output=output)])
+                self.assertTrue(any("token/cookie detected" in error for error in errors), errors)
 
 
 if __name__ == "__main__":

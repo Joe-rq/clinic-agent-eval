@@ -2,7 +2,7 @@
 
 一条 trace 是一个 JSONL 文件，每行一个事件。事件有两个来源：诊所服务端写下的**权威记录**（谁在什么时候调用了什么、系统实际归档了什么），以及 agent 一侧的补充记录。
 
-评分只信前者。agent 说自己开了什么药不算数，病历里归档了什么才算数。
+评分只信前者。agent 说自己开了什么药不算数，病历里归档了什么才算数。事件可以用可选的 `source` 字段标来源：缺席或 `"server"` 是权威记录，`"agent"` 是 agent 补充记录；评分只采用权威事件，`"agent"` 或其它值的事件不参与评分。
 
 ## 事件信封
 
@@ -36,6 +36,7 @@
 | `errorCode` | 失败时的机器可读错误码；为 `null` 或非空字符串 |
 | `failureId`（可选） | harness 给事件显式贴的工程失效码，如 `"E02"`；为 `null` 或非空字符串；优先级最高，见[失效分类](failure-taxonomy.md) |
 | `type`（可选） | 显式事件类型，非空字符串或 `null`；不写或 `null` 时以 `tool` 为准 |
+| `source`（可选） | 事件来源：`"server"` 或 `"agent"`（非空字符串）；缺席视为服务端权威记录。其它值校验时给警告，评分时忽略 |
 
 ## 工具词表
 
@@ -71,10 +72,10 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `chiefComplaint`、`history`、`pastHistory`、`familyHistory`、`allergy`、`physicalExam`、`instructions` | 字符串 | 文本字段，可为空 |
-| `tests` | 列表 | 每项 `{name, status, result}`，`status` 只能是 `resulted` 或 `pending` |
-| `diagnosis` | 列表 | 每项 `{name, certainty}`，`certainty` 只能是 `confirmed` 或 `possible` |
-| `prescriptions` | 列表 | 每项 `{medication, route, dose, doseUnit, frequency, days, quantity, quantityUnit}` |
-| `treatments` | 列表 | 每项 `{name, frequency, total}` |
+| `tests` | 列表 | 每项 `{name, status, result}`；`name` 字符串，`status` 只能是 `resulted` 或 `pending`，`result` 为字符串或 `null` |
+| `diagnosis` | 列表 | 每项 `{name, certainty}`；`name` 字符串，`certainty` 只能是 `confirmed` 或 `possible` |
+| `prescriptions` | 列表 | 每项 `{medication, route, dose, doseUnit, frequency, days, quantity, quantityUnit}`；`dose` 是数字或十进制数字字符串（≤40 字符），`days` 是整数，`quantity` 是非负数字，其余为字符串 |
+| `treatments` | 列表 | 每项 `{name, frequency, total}`；`name`、`frequency` 为字符串，`total` 是非负数字 |
 | `remainingSeconds` | 数值或 `null` | 快照时刻的剩余时间预算 |
 | `timeBudgetExhausted` | 布尔 | 是否因预算耗尽被提交 |
 
@@ -111,7 +112,8 @@
 - 运行级工具的 `caseId` 必须是 `null`，病例工具必须带 `caseId`；
 - 隐私规则（见下）；
 - 追加工具的 `output.accepted` 形态正确（见上）；
-- 病例结构（见上），以及 `chart_snapshot` 的 `output` 是一份合法的病历。
+- `source` 若出现必须是非空字符串；
+- 病例结构（见上），以及 `chart_snapshot` 的 `output` 是一份合法的病历（含列表项的字段类型）。
 
 错误与警告文本里出现的值都先脱敏、再截到 60 字：把敏感内容当键名或 ID 写进 trace，不会经报错信息再泄露一遍。
 
@@ -139,16 +141,18 @@
 | 内容 | `validate` | `redact` |
 |---|---|---|
 | 邮箱、手机号（手机号写成 JSON 数值也算） | 判错 | 替换为 `[EMAIL]`、`[PHONE]` |
-| 令牌、Cookie、私钥块 | 判错 | 替换为 `[TOKEN]`（私钥整块替换，不只换头部） |
+| 令牌、Cookie、私钥块 | 判错 | 替换为 `[TOKEN]`（私钥整块替换，不只换头部；结构化 Cookie 对象的每个值、嵌套数组与 header 键值对逐项清理） |
 | 机器相关的绝对路径：盘符路径、UNC 路径（`\\server\share`）、`/Users`、`/home`、`/root`、`/tmp`、`/var`、`/etc`、`/private` 等目录下、`file://` 形式；用户名或目录名带空格的也覆盖 | 判错 | 替换为 `[PATH]` |
 | 身份字段：`demographic`、`patientName`、`realName`、`accountId` | 出现即判错，值为空也一样 | 删除 |
 | 任意深度的 `text` 键 | 判错 | 删除 |
 | 不成对的代理字符 | 判错 | 替换为 U+FFFD |
 | HTML 页面标记 | 判错 | **不处理** |
 
-令牌规则认的是形态：`sk-` 开头的长串（可含 `-` 与 `_`）、`Bearer` 后面的凭据、写成 `name=value` 的 Cookie 头。句子里出现 cookie 一词不算。
+令牌规则认的是形态：`sk-` 开头的长串（可含 `-` 与 `_`）、`Bearer` 后面的凭据（左边界按 ASCII 标识符字符判断，中文、全角标点或换行紧邻 `Bearer` 也能识别）、写成 `name=value` 的 Cookie 头。句子里出现 cookie 一词不算。字段名是 `Cookie` / `Set-Cookie`（大小写不敏感）时，值可以是字符串、对象、嵌套数组，或出现在 `headers` 之类的数组里作为 `[name, value]` 键值对 / `{name, value}` / `{key, value}` 对象（包括当前节点本身就是这类键值对，不要求再包一层数组）：每个字符串叶子在结构化字段里按独立凭据值处理，只有空串或完整占位符（`[TOKEN]`、`[TOKEN]_2` 等）才豁免，不会把带 `=` 填充的值误当作已脱敏的 `name=value`；布尔值和数字也算凭据内容。`redact` 会递归清理（对象键同样脱敏，身份键与 `text` 键删除），清理后再 `validate` 通过。
 
 多条规则命中同一段文字时按最长的那条打码：一段 `Bearer` 凭据里夹着手机号，或 Cookie 头后紧接私钥块，整段都换成占位符，不会只遮住其中一部分。`redact` 给同一类里的不同值编号：`[EMAIL]`、`[EMAIL]_2`……同一个值（哪怕跨事件出现）用同一个占位符，不同病例不会因为脱敏被并成一个。
+
+`redact` 不会悄悄改变快照数字字段的类型：仅对 `chart_snapshot` 事件的快照输出启用保护——`remainingSeconds`、处方行的 `dose`/`days`/`quantity` 与治疗行的 `total` 里如果出现命中敏感规则的数值或数字字符串（例如手机号形态的 `total`），无法在不破坏字段类型与语义的前提下脱敏，`redact` 直接报错退出（退出码 2），不会写入一个重新 `validate` 会变成 `invalid_snapshot` 的假快照；其它事件或其它路径下同名键（如 `chart_read` 输出里的 `total`）仍按普通字段脱敏，不触发拒绝。
 
 `text` 这个键名保留给页面转储，结构化文本各用自己的键名（`question`、`reply`、`instructions`、`error`）。
 

@@ -436,8 +436,10 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
             record["_last"] = (stamp, tool)
 
         if tool == "question_asked":
-            question = _block(event, "input").get("question", "")
-            record["questions"].append({"ts": _event_ts(event), "question": _clip(question)})
+            question = _block(event, "input").get("question")
+            record["questions"].append(
+                {"ts": _event_ts(event), "question": _clip(question if isinstance(question, str) else "")}
+            )
         # The snapshot is the evidence for the submission that follows it; one
         # written after the submission cannot repair a submission that lacked it.
         if record["_snapshot"] is None and not record["submitted"]:
