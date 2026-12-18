@@ -4,7 +4,7 @@ import unittest
 
 from clinic_eval.analyze import summarize
 from clinic_eval.report import _percent, _points, delta, fmt, format_duration, render
-from helpers import complete, envelope, issued, prescription, ts, valid_case
+from helpers import chart, complete, envelope, issued, prescription, ts, valid_case
 
 
 class FormatTests(unittest.TestCase):
@@ -153,7 +153,8 @@ class RenderTests(unittest.TestCase):
         )
 
     def test_huge_numbers_do_not_crash_the_overview(self) -> None:
-        self.assertEqual(delta(10**400, 1), "—")
+        self.assertEqual(delta(10**400, 1), f"{10**400 - 1:+d}")
+        self.assertEqual(delta(2**53 + 1, 0), "+9007199254740993")
         self.assertEqual(_percent(10**400), "—")
         self.assertEqual(_points(10**400, 1), "—")
 
@@ -178,6 +179,19 @@ class RenderTests(unittest.TestCase):
         injected["failureCounts"] = {"foo": "1\n## injected"}
         with self.assertRaises(ValueError):
             render(injected)
+
+    def test_inconsistent_summaries_are_rejected(self) -> None:
+        with_failure = summarize(valid_case(snapshot=chart()))
+        self.assertEqual(with_failure["failureCounts"], {"E12": 1})
+        with self.assertRaisesRegex(ValueError, "failureCounts does not match"):
+            render({**with_failure, "failureCounts": {}})
+        good = summarize(valid_case(snapshot=complete()))
+        with self.assertRaises(ValueError):
+            render({**good, "eventCount": 0.5})
+        with self.assertRaises(ValueError):
+            render({**good, "schemaCompleteness": {**good["schemaCompleteness"], "completeness": 1e308}})
+        with self.assertRaises(ValueError):
+            render({**good, "runFailures": [{}]})
 
     def test_cells_cannot_inject_markup(self) -> None:
         report = render(summarize([envelope("chart_read", case_id="![x](https://example.org/pixel)")]))

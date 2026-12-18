@@ -207,6 +207,15 @@ class WriteTests(unittest.TestCase):
                 write_text(original, "new")
             self.assertEqual(twin.read_text(encoding="utf-8"), "old")
 
+    @unittest.skipIf(not hasattr(os, "mkfifo"), "no FIFOs on this platform")
+    def test_a_special_file_is_not_replaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = Path(tmp) / "out.fifo"
+            os.mkfifo(pipe)
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                write_text(pipe, "x")
+            self.assertTrue(stat.S_ISFIFO(pipe.lstat().st_mode))
+
     def test_a_new_file_honours_the_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             previous = os.umask(0o077)

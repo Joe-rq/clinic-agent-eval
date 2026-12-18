@@ -172,19 +172,21 @@ def plan_state_mismatches(events: list[dict[str, Any]], snapshot: dict[str, Any]
             continue
         source = _block(event, "input")
         if spec.mode == "replace":
-            if last_replace.get(tool) != position:
+            if last_replace.get(tool) != position or spec.input_key not in source:
                 continue
-            planned = source.get(spec.input_key)
+            planned = source[spec.input_key]
             archived = snapshot.get(spec.target)
             if spec.target in LIST_ITEM_KEYS:
                 if not isinstance(planned, list):
+                    # A write that carries no usable list is evidence of nothing good.
+                    _record(mismatches, event, tool, spec.target, planned, archived)
                     continue
                 key = compared_fields(spec.target)[0]
                 planned_names = [item.get(key) if isinstance(item, dict) else None for item in planned]
                 archived_names = [item.get(key) for item in _dict_items(archived)]
                 if planned_names != archived_names:
                     _record(mismatches, event, tool, spec.target, planned_names, archived_names)
-            elif isinstance(planned, str) and not _same(planned, archived):
+            elif not _same(planned, archived):
                 _record(mismatches, event, tool, spec.target, planned, archived)
             continue
         planned_items = _planned_items(source, tool)
@@ -234,6 +236,7 @@ def _new_case() -> dict[str, Any]:
         "lastTs": None,
         "spanSeconds": None,
         "questionCount": 0,
+        "questionAttemptCount": 0,
         "questions": [],
         "submitted": False,
         "timeBudgetExhausted": False,
@@ -278,7 +281,8 @@ def _finalize_case(record: dict[str, Any], failure_counts: Counter[str]) -> None
         record["lastTs"] = last[0].isoformat()
         record["spanSeconds"] = round((last[0] - first).total_seconds(), 1)
     record["eventCount"] = len(events)
-    record["questionCount"] = len(record["questions"])
+    record["questionCount"] = valid_questions
+    record["questionAttemptCount"] = len(record["questions"])
     submitted, snapshot = record["submitted"], record.pop("_snapshot")
     record["remainingSecondsAtSubmit"] = record.pop("_submitted_remaining")
 
@@ -411,7 +415,8 @@ def summarize(events: list[dict[str, Any]], metadata: dict[str, Any] | None = No
             if snapshot is not None:
                 record["_snapshot"] = snapshot
                 record["_snapshot_ts"] = event.get("ts")
-        if is_submission(event):
+        if is_submission(event) and not record["submitted"]:
+            # The first successful submission fixes the evidence and its time.
             record["submitted"] = True
             record["_submit_ts"] = event.get("ts")
             record["_submitted_remaining"] = _block(event, "output").get("remainingSeconds")

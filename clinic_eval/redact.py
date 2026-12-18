@@ -13,7 +13,16 @@ from typing import Any
 
 from . import PROG
 from .common import emit_json, load_jsonl, write_jsonl
-from .privacy import IDENTITY_KEYS, MAX_MASK_PASSES, PLACEHOLDERS, RAW_TEXT_KEY, mask_text, masked_segments, sanitize
+from .privacy import (
+    IDENTITY_KEYS,
+    MAX_MASK_PASSES,
+    PLACEHOLDERS,
+    RAW_TEXT_KEY,
+    SECRET_FIELD_KEYS,
+    mask_text,
+    masked_segments,
+    sanitize,
+)
 
 
 def redact_text(text: str) -> str:
@@ -51,32 +60,52 @@ class Redactor:
 
     def __init__(self, reserved: set[str] | None = None) -> None:
         self._names: dict[str, dict[str, str]] = {}
-        self._taken: set[str] = set(reserved or ())
+        self._next: dict[str, int] = {}
+        self._reserved: set[str] = set(reserved or ())
+        self._assigned: set[str] = set()
+
+    def _allocate(self, kind: str) -> str:
+        """The next free placeholder of a kind; the counter makes it O(1) per new value."""
+        base = PLACEHOLDERS[kind]
+        number = self._next.get(kind, 1)
+        while True:
+            candidate = base if number == 1 else f"{base}_{number}"
+            number += 1
+            if candidate not in self._assigned and candidate not in self._reserved:
+                self._assigned.add(candidate)
+                self._next[kind] = number
+                return candidate
 
     def _placeholder(self, kind: str, original: str) -> str:
         names = self._names.setdefault(kind, {})
         if original not in names:
-            base = PLACEHOLDERS[kind]
-            candidate, number = base, 2
-            while candidate in self._taken:
-                candidate, number = f"{base}_{number}", number + 1
-            names[original] = candidate
-            self._taken.add(candidate)
+            names[original] = self._allocate(kind)
         return names[original]
 
     def text(self, text: str) -> str:
-        text = sanitize(text)
+        clean = sanitize(text)
+        if clean != text and clean in self._reserved:
+            raise ValueError("redaction would merge two distinct values")
         for _ in range(MAX_MASK_PASSES):
-            segments = masked_segments(text)
+            segments = masked_segments(clean)
             if not segments:
-                return text
-            parts: list[str] = []
-            position = 0
-            for start, end, kind in segments:
-                parts += [text[position:start], self._placeholder(kind, text[start:end])]
-                position = end
-            parts.append(text[position:])
-            text = "".join(parts)
+                return clean
+            while True:
+                parts: list[str] = []
+                position = 0
+                for start, end, kind in segments:
+                    parts += [clean[position:start], self._placeholder(kind, clean[start:end])]
+                    position = end
+                parts.append(clean[position:])
+                candidate = "".join(parts)
+                if candidate not in self._reserved:
+                    clean = candidate
+                    break
+                # The masked text would read as another value already in the
+                # document: number the first placeholder differently and retry.
+                start, end, kind = segments[0]
+                names = self._names.setdefault(kind, {})
+                names[clean[start:end]] = self._allocate(kind)
         raise ValueError("text could not be fully masked")
 
     def value(self, value: Any) -> Any:
@@ -94,11 +123,17 @@ class Redactor:
             for key, item in value.items():
                 if key == RAW_TEXT_KEY or key in IDENTITY_KEYS:
                     continue
-                name = self.text(key)
-                # A masked key can still collide with a literal key; neither entry is dropped.
+                base_name = self.text(key)
+                # A masked key can still collide with another key; a suffix with a
+                # space cannot extend a credential or phone pattern. Neither entry is dropped.
+                name, suffix = base_name, 2
                 while name in cleaned:
-                    name += "_"
-                cleaned[name] = self.value(item)
+                    name = f"{base_name} ({suffix})"
+                    suffix += 1
+                if str(key).lower() in SECRET_FIELD_KEYS and isinstance(item, str) and "=" in item:
+                    cleaned[name] = "[TOKEN]"
+                else:
+                    cleaned[name] = self.value(item)
             return cleaned
         return value
 

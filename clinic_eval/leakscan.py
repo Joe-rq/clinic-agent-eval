@@ -22,6 +22,7 @@ excerpt and path in the output, so the report never repeats what it found.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import stat
@@ -33,7 +34,16 @@ from typing import Any, NamedTuple
 
 from . import PROG
 from .common import emit_json
-from .privacy import EMAIL, MAX_MASK_PASSES, PHONE, PRIVATE_KEY_LINE, SOURCE_HOME_PATH, TOKEN
+from .privacy import (
+    EMAIL,
+    MAX_MASK_PASSES,
+    PHONE,
+    PRIVATE_KEY_END,
+    PRIVATE_KEY_LINE,
+    SOURCE_HOME_PATH,
+    TOKEN,
+    has_lone_surrogate,
+)
 
 
 class Rule(NamedTuple):
@@ -140,6 +150,16 @@ def _counted(rule: Rule, match: re.Match[str]) -> bool:
     return not rule.allow or not match.group(0).lower().endswith(rule.allow)
 
 
+def _rule_matches(rule: Rule, text: str) -> list[re.Match[str]]:
+    """All matches of a rule on one text; a match of the empty string is a broken rule."""
+    found: list[re.Match[str]] = []
+    for match in rule.pattern.finditer(text):
+        if match.end() == match.start():
+            raise ValueError(f"rule {rule.name} matches the empty string")
+        found.append(match)
+    return found
+
+
 def _mask_spans(text: str, all_rules: list[Rule]) -> tuple[str, int | None]:
     """Replace every match of every rule by ``[rule]``, until none is left.
 
@@ -157,12 +177,7 @@ def _mask_spans(text: str, all_rules: list[Rule]) -> tuple[str, int | None]:
         # match the placeholders it produced itself (a rule for ``rule`` would).
         active = all_rules if pass_number == 0 else core
         matches = sorted(
-            (
-                (match.start(), match.end(), rule.name)
-                for rule in active
-                for match in rule.pattern.finditer(text)
-                if match.end() > match.start()
-            ),
+            ((match.start(), match.end(), rule.name) for rule in active for match in _rule_matches(rule, text)),
             key=lambda item: (item[0], -item[1]),
         )
         if not matches:
@@ -202,11 +217,7 @@ def _hits(text: str, all_rules: list[Rule], **origin: object) -> list[dict[str, 
     the output never repeats what it found, including on CI logs. A match far
     to the right of a long line would not show in the head of the line.
     """
-    names = [
-        rule.name
-        for rule in all_rules
-        if any(match.end() > match.start() and _counted(rule, match) for match in rule.pattern.finditer(text))
-    ]
+    names = [rule.name for rule in all_rules if any(_counted(rule, match) for match in _rule_matches(rule, text))]
     if not names:
         return []
     masked, first = _mask_spans(text, all_rules)
@@ -223,9 +234,49 @@ def scan_text(text: str, rules: list[Rule] | None = None, **origin: object) -> l
         text = text[1:]
     # Only "\n" ends a line. splitlines() would also split on form feeds and
     # other exotic separators, and the numbers would not match an editor's.
+    in_pem = False
     for number, line in enumerate(text.split("\n"), start=1):
-        hits += _hits(line.rstrip("\r"), all_rules, line=number, **origin)
+        line = line.rstrip("\r")
+        if in_pem:
+            # Inside a key block the body is key material: nothing of it is shown.
+            for hit in _hits(line, all_rules, line=number, **origin):
+                hits.append({**hit, "excerpt": "[private_key]"})
+            if PRIVATE_KEY_END.search(line):
+                in_pem = False
+            continue
+        hits += _hits(line, all_rules, line=number, **origin)
+        if PRIVATE_KEY_LINE.search(line) and not PRIVATE_KEY_END.search(line):
+            in_pem = True
     return hits
+
+
+def _json_strings(text: str, suffix: str) -> Iterator[str]:
+    """Every string of a JSON or JSONL document, decoded; nothing for other files or bad JSON.
+
+    A JSON string hides newlines and quotes behind escapes, and a raw line
+    scan cannot see a credential that follows an escaped newline.
+    """
+    if suffix not in (".json", ".jsonl"):
+        return
+    documents = text.splitlines() if suffix == ".jsonl" else [text]
+    for document in documents:
+        if not document.strip():
+            continue
+        try:
+            value = json.loads(document)
+        except (ValueError, RecursionError):
+            continue
+        stack: list[object] = [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                yield item
+            elif isinstance(item, dict):
+                for key, child in item.items():
+                    yield str(key)
+                    stack.append(child)
+            elif isinstance(item, list):
+                stack.extend(item)
 
 
 def iter_files(
@@ -307,7 +358,11 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
             mode = path.lstat().st_mode
             if stat.S_ISLNK(mode):
                 # git publishes a link's target as its content, so that text is scanned.
-                hits += scan_text(os.readlink(path), rules, path=relative)
+                target_text = os.readlink(path)
+                if has_lone_surrogate(target_text):
+                    not_scanned.append({"path": relative, "reason": "undecodable"})
+                else:
+                    hits += scan_text(target_text, rules, path=relative)
                 continue
             if not stat.S_ISREG(mode):
                 continue
@@ -327,12 +382,25 @@ def scan_tree(root: Path | str, rules: list[Rule] | None = None, exclude: Iterab
                 not_scanned.append({"path": relative, "reason": "undecodable"})
             else:
                 hits += scan_text(text, rules, path=relative)
+                for value in _json_strings(text, path.suffix.lower()):
+                    for piece in value.split("\n"):
+                        hits += _hits(piece, all_rules, path=relative, line=None)
     not_scanned += [{"path": _relative(path, base), "reason": reason} for reason, path in problems]
     for hit in hits:
         hit["path"] = _mask(str(hit["path"]), all_rules)
     for entry in not_scanned:
         entry["path"] = _mask(str(entry["path"]), all_rules)
     return {"hits": hits, "notScanned": not_scanned}
+
+
+def _diff_names(line: str) -> list[str]:
+    """The paths a ``diff --git`` line names, without git's a/ and b/ prefixes."""
+    rest = line[len("diff --git ") :]
+    if rest.startswith("a/"):
+        cut = rest.rfind(" b/")
+        if cut > 0:
+            return list(dict.fromkeys([rest[2:cut], rest[cut + 3 :]]))
+    return [rest]
 
 
 def _side(line: str) -> str | None:
@@ -442,15 +510,32 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         "--format=\x01%H",
     )
     in_diff = False
+    in_pem = False
     removed: tuple[str | None, int] = (None, 0)  # (file, line) of the next removed line
     added: tuple[str | None, int] = (None, 0)  # (file, line) of the next added line
     left = (0, 0)  # lines the current hunk still has to show on each side
+
+    def content_hits(text: str, path: str | None, number: int | None) -> list[dict[str, object]]:
+        """Hits of one file-content line; inside a key block the excerpt is a fixed text."""
+        nonlocal in_pem
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        found = _hits(text, all_rules, commit=commit, path=path, line=number)
+        if in_pem:
+            if PRIVATE_KEY_END.search(text):
+                in_pem = False
+            return [{**hit, "excerpt": "[private_key]"} for hit in found]
+        if PRIVATE_KEY_LINE.search(text) and not PRIVATE_KEY_END.search(text):
+            in_pem = True
+        return found
+
     for raw in _git_lines(diffs, environment, all_rules):
         line = decode(raw)
         header = _COMMIT_LINE.fullmatch(line)
         if header is not None:
             commit = header.group(1)[:12]
             in_diff, left = False, (0, 0)
+            in_pem = False
             removed = added = (None, 0)
             continue
         if left != (0, 0):
@@ -459,16 +544,16 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
                 continue
             if line.startswith("+") and new_left:
                 left = (old_left, new_left - 1)
-                hits += _hits(line[1:], all_rules, commit=commit, path=added[0], line=added[1])
+                hits += content_hits(line[1:], added[0], added[1])
                 added = (added[0], added[1] + 1)
             elif line.startswith("-") and old_left:
                 left = (old_left - 1, new_left)
-                hits += _hits(line[1:], all_rules, commit=commit, path=removed[0], line=removed[1])
+                hits += content_hits(line[1:], removed[0], removed[1])
                 removed = (removed[0], removed[1] + 1)
             else:  # a context line, which some git versions print empty
                 left = (max(old_left - 1, 0), max(new_left - 1, 0))
                 where = added if added[0] is not None else removed
-                hits += _hits(line[1:], all_rules, commit=commit, path=where[0], line=where[1])
+                hits += content_hits(line[1:], where[0], where[1])
                 removed = (removed[0], removed[1] + 1)
                 added = (added[0], added[1] + 1)
             continue
@@ -476,28 +561,25 @@ def scan_history(root: Path | str, rules: list[Rule] | None = None) -> dict[str,
         binary = _BINARY_LINE.fullmatch(line)
         if line.startswith("diff --git "):
             in_diff = True
+            in_pem = False
             removed = added = (None, 0)
+            # The bare names, as scan_tree sees them; the raw line is not echoed:
+            # an anchored rule may hit the name without hitting this line.
+            for name in _diff_names(line):
+                hits += _hits(name, all_rules, commit=commit, path=name, line=None)
+            continue
         elif in_diff and line.startswith("--- "):
             removed = (_side(line), removed[1])
             continue
-        elif in_diff and line.startswith(("rename to ", "copy to ", "rename from ", "copy from ")):
-            # A pure rename or copy has no ---/+++ lines; the bare name is the path.
-            name = line.split(" ", 2)[2]
-            hits += _hits(name, all_rules, commit=commit, path=name, line=None)
-            continue
         elif in_diff and line.startswith("+++ "):
             added = (_side(line), added[1])
-            # The bare file name, as scan_tree sees it, without git's prefixes.
-            name = added[0] if added[0] is not None else removed[0]
-            if name is not None:
-                hits += _hits(name, all_rules, commit=commit, path=name, line=None)
             continue
         elif in_diff and hunk is not None:
             removed = (removed[0], int(hunk.group(1)))
             added = (added[0], int(hunk.group(3)))
             left = (int(hunk.group(2) or 1), int(hunk.group(4) or 1))
             # What follows "@@" is a line of the file: the one git names the hunk by.
-            hits += _hits(line[hunk.end() :], all_rules, commit=commit, path=added[0], line=None)
+            hits += content_hits(line[hunk.end() :], added[0], None)
             continue
         elif binary is not None:
             # A binary file has no ``---`` or ``+++`` header: its name is on this line.

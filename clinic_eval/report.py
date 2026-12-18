@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,9 @@ def format_duration(seconds: Any) -> str:
 def delta(current: Any, baseline: Any) -> str:
     if not is_number(current) or not is_number(baseline):
         return "—"
+    if isinstance(current, int) and isinstance(baseline, int):
+        # Exact: a float would round a large integer difference.
+        return f"{current - baseline:+d}"
     try:
         return f"{current - baseline:+.4f}".rstrip("0").rstrip(".")
     except OverflowError:  # an integer too large for a float
@@ -114,27 +118,34 @@ _CASE_NUMBERS = (
 _CASE_BOOLS = ("submitted", "timeBudgetExhausted", "hasSnapshot")
 
 
-def _check_records(items: Any, where: str) -> None:
-    """A list of objects whose optional ``source`` (when present) is a string."""
+def _nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _check_records(items: Any, where: str, required: tuple[str, ...] = ()) -> None:
+    """A list of records (failures, mismatches, gaps); ``required`` fields must be strings."""
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise ValueError(f"{where} must be a list of objects")
     for record in items:
-        if not isinstance(record.get("source", ""), str):
-            raise ValueError(f"{where}: source must be a string")
+        for key in required:
+            if not isinstance(record.get(key), str):
+                raise ValueError(f"{where}: {key} must be a string")
+        for key in ("ts", "reason", "field"):
+            if key in record and record[key] is not None and not isinstance(record[key], str):
+                raise ValueError(f"{where}: {key} must be a string")
 
 
 def _check_summary(summary: Any, what: str) -> None:
     """Raise ``ValueError`` unless ``summary`` has the shape ``analyze`` writes.
 
     A report built from a wrong document (an empty config, say) would look
-    like a real run of zeros; better to say what is missing.
+    like a real run of zeros; better to say what is missing or inconsistent.
     """
     if not isinstance(summary, dict):
         raise ValueError(f"{what}: expected an object")
     for key in ("eventCount", "caseCount", "errorCount"):
-        value = summary.get(key)
-        if not is_number(value) or value < 0:
-            raise ValueError(f"{what}: {key} must be a nonnegative number")
+        if not _nonneg_int(summary.get(key)):
+            raise ValueError(f"{what}: {key} must be a nonnegative integer")
     cases = summary.get("cases")
     if not isinstance(cases, dict):
         raise ValueError(f"{what}: cases must be an object")
@@ -145,9 +156,8 @@ def _check_summary(summary: Any, what: str) -> None:
         if not isinstance(case, dict):
             raise ValueError(f"{where} must be an object")
         for key in _CASE_NUMBERS:
-            value = case.get(key)
-            if not is_number(value) or value < 0:
-                raise ValueError(f"{where}.{key} must be a nonnegative number")
+            if not _nonneg_int(case.get(key)):
+                raise ValueError(f"{where}.{key} must be a nonnegative integer")
         for key in _CASE_BOOLS:
             if not isinstance(case.get(key), bool):
                 raise ValueError(f"{where}.{key} must be a boolean")
@@ -155,18 +165,34 @@ def _check_summary(summary: Any, what: str) -> None:
             raise ValueError(f"{where}.spanSeconds must be a number or null")
         if not isinstance(case.get("diagnosis"), list):
             raise ValueError(f"{where}.diagnosis must be a list")
-        for key in ("failures", "planStateMismatches", "gapsGe60s"):
-            _check_records(case.get(key), f"{where}.{key}")
+        _check_records(case.get("failures"), f"{where}.failures", ("failureId", "tool", "source"))
+        _check_records(case.get("planStateMismatches"), f"{where}.planStateMismatches", ("field",))
+        _check_records(case.get("gapsGe60s"), f"{where}.gapsGe60s")
     failure_counts = summary.get("failureCounts")
     if not isinstance(failure_counts, dict) or not all(
-        isinstance(key, str) and is_number(count) and count >= 0 for key, count in failure_counts.items()
+        isinstance(key, str) and _nonneg_int(count) for key, count in failure_counts.items()
     ):
-        raise ValueError(f"{what}: failureCounts must map codes to nonnegative numbers")
+        raise ValueError(f"{what}: failureCounts must map codes to nonnegative integers")
     completeness = summary.get("schemaCompleteness")
-    if completeness is not None and not isinstance(completeness, dict):
+    if not isinstance(completeness, dict):
         raise ValueError(f"{what}: schemaCompleteness must be an object")
-    if "runFailures" in summary:
-        _check_records(summary["runFailures"], f"{what}: runFailures")
+    if not _nonneg_int(completeness.get("completeEvents")):
+        raise ValueError(f"{what}: schemaCompleteness.completeEvents must be a nonnegative integer")
+    for key in ("completeness", "zeroDurationRate"):
+        value = completeness.get(key)
+        if value is not None and (not is_number(value) or not 0 <= value <= 1):
+            raise ValueError(f"{what}: schemaCompleteness.{key} must be a ratio or null")
+    if "runFailures" not in summary:
+        raise ValueError(f"{what}: runFailures is missing")
+    _check_records(summary["runFailures"], f"{what}: runFailures", ("failureId", "tool", "source"))
+    counted: Counter[str] = Counter()
+    for case in cases.values():
+        for failure in case["failures"]:
+            counted[failure["failureId"]] += 1
+    for failure in summary["runFailures"]:
+        counted[failure["failureId"]] += 1
+    if dict(counted) != failure_counts:
+        raise ValueError(f"{what}: failureCounts does not match the failure records")
 
 
 def render(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:

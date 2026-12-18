@@ -19,9 +19,13 @@ PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?!\d)")
 # A cookie must look like one (``name=value``): a sentence such as
 # "I ate a Cookie: two of them" is not a credential.
 TOKEN = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{16,}|(?<![\w-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?<![\w-])(?:set-)?cookie\s*:\s*[^\s=]+=[^\n]+)",
+    r"(?:sk-[A-Za-z0-9_-]{16,}"
+    r"|(?<![\w-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"""|(?<![\w-])["']?(?:set-)?cookie["']?\s*:\s*["']?[^\s"=]+=[^\n"']+)""",
     re.IGNORECASE,
 )
+# A parsed header object carries the same secret under one of these key names.
+SECRET_FIELD_KEYS = frozenset({"cookie", "set-cookie"})
 
 _PEM_BEGIN = r"-----BEGIN (?:[A-Z ]*PRIVATE KEY(?: BLOCK)?)-----"
 _PEM_END = r"-----END (?:[A-Z ]*PRIVATE KEY(?: BLOCK)?)-----"
@@ -31,12 +35,16 @@ PRIVATE_KEY_BLOCK = re.compile(rf"{_PEM_BEGIN}.*?(?:{_PEM_END}|\Z)", re.DOTALL)
 # rest of its line, so a key serialized into one line (JSON escapes its
 # newlines) is masked whole.
 PRIVATE_KEY_LINE = re.compile(rf"{_PEM_BEGIN}.*")
+# Where a multi-line key block ends, for scanners that go line by line.
+PRIVATE_KEY_END = re.compile(_PEM_END)
 
 _HOME_DIRS = "Users|home"
 _MACHINE_DIRS = f"{_HOME_DIRS}|root|tmp|var|etc|opt|srv|mnt|media|private"
-# A machine path has to start a path of its own: not after a scheme, a slash,
-# a dot or a word character, so that URLs and relative paths are left alone.
-_NOT_A_PATH_START = r"(?<![\w:/\\.\-])"
+# A machine path has to start a path of its own: not after an ASCII word
+# character, a slash, a dot or a dash, so that URLs and relative paths are
+# left alone. A colon or a non-ASCII character before the slash is allowed
+# (a PATH list, a label, Chinese text right before the path).
+_NOT_A_PATH_START = r"(?<![A-Za-z0-9_/\\.\-])"
 # A path component runs up to the next separator, quote or newline; it may
 # hold spaces (a user directory whose name has one). A path with such a
 # component is taken to its end of line or closing quote.
@@ -45,13 +53,16 @@ _PATH_TAIL = rf"(?:{_SEG}+/[^\n\"']*|[^\s\"']+)"
 # A Windows path may arrive JSON-escaped, where each backslash is doubled.
 # ``C:\`` alone is not a path: a component must start with a non-space.
 _WINDOWS_PATH = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_SEG}+[\\/]+)*[^\s/\\\n\"']{_SEG}*"
-# A UNC path needs a server and a share; ``\\d+`` or ``\\section`` is text.
-_UNC_PATH = r"\\\\[^\\/\s\"'\n]+\\[^\s\"'\n]+(?:\\[^\s\"'\n]+)*"
+# A UNC path needs a server and a share; a double backslash followed by text
+# is not one. The share and what follows may hold spaces.
+_UNC_PATH = r"\\\\[^\\/\s\"'\n]+\\[^\n\"']*"
 _HOME_ROOTED = rf"(?<!\\)\\(?:{_HOME_DIRS})\\[^\n\"']*"
 _FILE_PREFIX = r"file://(?:localhost)?/"
-_HOME_POSIX = rf"{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/{_PATH_TAIL}"
-_HOME_WINDOWS = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+[^\n\"']*"
-_FILE_HOME = rf"{_FILE_PREFIX}(?:{_HOME_DIRS})/{_PATH_TAIL}"
+# A home path runs to the end of its line or closing quote: the user name
+# itself can hold spaces.
+_HOME_POSIX = rf"{_NOT_A_PATH_START}/(?:{_HOME_DIRS})/[^\n\"']+"
+_HOME_WINDOWS = rf"(?<![A-Za-z])[A-Za-z]:[\\/]+(?:{_HOME_DIRS})[\\/]+[^\n\"']+"
+_FILE_HOME = rf"{_FILE_PREFIX}(?:{_HOME_DIRS})/[^\n\"']+"
 _MACHINE_POSIX = rf"{_NOT_A_PATH_START}/(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
 _FILE_MACHINE = rf"{_FILE_PREFIX}(?:{_MACHINE_DIRS})/{_PATH_TAIL}"
 # Trace rule: any drive path, UNC path or machine-specific directory. A trace
@@ -185,6 +196,8 @@ def privacy_problems(event: dict[str, Any]) -> list[tuple[str, str]]:
                 location = prefix + (name if len(name) <= 60 else name[:60] + "…")
                 if key in IDENTITY_KEYS:
                     note("identity", location)
+                if str(key).lower() in SECRET_FIELD_KEYS and isinstance(item, str) and "=" in item:
+                    note("token", location)
                 scan(str(key), location)
                 walk(item, location)
         elif isinstance(value, list):

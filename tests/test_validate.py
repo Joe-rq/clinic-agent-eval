@@ -185,6 +185,32 @@ class ValidateCaseStructureTests(unittest.TestCase):
         self.assertTrue(any("timeBudgetExhausted must be a boolean" in error for error in errors), errors)
         self.assertTrue(any("remainingSeconds must be a nonnegative number" in error for error in errors), errors)
 
+    def test_a_replacement_write_needs_a_proper_input(self) -> None:
+        bad = envelope("instructions_saved", action="i-1", input={"instructions": None}, output={"instructions": ""})
+        errors, _ = validate(
+            [envelope("question_asked", action="q-1", input={"question": "?"}), bad, *valid_case(snapshot=chart())[1:]]
+        )
+        self.assertTrue(any("input.instructions must be a string" in error for error in errors), errors)
+        missing = envelope("instructions_saved", action="i-1", input={}, output={})
+        errors, _ = validate([missing])
+        self.assertTrue(any("needs input.instructions" in error for error in errors), errors)
+        wrong = envelope("diagnosis_saved", action="d-1", input={"items": "x"}, output={"diagnosis": []})
+        errors, _ = validate([wrong])
+        self.assertTrue(any("input.items must be a list" in error for error in errors), errors)
+
+    def test_a_skipped_event_cannot_carry_malformed_accepted(self) -> None:
+        for accepted in ({"index": 0}, "x", False):
+            with self.subTest(accepted=accepted):
+                event = envelope(
+                    "tests_ordered",
+                    action="o-1",
+                    status="skipped",
+                    input={"names": ["x"]},
+                    output={"accepted": accepted},
+                )
+                errors, _ = validate([event])
+                self.assertTrue(any("accepted must be a list" in error for error in errors), errors)
+
     def test_an_unknown_tool_after_submission_is_an_error(self) -> None:
         errors, _ = validate([*valid_case(), envelope("custom_write", action="a-4")])
         self.assertTrue(any("case events after case_submitted (custom_write)" in error for error in errors), errors)
@@ -446,6 +472,23 @@ class ValidatePrivacyTests(unittest.TestCase):
         snapshot = chart(tests=[{"name": "t", "status": "x" * 5000, "result": None}])
         errors, _ = validate([envelope("chart_snapshot", output=snapshot)])
         self.assertTrue(all(len(error) < 160 for error in errors), [len(error) for error in errors])
+
+    def test_validate_messages_never_echo_containers_or_tokens(self) -> None:
+        order = envelope(
+            "tests_ordered",
+            action="o-1",
+            status=TOKEN_LIKE,
+            input={"names": ["x"]},
+            output={"accepted": [{"index": 0}]},
+        )
+        errors, warnings = validate([order])
+        joined = " ".join(errors + warnings)
+        self.assertNotIn(TOKEN_LIKE, joined)
+        snapshot = chart(tests=[{"name": "t", "status": {"patientName": "DEMO"}, "result": None}])
+        errors, _ = validate([envelope("chart_snapshot", output=snapshot)])
+        self.assertFalse(any("DEMO" in error for error in errors), errors)
+        errors, warnings = validate([envelope("chart_read") | {"tool": {"realName": "DEMO"}}])
+        self.assertFalse(any("DEMO" in text for text in errors + warnings))
 
     def test_unpaired_surrogate(self) -> None:
         self.assert_detected(

@@ -117,6 +117,28 @@ class BuiltinRuleTests(unittest.TestCase):
         self.assertNotIn("Jane", dumped)
         self.assertNotIn("secret", dumped)
 
+    def test_a_json_cookie_field_is_found(self) -> None:
+        hits = scan_text(json.dumps({"headers": {"Cookie": "session=" + "abc"}}))
+        self.assertTrue(any(hit["rule"] == "token" for hit in hits), hits)
+
+    def test_a_key_body_line_never_shows_in_an_excerpt(self) -> None:
+        begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        end = "-----END " + "RSA PRIVATE KEY-----"
+        text = "\n".join([begin, "AAAA" * 3 + PHONE_LIKE + "BBBB" * 3, end])
+        hits = scan_text(text)
+        rules = [hit["rule"] for hit in hits]
+        self.assertIn("private_key", rules)
+        self.assertIn("phone", rules)
+        for hit in hits:
+            if hit["rule"] == "phone":
+                self.assertEqual(hit["excerpt"], "[private_key]")
+        self.assertNotIn("AAAA", json.dumps(hits))
+
+    def test_a_rule_that_matches_the_empty_string_is_an_error(self) -> None:
+        rule = Rule("rule-1", re.compile("(?=secret-word)"))
+        with self.assertRaisesRegex(ValueError, "matches the empty string"):
+            scan_text("secret-word", [rule])
+
     def test_clean_text_has_no_hits(self) -> None:
         self.assertEqual(scan_text("plain text\nwith 12345 numbers\nand /etc/hosts\n"), [])
 
@@ -278,6 +300,25 @@ class TreeTests(unittest.TestCase):
     def test_a_rule_named_like_its_placeholder_does_not_loop(self) -> None:
         hits = scan_text("a rule here", [Rule("rule-1", re.compile("rule"))])
         self.assertEqual([(hit["rule"], hit["excerpt"]) for hit in hits], [("rule-1", "a [rule-1] here")])
+
+    def test_a_symlink_target_that_cannot_be_decoded_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            os.symlink(b"demo-\xff", os.fsencode(root / "alias"))
+            result = scan_tree(root, rules_in(Path(tmp)))
+        self.assertEqual(result["notScanned"], [{"path": "alias", "reason": "undecodable"}])
+
+    def test_a_json_file_is_also_scanned_after_decoding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tree"
+            root.mkdir()
+            payload = json.dumps({"log": "GET / HTTP/1.1\r\nCookie: " + "sid=" + "synthvalue\r\n"})
+            (root / "log.json").write_text(payload, encoding="utf-8")
+            result = scan_tree(root, rules_in(Path(tmp)))
+        self.assertTrue(
+            any(hit["rule"] == "token" and hit["path"] == "log.json" for hit in result["hits"]), result["hits"]
+        )
 
     def test_a_nested_repository_is_reported_not_walked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -465,6 +506,47 @@ class HistoryTests(unittest.TestCase):
             git(root, "commit", "-q", "-m", "rename")
             history = scan_history(root, rules)
         self.assertTrue(any(hit["line"] is None and hit["rule"] == "rule-1" for hit in history["hits"]))
+
+    def test_an_anchored_rule_does_not_reappear_in_a_diff_header_excerpt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), "re:^secret-directory/\n")
+            root = Path(tmp) / "repo"
+            init_repo(root)
+            (root / "secret-directory").mkdir()
+            (root / "secret-directory" / "notes.txt").write_text("x\n", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-q", "-m", "add dir")
+            history = scan_history(root, rules)
+        dumped = json.dumps(history["hits"])
+        self.assertNotIn("secret-directory", dumped)
+        self.assertTrue(
+            any(hit["path"] == "[rule-1]notes.txt" and hit["rule"] == "rule-1" for hit in history["hits"]),
+            history["hits"],
+        )
+
+    def test_an_empty_file_is_scanned_by_its_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), "re:^secret\\.txt$\n")
+            root = Path(tmp) / "repo"
+            init_repo(root)
+            (root / "secret.txt").write_text("", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-q", "-m", "add empty")
+            history = scan_history(root, rules)
+        self.assertTrue(any(hit["rule"] == "rule-1" for hit in history["hits"]))
+
+    def test_a_bom_after_a_diff_prefix_does_not_hide_the_first_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = rules_in(Path(tmp), "re:^secret-word$\n")
+            root = Path(tmp) / "repo"
+            init_repo(root)
+            (root / "bom.txt").write_bytes(b"\xef\xbb\xbf" + (SECRET + "\n").encode())
+            git(root, "add", ".")
+            git(root, "commit", "-q", "-m", "bom")
+            history = scan_history(root, rules)
+        self.assertTrue(
+            any(hit["path"] == "bom.txt" and hit["rule"] == "rule-1" for hit in history["hits"]), history["hits"]
+        )
 
     def test_git_config_cannot_hide_the_root_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

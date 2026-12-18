@@ -101,8 +101,16 @@ WRITE_TOOLS = {
 
 
 def event_type(event: dict[str, Any]) -> str:
-    """Return the event type: an explicit ``type`` wins, otherwise ``tool``."""
-    return str(event.get("type") or event.get("tool") or "unknown")
+    """Return the event type: an explicit ``type`` wins, otherwise ``tool``.
+
+    A value that is not a non-empty string (an invalid event) is named
+    ``unknown``; error messages must never repeat the raw content.
+    """
+    for key in ("type", "tool"):
+        value = event.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return "unknown"
 
 
 def case_id(event: dict[str, Any]) -> str | None:
@@ -197,12 +205,19 @@ def budget_problems(output: Any) -> list[str]:
     return problems
 
 
+def _enum_text(value: Any) -> str:
+    """An enum value for a problem message: a short string by repr, anything else by type only."""
+    if isinstance(value, str):
+        return repr(value if len(value) <= 60 else value[:60] + "…")
+    return f"<{type(value).__name__}>"
+
+
 def _invalid_enums(chart: dict[str, Any], field: str, key: str, allowed: tuple[str, ...]) -> list[str]:
     items = chart.get(field)
     if not isinstance(items, list):
         return []
     return [
-        f"{field}[{position}] has invalid {key} {item.get(key)!r}"
+        f"{field}[{position}] has invalid {key} {_enum_text(item.get(key))}"
         for position, item in enumerate(items)
         if isinstance(item, dict) and key in item and item.get(key) not in allowed
     ]

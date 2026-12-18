@@ -131,6 +131,21 @@ class RedactTests(unittest.TestCase):
                 self.assertEqual(cleaned["output"]["x"], "[PATH]")
                 self.assertEqual(validate([cleaned])[0], [])
 
+    def test_structured_cookie_fields_are_masked(self) -> None:
+        event = envelope("chart_read", output={"headers": {"Cookie": "session=" + "abc"}, "set-cookie": "sid=" + "xyz"})
+        self.assertTrue(validate([event])[0])
+        cleaned = clean_event(event)
+        self.assertEqual(cleaned["output"]["headers"], {"Cookie": "[TOKEN]"})
+        self.assertEqual(cleaned["output"]["set-cookie"], "[TOKEN]")
+        self.assertEqual(validate([cleaned])[0], [])
+
+    def test_a_masked_id_never_merges_with_a_literal_one(self) -> None:
+        first = envelope("chart_read", case_id="id:" + EMAIL_LIKE, action="a-1")
+        second = envelope("chart_read", case_id="id:[EMAIL]", action="a-2")
+        cleaned = clean_events([first, second])
+        self.assertEqual(len({event["caseId"] for event in cleaned}), 2)
+        self.assertEqual(validate(cleaned)[0], [])
+
     def test_question_and_reply_survive(self) -> None:
         event = envelope("question_asked", input={"question": "哪里不舒服？"}, output={"reply": "咳嗽"})
         self.assertEqual(clean_event(event), event)

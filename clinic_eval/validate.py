@@ -21,6 +21,7 @@ from .schema import (
     ANYWHERE_TOOLS,
     CASE_TOOLS,
     KNOWN_TOOLS,
+    LIST_ITEM_KEYS,
     REQUIRED_EVENT_KEYS,
     RUN_TOOLS,
     VALID_STATUS,
@@ -190,8 +191,18 @@ def validate(events: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
             if status in ("success", "partial"):
                 for problem in _accepted_problems(event, spec):
                     errors.append(f"{prefix}: {_shown(problem)}")
+            elif "accepted" in output and not isinstance(accepted, list):
+                errors.append(f"{prefix}: accepted must be a list")
             elif isinstance(accepted, list) and accepted:
-                errors.append(f"{prefix}: accepted rows on a {status} event")
+                errors.append(f"{prefix}: accepted rows on a {_shown(status)} event")
+        if spec is not None and spec.mode == "replace" and status == "success":
+            source = event.get("input") if isinstance(event.get("input"), dict) else {}
+            if spec.input_key not in source:
+                errors.append(f"{prefix}: {_shown(tool)} needs input.{spec.input_key}")
+            elif spec.target in LIST_ITEM_KEYS and not isinstance(source[spec.input_key], list):
+                errors.append(f"{prefix}: input.{spec.input_key} must be a list")
+            elif spec.target not in LIST_ITEM_KEYS and not isinstance(source[spec.input_key], str):
+                errors.append(f"{prefix}: input.{spec.input_key} must be a string")
 
     if len(run_ids) > 1:
         errors.append("mixed runId values in one trace")

@@ -26,7 +26,7 @@
 | 字段 | 说明 |
 |---|---|
 | `ts` | RFC 3339 时间戳，如 `2026-01-01T00:00:00.123Z` 或带 `+08:00` 偏移；必须带时区；小数最多 6 位（微秒）；同一文件内单调不减 |
-| `runId` | 一次运行一个；一个文件里只能出现一个 |
+| `runId` | `null` 或非空字符串；一个文件里出现的非空 `runId` 只能有一个（`null` 不参与比较） |
 | `caseId` | 病例标识，非空字符串；运行级事件为 `null` |
 | `actionId` | 非空字符串，全文件唯一 |
 | `tool` | 工具名，非空字符串，同时就是事件类型 |
@@ -35,7 +35,7 @@
 | `status` | `success` / `failed` / `partial` / `skipped` |
 | `errorCode` | 失败时的机器可读错误码；为 `null` 或非空字符串 |
 | `failureId`（可选） | harness 给事件显式贴的工程失效码，如 `"E02"`；为 `null` 或非空字符串；优先级最高，见[失效分类](failure-taxonomy.md) |
-| `type`（可选） | 显式事件类型，非空字符串；不写时以 `tool` 为准 |
+| `type`（可选） | 显式事件类型，非空字符串或 `null`；不写或 `null` 时以 `tool` 为准 |
 
 ## 工具词表
 
@@ -121,7 +121,7 @@
 
 `analyze` 把一条 trace 压成逐病例的摘要：
 
-- 每个病例的事件数、起止与跨度、问诊列表（`questions[].question`）、是否提交、预算是否耗尽、快照终态 `finalState`，以及从快照数出的检查、诊断、处方、治疗、嘱托；
+- 每个病例的事件数、起止与跨度、问诊列表（`questions[].question`）、`questionCount`（有效问诊数：成功且问题非空，与 E12 同一口径）与 `questionAttemptCount`（全部问诊尝试）、是否提交、预算是否耗尽、快照终态 `finalState`，以及从快照数出的检查、诊断、处方、治疗、嘱托；
 - `remainingSecondsAtSubmit`：成功提交事件 `output.remainingSeconds` 的值；未提交为 `null`；
 - `gapsGe60s`：相邻事件间隔不少于 60 秒的记录，只按能解析的 `ts` 计算；
 - `failures`：工程轴失效。`source` 标明依据是 `tagged`（显式标签）、`error_code`（错误码）、`content`（错误文本里的关键词）还是 `audit`（病例级审计）；

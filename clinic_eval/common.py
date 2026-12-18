@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from collections.abc import Iterable
@@ -115,8 +116,12 @@ def write_text(path: Path | str, text: str) -> Path:
     if target.is_symlink():
         target = target.resolve()
     data = text.encode("utf-8", errors="backslashreplace")
-    if target.exists() and target.stat().st_nlink > 1:
-        raise ValueError(f"refusing to replace {target.name}: the file has more than one hard link")
+    if target.exists():
+        mode = target.stat().st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"refusing to replace {target.name}: not a regular file")
+        if target.stat().st_nlink > 1:
+            raise ValueError(f"refusing to replace {target.name}: the file has more than one hard link")
     target.parent.mkdir(parents=True, exist_ok=True)
     handle = tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False)
     temporary = Path(handle.name)
@@ -212,7 +217,7 @@ def _reject_constant(name: str) -> Any:
 def _finite_float(text: str) -> float:
     value = float(text)
     if not math.isfinite(value):
-        raise ValueError(f"{text} is out of range for a float")
+        raise ValueError("number is out of range for a float")
     # A float keeps about 15-17 significant digits. A literal that does not
     # survive the round trip would be silently changed by any rewrite. An
     # exponent too large for Decimal to read at all (``1e-99999999999999999999``)
@@ -220,9 +225,9 @@ def _finite_float(text: str) -> float:
     try:
         exact = Decimal(text)
     except InvalidOperation as error:
-        raise ValueError(f"{text} cannot be represented exactly as a float") from error
+        raise ValueError("number cannot be represented exactly as a float") from error
     if exact != Decimal(repr(value)):
-        raise ValueError(f"{text} cannot be represented exactly as a float")
+        raise ValueError("number cannot be represented exactly as a float")
     return value
 
 

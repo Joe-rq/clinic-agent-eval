@@ -111,6 +111,15 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual((case["questionCount"], case["eventCount"]), (2, 4))
         self.assertEqual([question["question"] for question in case["questions"]], ["多久了？", "有过敏吗？"])
 
+    def test_question_count_counts_effective_questions(self) -> None:
+        events = [
+            envelope("question_asked", action="q-1", input={"question": "多久了？"}),
+            envelope("question_asked", action="q-2", status="skipped", input={"question": "有过敏吗？"}),
+            *valid_case(snapshot=complete())[1:],
+        ]
+        case = summarize(events)["cases"]["case-1"]
+        self.assertEqual((case["questionCount"], case["questionAttemptCount"]), (1, 2))
+
     def test_long_text_is_clipped_in_the_summary(self) -> None:
         events = [
             envelope("question_asked", action="q-1", input={"question": "长" * 5000}),
@@ -208,6 +217,20 @@ class AuditTests(unittest.TestCase):
         submitted = {**submitted, "output": {"timeBudgetExhausted": False, "remainingSeconds": 7}}
         self.assertEqual(summarize([question, snapshot, submitted])["cases"]["case-1"]["remainingSecondsAtSubmit"], 7)
         self.assertIsNone(summarize([question, snapshot])["cases"]["case-1"]["remainingSecondsAtSubmit"])
+
+    def test_the_first_successful_submission_fixes_the_evidence(self) -> None:
+        events = [
+            envelope(
+                "case_submitted", action="p-1", ts=ts(1), output={"timeBudgetExhausted": True, "remainingSeconds": 0}
+            ),
+            envelope(
+                "case_submitted", action="p-2", ts=ts(2), output={"timeBudgetExhausted": False, "remainingSeconds": 1}
+            ),
+        ]
+        summary = summarize(events)
+        failures = summary["cases"]["case-1"]["failures"]
+        self.assertEqual([(f["failureId"], f["ts"]) for f in failures], [("E09", ts(1)), ("E14", ts(1))])
+        self.assertEqual(summary["cases"]["case-1"]["remainingSecondsAtSubmit"], 0)
 
     def test_audit_timestamps_point_at_their_evidence(self) -> None:
         events = [
@@ -470,6 +493,10 @@ class PlanStateMismatchTests(unittest.TestCase):
         case = summarize(events)["cases"]["case-1"]
         self.assertEqual(len(case["diagnosis"][0]), 201)
         self.assertEqual(len(case["finalState"]["diagnosis"][0]["name"]), 1000)
+
+    def test_a_malformed_successful_replacement_is_a_mismatch(self) -> None:
+        bad = envelope("instructions_saved", action="i-1", input={"instructions": None}, output={"instructions": ""})
+        self.assertEqual(summarize(case_with(complete(instructions="B"), bad))["failureCounts"], {"E13": 1})
 
     def test_failed_writes_are_ignored(self) -> None:
         event = envelope(

@@ -17,6 +17,7 @@ from . import PROG, __version__
 from .analyze import main as analyze_main
 from .common import emit_json
 from .leakscan import main as leakscan_main
+from .privacy import mask_text
 from .redact import main as redact_main
 from .report import main as report_main
 from .validate import main as validate_main
@@ -45,5 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return COMMANDS[args.command](args.args)
     except (OSError, ValueError, RuntimeError, RecursionError, OverflowError) as error:
-        emit_json({"error": f"{type(error).__name__}: {error}"}, stream=sys.stderr)
+        # The error text can name paths, values or keys: mask it like any output.
+        message = mask_text(f"{type(error).__name__}: {error}")
+        emit_json({"error": message[:500]}, stream=sys.stderr)
         return 2
