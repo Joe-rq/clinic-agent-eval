@@ -2132,7 +2132,7 @@ class R4EvidenceAndJudgeTests(unittest.TestCase):
             with self.assertRaisesRegex(JudgeError, "timed out"):
                 judge._communicate_posix(process, b"payload")
         self.assertTrue(process.killed)
-        self.assertEqual(process.wait_timeouts, [5])
+        self.assertEqual(process.wait_timeouts, [0])
 
     def test_selector_setup_failures_kill_and_close_the_process(self) -> None:
         def attempt(failure: str) -> list[subprocess.Popen[bytes]]:
@@ -2166,6 +2166,10 @@ class R4EvidenceAndJudgeTests(unittest.TestCase):
                 started = attempt(failure)
                 self.assertEqual(len(started), 1)
                 process = started[0]
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.fail("judge process was not terminated")
                 self.assertIsNotNone(process.poll())
                 self.assertTrue(process.stdout.closed if process.stdout else False)
                 self.assertTrue(process.stdin.closed if process.stdin else False)
@@ -2238,6 +2242,34 @@ class R4CacheAndOutputTests(unittest.TestCase):
             self.assertIn("changed while scoring", printed)
             self.assertTrue(output.is_file())
             check_score_result(load_json(output))
+
+
+class R5EvidenceTruncationTests(unittest.TestCase):
+    def test_truncation_keeps_the_first_evaluated_condition(self) -> None:
+        judges = [leaf("llm_judge", "history", prompt="判断") for _ in range(51)]
+        conditions = group(
+            "and",
+            leaf("field_equals", "allergy", value="否认药物过敏史"),
+            group("and", *judges[:50]),
+            group("and", *judges[50:]),
+        )
+        rubric = make_rubric(criterion("c1", conditions=conditions))
+        truncated = score_events(rubric, trace_with(complete(history="两天前开始咳嗽")))
+        entry = truncated["criteria"][0]
+        self.assertIsNone(entry["met"])
+        self.assertTrue(entry["possible"])
+        self.assertTrue(entry.get("evidenceTruncated"))
+        self.assertEqual(len(entry["evidence"]), 50)
+        self.assertEqual(entry["evidence"][0]["kind"], "field_equals")
+        self.assertEqual(entry["evidence"][0]["target"], "allergy")
+        self.assertTrue(any(item.get("errorCode") == "judge_disabled" for item in entry["evidence"]))
+        check_score_result(truncated)
+
+        judge = FakeJudge({"met": False, "quote": ""})
+        decided = score_events(rubric, trace_with(complete(history="两天前开始咳嗽")), judge=judge)
+        check_score_result(decided)
+        kind, _, comparable, _ = compare_documents(truncated, decided)
+        self.assertEqual((kind, comparable), ("score", True))
 
 
 if __name__ == "__main__":

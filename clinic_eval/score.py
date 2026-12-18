@@ -461,6 +461,8 @@ def _required_evidence_indices(
 ) -> set[int]:
     """Evidence positions that decide the criterion and must survive truncation."""
     required = {index for index in deciders if 0 <= index < len(evidence)}
+    if evidence:
+        required.add(0)
     if isinstance(met, bool):
         if evidence:
             required.add(len(evidence) - 1)
@@ -495,6 +497,8 @@ def _select_evidence(
                 if evidence[index].get("met") is None:
                     priority.append(index)
                     break
+        if 0 not in priority:
+            priority.append(0)
         for index in sorted(required):
             if index not in priority:
                 priority.append(index)

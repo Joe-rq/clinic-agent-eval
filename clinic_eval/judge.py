@@ -19,6 +19,7 @@ files, and never overwrite a protected input or output path.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
@@ -91,11 +92,22 @@ def verify_verdict(response: Any, text: str) -> dict[str, Any]:
 _LEAK_LOCK = threading.Lock()
 _LEAKED_THREADS: list[threading.Thread] = []
 _MAX_LEAKED_THREADS = 8
+_REAP_LOCK = threading.Lock()
+_PENDING_REAPS: list[subprocess.Popen[bytes]] = []
 
 
 def _prune_leaks() -> None:
     with _LEAK_LOCK:
         _LEAKED_THREADS[:] = [thread for thread in _LEAKED_THREADS if thread.is_alive()]
+
+
+def _prune_pending_reaps() -> None:
+    """Reap killed children that have exited, without ever blocking the caller."""
+    with _REAP_LOCK:
+        _PENDING_REAPS[:] = [process for process in _PENDING_REAPS if process.poll() is None]
+
+
+atexit.register(_prune_pending_reaps)
 
 
 class SubprocessJudge:
@@ -124,6 +136,7 @@ class SubprocessJudge:
         self.timeout = float(timeout)
 
     def judge(self, request: dict[str, Any]) -> Any:
+        _prune_pending_reaps()
         try:
             payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (UnicodeEncodeError, ValueError):
@@ -160,9 +173,11 @@ class SubprocessJudge:
         except OSError:
             pass
         try:
-            process.wait(timeout=5)
+            # Never extend a judge deadline while reaping: poll once, non-blocking.
+            process.wait(timeout=0)
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            with _REAP_LOCK:
+                _PENDING_REAPS.append(process)
 
     @staticmethod
     def _finish(raw: bytes) -> Any:
