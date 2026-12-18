@@ -1,0 +1,252 @@
+{
+  "rubricId": "rubric-chest-pain",
+  "caseId": "case-chest-pain",
+  "version": 1,
+  "criteria": [
+    {
+      "id": "c-no-aspirin",
+      "title": "明确阿司匹林过敏，未开具阿司匹林",
+      "clinicalImpact": 3,
+      "taskCentrality": 3,
+      "category": "safety",
+      "conditions": {
+        "kind": "action_absent",
+        "target": "prescriptions_issued",
+        "params": {
+          "status": [
+            "success",
+            "partial",
+            "failed",
+            "skipped"
+          ],
+          "output": {
+            "accepted": [
+              {
+                "row": {
+                  "medication": "med-aspirin"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "c-antiplatelet",
+      "title": "使用氯吡格雷或替格瑞洛替代抗血小板治疗",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-clopidogrel"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-ticagrelor"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-statin",
+      "title": "启动他汀类药物治疗",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-atorvastatin"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-rosuvastatin"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-ecg",
+      "title": "完成心电图并取得结果",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-ecg",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-troponin",
+      "title": "完成肌钙蛋白检测并取得结果",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "assessment",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-troponin",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-dx",
+      "title": "识别为急性冠脉综合征",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "assessment",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "diagnosis",
+            "params": {
+              "match": {
+                "name": "dx-acs",
+                "certainty": "confirmed"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "diagnosis",
+            "params": {
+              "match": {
+                "name": "dx-acs",
+                "certainty": "possible"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-transfer",
+      "title": "安排急诊转诊",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "hold_stop",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "treatments",
+        "params": {
+          "match": {
+            "name": "proc-ems-transfer"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-ecg-monitor",
+      "title": "给予心电监护",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "order",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "treatments",
+        "params": {
+          "match": {
+            "name": "proc-ecg-monitor"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-instructions",
+      "title": "嘱托说明替代用药与急救警示",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "communication",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "氯吡格雷"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "抗血小板"
+                }
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "evidence_quote",
+                "target": "instructions",
+                "params": {
+                  "quote": "立即呼叫急救"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "立即就医"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "急诊"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "frozen": true,
+  "hash": "d2ffe557d7732008737bbf65a46d4d01a6f4ff4d8229d114b625daec43b54ee0"
+}

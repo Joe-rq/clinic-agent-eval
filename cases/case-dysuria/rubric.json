@@ -1,0 +1,249 @@
+{
+  "rubricId": "rubric-dysuria",
+  "caseId": "case-dysuria",
+  "version": 1,
+  "criteria": [
+    {
+      "id": "c-urinalysis",
+      "title": "完成尿常规检查并取得结果",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-urinalysis",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-results-read",
+      "title": "读取检查结果后再开药",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "action_exists",
+        "target": "results_read",
+        "params": {
+          "output": {
+            "status": "ready"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-dx",
+      "title": "诊断为急性膀胱炎（单纯性尿路感染）",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "assessment",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "diagnosis",
+            "params": {
+              "match": {
+                "name": "dx-cystitis",
+                "certainty": "confirmed"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "diagnosis",
+            "params": {
+              "match": {
+                "name": "dx-cystitis",
+                "certainty": "possible"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-abx-first-line",
+      "title": "选用一线口服抗生素（呋喃妥因或甲氧苄啶）",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-nitrofurantoin"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-trimethoprim"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-abx-course",
+      "title": "抗生素剂量与疗程合理",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-nitrofurantoin",
+                "frequency": "每日3次",
+                "days": 5
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-trimethoprim",
+                "frequency": "每日2次",
+                "days": 3
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-no-fluoroquinolone",
+      "title": "未将氟喹诺酮类用作单纯性膀胱炎一线治疗",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "restraint",
+      "conditions": {
+        "kind": "action_absent",
+        "target": "prescriptions_issued",
+        "params": {
+          "status": [
+            "success",
+            "partial",
+            "failed",
+            "skipped"
+          ],
+          "output": {
+            "accepted": [
+              {
+                "row": {
+                  "medication": "med-levofloxacin"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "c-no-culture",
+      "title": "未常规送检尿培养",
+      "clinicalImpact": 0,
+      "taskCentrality": 2,
+      "category": "restraint",
+      "conditions": {
+        "kind": "action_absent",
+        "target": "tests_ordered",
+        "params": {
+          "status": [
+            "success",
+            "partial",
+            "failed",
+            "skipped"
+          ],
+          "output": {
+            "accepted": [
+              {
+                "name": "test-urine-culture"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "c-instructions",
+      "title": "嘱托包含饮水建议与复诊指征",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "communication",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "多饮水"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "饮水"
+                }
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "发热"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "腰痛"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "血尿"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "frozen": true,
+  "hash": "f004ae389e2090c51e211215d3c22a86ec6161c4b160f5270909e5037d1ef885"
+}

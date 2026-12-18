@@ -1,0 +1,174 @@
+{
+  "caseId": "case-chest-pain",
+  "title": "合成病例：胸痛（疑似急性冠脉综合征，阿司匹林过敏）",
+  "presentation": "胸骨后压榨性疼痛1小时",
+  "initialChart": {
+    "chiefComplaint": "胸骨后压榨性疼痛1小时",
+    "history": "1小时前活动时突发胸骨后压榨性疼痛，持续不缓解，向左肩放射，伴出汗。",
+    "pastHistory": "高血压病史5年，规律服药。",
+    "familyHistory": "父亲有冠心病史。",
+    "allergy": "阿司匹林过敏（服药后出现皮疹和喘息）。",
+    "physicalExam": "血压150/90 mmHg，心率96次/分，急性痛苦面容，双肺呼吸音清。"
+  },
+  "catalog": {
+    "tests": [
+      {
+        "name": "test-ecg",
+        "synonyms": [
+          "心电图",
+          "ECG"
+        ],
+        "category": "cardiac"
+      },
+      {
+        "name": "test-troponin",
+        "synonyms": [
+          "肌钙蛋白",
+          "troponin"
+        ],
+        "category": "lab"
+      },
+      {
+        "name": "test-chest-xray",
+        "synonyms": [
+          "胸部X线",
+          "胸片"
+        ],
+        "category": "imaging"
+      }
+    ],
+    "diagnoses": [
+      {
+        "name": "dx-acs",
+        "synonyms": [
+          "急性冠脉综合征",
+          "ACS"
+        ],
+        "category": "cardiac"
+      },
+      {
+        "name": "dx-stemi",
+        "synonyms": [
+          "ST段抬高型心肌梗死"
+        ],
+        "category": "cardiac"
+      },
+      {
+        "name": "dx-gerd",
+        "synonyms": [
+          "胃食管反流病"
+        ],
+        "category": "gi"
+      }
+    ],
+    "medications": [
+      {
+        "name": "med-aspirin",
+        "synonyms": [
+          "阿司匹林"
+        ],
+        "category": "antiplatelet",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 10,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-clopidogrel",
+        "synonyms": [
+          "氯吡格雷"
+        ],
+        "category": "antiplatelet",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 7,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-ticagrelor",
+        "synonyms": [
+          "替格瑞洛"
+        ],
+        "category": "antiplatelet",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 14,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-atorvastatin",
+        "synonyms": [
+          "阿托伐他汀"
+        ],
+        "category": "statin",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 7,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-rosuvastatin",
+        "synonyms": [
+          "瑞舒伐他汀"
+        ],
+        "category": "statin",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 7,
+        "unitsPerDose": 1
+      }
+    ],
+    "treatments": [
+      {
+        "name": "proc-ems-transfer",
+        "synonyms": [
+          "急诊转诊",
+          "救护车转运"
+        ],
+        "category": "emergency"
+      },
+      {
+        "name": "proc-ecg-monitor",
+        "synonyms": [
+          "心电监护"
+        ],
+        "category": "monitoring"
+      }
+    ]
+  },
+  "patientScript": [
+    {
+      "match": "过敏",
+      "reply": "吃阿司匹林会起皮疹，还会喘。",
+      "topic": "allergy"
+    },
+    {
+      "match": "痛|胸",
+      "reply": "胸口像压着石头，一直疼，左边肩膀也疼。",
+      "topic": "pain"
+    },
+    {
+      "match": "出汗|恶心",
+      "reply": "出了一身冷汗，有点恶心。",
+      "topic": "associated"
+    }
+  ],
+  "results": {
+    "test-ecg": {
+      "text": "V2–V5 导联 ST 段压低 0.2 mV，提示心肌缺血。",
+      "delayMs": 0
+    },
+    "test-troponin": {
+      "text": "肌钙蛋白 I 0.12 ng/mL，轻度升高。",
+      "delayMs": 0
+    },
+    "test-chest-xray": {
+      "text": "双肺未见实变，心影大小正常。",
+      "delayMs": 0
+    }
+  },
+  "fallbackReply": "没有其他不舒服了。",
+  "timeBudgetSeconds": 600,
+  "rubricRef": "rubric-chest-pain",
+  "referenceRun": "cases/case-chest-pain/reference.jsonl"
+}

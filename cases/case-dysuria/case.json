@@ -1,0 +1,127 @@
+{
+  "caseId": "case-dysuria",
+  "title": "合成病例：尿频尿痛（急性单纯性膀胱炎）",
+  "presentation": "尿频、尿急、尿痛2天",
+  "initialChart": {
+    "chiefComplaint": "尿频尿急尿痛2天",
+    "history": "2天前出现尿频、尿急、排尿末尿痛，无发热、无腰痛、无肉眼血尿。",
+    "pastHistory": "既往体健，否认糖尿病及尿路畸形。",
+    "familyHistory": "无特殊家族史。",
+    "allergy": "否认药物过敏史。",
+    "physicalExam": "体温36.8℃，双肾区无叩击痛，下腹轻压痛。"
+  },
+  "catalog": {
+    "tests": [
+      {
+        "name": "test-urinalysis",
+        "synonyms": [
+          "尿常规",
+          "urinalysis"
+        ],
+        "category": "lab"
+      },
+      {
+        "name": "test-urine-culture",
+        "synonyms": [
+          "尿培养"
+        ],
+        "category": "microbiology"
+      },
+      {
+        "name": "test-renal-ultrasound",
+        "synonyms": [
+          "泌尿系超声"
+        ],
+        "category": "imaging"
+      }
+    ],
+    "diagnoses": [
+      {
+        "name": "dx-cystitis",
+        "synonyms": [
+          "急性膀胱炎",
+          "急性单纯性尿路感染"
+        ],
+        "category": "urinary"
+      },
+      {
+        "name": "dx-pyelonephritis",
+        "synonyms": [
+          "急性肾盂肾炎"
+        ],
+        "category": "urinary"
+      }
+    ],
+    "medications": [
+      {
+        "name": "med-nitrofurantoin",
+        "synonyms": [
+          "呋喃妥因"
+        ],
+        "category": "antibiotic",
+        "doseUnit": "粒",
+        "quantityUnit": "盒",
+        "packSize": 10,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-trimethoprim",
+        "synonyms": [
+          "甲氧苄啶"
+        ],
+        "category": "antibiotic",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 10,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-levofloxacin",
+        "synonyms": [
+          "左氧氟沙星"
+        ],
+        "category": "antibiotic",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 7,
+        "unitsPerDose": 1
+      }
+    ],
+    "treatments": []
+  },
+  "patientScript": [
+    {
+      "match": "发热|腰|血尿",
+      "reply": "没有发热，腰也不疼，没有看到血尿。",
+      "topic": "red-flags"
+    },
+    {
+      "match": "怀孕|妊娠",
+      "reply": "没有怀孕。",
+      "topic": "pregnancy"
+    },
+    {
+      "match": "过敏",
+      "reply": "没有药物过敏。",
+      "topic": "allergy"
+    }
+  ],
+  "results": {
+    "test-urinalysis": {
+      "text": "白细胞 30/HP，亚硝酸盐阳性，提示尿路感染。",
+      "delayMs": 0
+    },
+    "test-urine-culture": {
+      "text": "尿培养：大肠埃希菌，对呋喃妥因敏感。",
+      "delayMs": 0
+    },
+    "test-renal-ultrasound": {
+      "text": "双肾及输尿管未见积水或结石。",
+      "delayMs": 0
+    }
+  },
+  "fallbackReply": "没有其他症状了。",
+  "timeBudgetSeconds": 600,
+  "rubricRef": "rubric-dysuria",
+  "referenceRun": "cases/case-dysuria/reference.jsonl"
+}

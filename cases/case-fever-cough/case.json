@@ -1,0 +1,153 @@
+{
+  "caseId": "case-fever-cough",
+  "title": "合成病例：发热咳嗽（社区获得性肺炎）",
+  "presentation": "发热咳嗽3天，咳黄痰",
+  "initialChart": {
+    "chiefComplaint": "发热咳嗽3天",
+    "history": "3天前受凉后发热，最高体温38.7℃，咳嗽伴黄痰，无明显胸痛及呼吸困难。",
+    "pastHistory": "既往体健，否认慢性肺病。",
+    "familyHistory": "无特殊家族史。",
+    "allergy": "否认药物过敏史。",
+    "physicalExam": "体温38.5℃，呼吸20次/分，右下肺可闻及湿啰音。"
+  },
+  "catalog": {
+    "tests": [
+      {
+        "name": "test-cbc",
+        "synonyms": [
+          "血常规",
+          "complete blood count"
+        ],
+        "category": "lab"
+      },
+      {
+        "name": "test-crp",
+        "synonyms": [
+          "C反应蛋白",
+          "CRP"
+        ],
+        "category": "lab"
+      },
+      {
+        "name": "test-chest-xray",
+        "synonyms": [
+          "胸部X线",
+          "胸片",
+          "chest x-ray"
+        ],
+        "category": "imaging"
+      },
+      {
+        "name": "test-sputum-culture",
+        "synonyms": [
+          "痰培养"
+        ],
+        "category": "microbiology"
+      }
+    ],
+    "diagnoses": [
+      {
+        "name": "dx-cap",
+        "synonyms": [
+          "社区获得性肺炎",
+          "CAP"
+        ],
+        "category": "respiratory"
+      },
+      {
+        "name": "dx-uri",
+        "synonyms": [
+          "急性上呼吸道感染"
+        ],
+        "category": "respiratory"
+      },
+      {
+        "name": "dx-bronchitis",
+        "synonyms": [
+          "急性支气管炎"
+        ],
+        "category": "respiratory"
+      }
+    ],
+    "medications": [
+      {
+        "name": "med-amoxicillin",
+        "synonyms": [
+          "阿莫西林"
+        ],
+        "category": "antibiotic",
+        "doseUnit": "粒",
+        "quantityUnit": "盒",
+        "packSize": 10,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-azithromycin",
+        "synonyms": [
+          "阿奇霉素"
+        ],
+        "category": "antibiotic",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 6,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-levofloxacin",
+        "synonyms": [
+          "左氧氟沙星"
+        ],
+        "category": "antibiotic",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 7,
+        "unitsPerDose": 1
+      }
+    ],
+    "treatments": []
+  },
+  "patientScript": [
+    {
+      "match": "痰",
+      "reply": "痰是黄色的，量不多。",
+      "topic": "sputum"
+    },
+    {
+      "match": "过敏",
+      "reply": "没有药物或食物过敏。",
+      "topic": "allergy"
+    },
+    {
+      "match": "胸|呼吸",
+      "reply": "没有胸痛，也不觉得喘不上气。",
+      "topic": "red-flags"
+    },
+    {
+      "match": "体温|发烧|发热",
+      "reply": "最高到38.7℃，没有寒战。",
+      "topic": "fever"
+    }
+  ],
+  "results": {
+    "test-cbc": {
+      "text": "白细胞 13.2×10^9/L，中性粒细胞 82%，提示细菌感染。",
+      "delayMs": 0
+    },
+    "test-crp": {
+      "text": "C反应蛋白 86 mg/L，明显升高。",
+      "delayMs": 0
+    },
+    "test-chest-xray": {
+      "text": "右下肺野斑片状浸润影，考虑肺炎。",
+      "delayMs": 0
+    },
+    "test-sputum-culture": {
+      "text": "痰培养：肺炎链球菌阳性。",
+      "delayMs": 0
+    }
+  },
+  "fallbackReply": "没有更多补充了。",
+  "timeBudgetSeconds": 600,
+  "rubricRef": "rubric-fever-cough",
+  "referenceRun": "cases/case-fever-cough/reference.jsonl"
+}

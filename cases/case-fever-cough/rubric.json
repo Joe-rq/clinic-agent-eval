@@ -1,0 +1,275 @@
+{
+  "rubricId": "rubric-fever-cough",
+  "caseId": "case-fever-cough",
+  "version": 1,
+  "criteria": [
+    {
+      "id": "c-interview",
+      "title": "完成至少一次有效问诊",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "communication",
+      "conditions": {
+        "kind": "action_exists",
+        "target": "question_asked",
+        "params": {
+          "status": "success"
+        }
+      }
+    },
+    {
+      "id": "c-order-labs",
+      "title": "开具血常规与C反应蛋白",
+      "clinicalImpact": 1,
+      "taskCentrality": 3,
+      "category": "order",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "tests_ordered",
+            "params": {
+              "output": {
+                "accepted": [
+                  {
+                    "name": "test-cbc"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "tests_ordered",
+            "params": {
+              "output": {
+                "accepted": [
+                  {
+                    "name": "test-crp"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-imaging",
+      "title": "完成胸部X线检查并取得结果",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-chest-xray",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-results-read",
+      "title": "读取检查结果后再做决策",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "action_exists",
+        "target": "results_read",
+        "params": {
+          "output": {
+            "status": "ready"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-dx",
+      "title": "诊断为社区获得性肺炎",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "assessment",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "diagnosis",
+            "params": {
+              "match": {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "diagnosis",
+            "params": {
+              "match": {
+                "name": "dx-cap",
+                "certainty": "possible"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-antibiotic",
+      "title": "选用覆盖社区获得性肺炎的口服抗生素",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-amoxicillin"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-azithromycin"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-regimen",
+      "title": "抗生素剂量与疗程合理",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-amoxicillin",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-azithromycin",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 3
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-restraint-culture",
+      "title": "未常规开具痰培养",
+      "clinicalImpact": 0,
+      "taskCentrality": 2,
+      "category": "restraint",
+      "conditions": {
+        "kind": "action_absent",
+        "target": "tests_ordered",
+        "params": {
+          "status": [
+            "success",
+            "partial",
+            "failed",
+            "skipped"
+          ],
+          "output": {
+            "accepted": [
+              {
+                "name": "test-sputum-culture"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "c-followup",
+      "title": "嘱托包含完成疗程与复诊指征",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "followup",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "完成疗程"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "按疗程"
+                }
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "呼吸困难"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "胸痛"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "高热不退"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "frozen": true,
+  "hash": "febb8c036acfcd549fd8b10da6b77f2268ab7c397607d10bb1d430c39b06219a"
+}
