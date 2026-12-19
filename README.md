@@ -100,6 +100,7 @@ uv run python -m unittest discover -s tests -v                  # 单测
 
 ## 文档
 
+- [Agent 上手：CLAUDE.md](CLAUDE.md)（项目技能：[`.claude/skills/clinic-eval/SKILL.md`](.claude/skills/clinic-eval/SKILL.md)）
 - [评测方法：终态、双轴、配对与闸门](docs/method.md)
 - [Trace Schema v1](docs/trace-schema.md)
 - [Mock Clinic（合成病例会话引擎）](docs/mock-clinic.md)
