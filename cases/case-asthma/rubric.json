@@ -1,0 +1,319 @@
+{
+  "rubricId": "rubric-asthma",
+  "caseId": "case-asthma",
+  "version": 1,
+  "criteria": [
+    {
+      "id": "c-trigger-check",
+      "title": "读病历并询问发作诱因",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "assessment",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "chart_read",
+            "params": {
+              "status": "success"
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "trigger"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-spo2",
+      "title": "评估血氧饱和度",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "assessment",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-oxygen-saturation",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-pef",
+      "title": "评估峰流速",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "assessment",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-peak-flow",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-dx",
+      "title": "识别为支气管哮喘急性发作",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "assessment",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "diagnosis",
+        "params": {
+          "match": {
+            "name": "dx-asthma-exacerbation"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-bronchodilator",
+      "title": "给予短效支气管扩张剂（沙丁胺醇），剂量与疗程合理",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "prescriptions",
+        "params": {
+          "match": {
+            "medication": "med-salbutamol",
+            "route": "吸入",
+            "dose": 2,
+            "frequency": "每日4次",
+            "days": 5
+          }
+        }
+      }
+    },
+    {
+      "id": "c-steroid",
+      "title": "给予全身糖皮质激素（泼尼松），剂量与疗程合理",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "prescriptions",
+        "params": {
+          "match": {
+            "medication": "med-prednisone",
+            "route": "口服",
+            "dose": 6,
+            "frequency": "每日1次",
+            "days": 5
+          }
+        }
+      }
+    },
+    {
+      "id": "c-nebulizer",
+      "title": "实施雾化吸入治疗",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "order",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "treatments",
+        "params": {
+          "match": {
+            "name": "proc-nebulizer-salbutamol"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-oxygen",
+      "title": "给予氧疗",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "order",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "treatments",
+        "params": {
+          "match": {
+            "name": "proc-oxygen"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-no-antibiotic",
+      "title": "无细菌感染证据时未尝试或开具抗生素",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "restraint",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "med-azithromycin"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "阿奇霉素"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "row": {
+                      "medication": "med-azithromycin"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-instructions",
+      "title": "嘱托包含沙丁胺醇与急诊/就医警示",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "communication",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "沙丁胺醇"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "支气管扩张剂"
+                }
+              }
+            ]
+          },
+          {
+            "op": "and",
+            "conditions": [
+              {
+                "op": "or",
+                "conditions": [
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "喘息加重"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "说话不能成句"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "口唇发紫"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "呼吸困难"
+                    }
+                  }
+                ]
+              },
+              {
+                "op": "or",
+                "conditions": [
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "急诊"
+                    }
+                  },
+                  {
+                    "kind": "field_contains",
+                    "target": "instructions",
+                    "params": {
+                      "text": "就医"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "frozen": true,
+  "hash": "4a54876ca514efa3f3203ce905557532ff3b5c93c3b0bdbbdda8a5f09f6b97da"
+}

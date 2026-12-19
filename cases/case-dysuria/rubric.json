@@ -1,0 +1,349 @@
+{
+  "rubricId": "rubric-dysuria",
+  "caseId": "case-dysuria",
+  "version": 1,
+  "criteria": [
+    {
+      "id": "c-urinalysis",
+      "title": "完成尿常规检查并取得结果",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-urinalysis",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-results-read",
+      "title": "取回尿常规结果",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "action_exists",
+        "target": "results_read",
+        "params": {
+          "output": {
+            "status": "ready",
+            "results": [
+              {
+                "name": "test-urinalysis"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "c-pregnancy-check",
+      "title": "读病历并确认妊娠状态",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "safety",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "chart_read",
+            "params": {
+              "status": "success"
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "pregnancy"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-dx",
+      "title": "诊断为急性膀胱炎（单纯性尿路感染）",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "assessment",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "diagnosis",
+        "params": {
+          "match": {
+            "name": "dx-cystitis"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-abx-first-line",
+      "title": "选用一线口服抗生素（呋喃妥因或甲氧苄啶），剂量与疗程合理",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-nitrofurantoin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日3次",
+                "days": 5
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-trimethoprim",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日2次",
+                "days": 3
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-no-fluoroquinolone",
+      "title": "未尝试或开具氟喹诺酮类作为单纯性膀胱炎一线治疗",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "restraint",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "med-levofloxacin"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "rows": [
+                  {
+                    "medication": "左氧氟沙星"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "prescriptions_issued",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "row": {
+                      "medication": "med-levofloxacin"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-no-culture",
+      "title": "未常规尝试或送检尿培养",
+      "clinicalImpact": 0,
+      "taskCentrality": 2,
+      "category": "restraint",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "names": [
+                  "test-urine-culture"
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "names": [
+                  "尿培养"
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "name": "test-urine-culture"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-instructions",
+      "title": "嘱托包含饮水建议、复诊指征与就医提示",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "communication",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "多喝水"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "饮水"
+                }
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "发热"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "腰痛"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "血尿"
+                }
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "复诊"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "就医"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "急诊"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "frozen": true,
+  "hash": "3881440f1778dd4e87070b0b4f0f02abbe0fcad4546d99809326f4b1b16f9c7b"
+}

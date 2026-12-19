@@ -6,7 +6,8 @@ then a known ``errorCode``, then keywords in the error text of a failed event.
 
 Axis 2, clinical (five families): the care itself fell short. These are not
 guessed from the trace; they are derived from rubric results, where every
-criterion declares the family it belongs to.
+criterion declares a ``category`` (one of ten values) and the five families
+are a reading-time grouping of those categories, not a separate rubric field.
 
 Keeping the axes apart matters: a round can log almost no harness failures and
 still be the worst clinically, and the reverse.

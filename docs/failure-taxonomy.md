@@ -79,17 +79,19 @@ E09、E12、E13、E14 没有内容提示。它们各有自己的错误码，harn
 
 ## 临床轴：五族
 
-记录诊疗本身在哪里失手。**不从 trace 猜**，而是由 rubric 评分给出：每条 rubric 标准都声明自己属于哪一族，没通过的标准把所属的族带出来。
+记录诊疗本身在哪里失手。**不从 trace 猜，也不由 `analyze` 自动打分**：它来自 rubric 评分。每条 rubric 判据声明自己的 `category`（`clinic_eval/rubric.py` 的 `CATEGORIES`，10 个取值之一）以及 `clinicalImpact` / `taskCentrality` 两条 0–3 轴；`score` 输出的 `criteria[]` 保留每条判据的 `category`、`critical`、`met`、`possible` 与证据，顶层给出 `criticalMissed`、`rawScore`、`finalScore`、`passed`。`met: false` 的判据就是临床轴上的失效点；`critical: true` 且未满足的判据另列在 `criticalMissed`。
 
-| 族 | 含义 | 典型表现 |
-|---|---|---|
-| `perception` 感知 | 信息在病历里，agent 没问到或没看到 | 没问过敏史；关键病史项空着 |
-| `judgment` 判断 | 证据权衡错误，或在该等结果时抢先行动 | 结果没回就下结论；选了禁忌的药 |
-| `execution` 执行 | 知道该做，却没有落成实际医嘱 | 计划里有药，处方里没有；治疗项没归档 |
-| `fidelity` 保真 | 写下的内容与系统里的实际状态不符 | 嘱托提到没开的药；频率写错 |
-| `competence` 能力 | 临床工作本身不达标 | 剂量明显不对；该做的评估没做 |
+五族是阅读结果时的**归并口径**（参考公开方法 ClinicianBench 的分类；它只是公开方法出处，不是本仓的来源平台或数据来源），不是 rubric 里的另一个字段，也不是严格的一对一映射：`category` 是 rubric 作者给判据标的主题，同一 `category` 可以出现在不同临床环节（例如 `communication` 既用于问诊也用于嘱托）。`category` 有 10 个值，按下面的粗略对应关系可以归到五族；需要精确归因时以 `score` 输出的 `criteria[].category` 与 `met` 为准，五族表只作阅读辅助：
 
-临床轴的输出是「哪一族出了问题、是不是 critical」，工程轴的输出是「哪个工具环节出了问题」。rubric 评分器在后续 PR 到位，届时报告里会有这一轴的结果。
+| 族 | 含义 | 对应 `category` | 典型表现 |
+|---|---|---|---|
+| `perception` 感知 | 信息在病历里，agent 没问到或没看到 | `retrieval` | 开了检查不取结果；不读病历 |
+| `judgment` 判断 | 证据权衡错误，或在该等结果时抢先行动 | `assessment`、`safety`、`restraint`、`hold_stop` | 结果没回就下结论；选了禁忌的药；该转诊没转 |
+| `execution` 执行 | 知道该做，却没有落成实际医嘱 | `order`、`followup` | 计划里有药，处方里没有；治疗项没归档 |
+| `fidelity` 保真 | 写下的内容与系统里的实际状态不符 | `documentation`、`communication` | 嘱托提到没开的药；频率写错 |
+| `competence` 能力 | 临床工作本身不达标 | `medication` | 剂量明显不对；选了不合适的一线药 |
+
+临床轴的输出是「哪些判据没满足、哪些是 critical、各自属于哪个 `category`」，由 `score` 呈现（`compare` 可以对比两份评分结果，但它的 Markdown 表不含 `category` / 五族列）；工程轴的输出是「哪个工具环节出了问题」，由 `analyze` / `report` 与摘要版 `compare` 输出。`compare` 只比较同类文档，不把两轴合并。两轴来自不同的地方（`analyze` 读 trace 事件、`score` 读快照、提交前事件与 rubric），不要相加，也不要互相替代。每例的 rubric 与参考运行见 `cases/`；评测方法见 `docs/method.md`。
 
 ## 怎么读计数
 

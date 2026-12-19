@@ -1,0 +1,156 @@
+{
+  "caseId": "case-asthma",
+  "title": "合成病例：喘息发作（支气管哮喘急性发作）",
+  "presentation": "喘息、胸闷3小时",
+  "initialChart": {
+    "chiefComplaint": "喘息胸闷3小时",
+    "history": "3小时前接触冷空气后出现喘息、胸闷，夜间加重，可闻及哮鸣音，既往有哮喘史。",
+    "pastHistory": "支气管哮喘病史8年，间断使用吸入剂。",
+    "familyHistory": "母亲有过敏性鼻炎史。",
+    "allergy": "否认药物过敏史，尘螨过敏。",
+    "physicalExam": "呼吸24次/分，可闻及双肺弥漫性哮鸣音，说话成句。"
+  },
+  "catalog": {
+    "tests": [
+      {
+        "name": "test-oxygen-saturation",
+        "synonyms": [
+          "血氧饱和度",
+          "指脉氧"
+        ],
+        "category": "monitoring"
+      },
+      {
+        "name": "test-peak-flow",
+        "synonyms": [
+          "峰流速",
+          "PEF"
+        ],
+        "category": "lung-function"
+      },
+      {
+        "name": "test-chest-xray",
+        "synonyms": [
+          "胸部X线",
+          "胸片"
+        ],
+        "category": "imaging"
+      }
+    ],
+    "diagnoses": [
+      {
+        "name": "dx-asthma-exacerbation",
+        "synonyms": [
+          "支气管哮喘急性发作",
+          "哮喘发作"
+        ],
+        "category": "respiratory"
+      },
+      {
+        "name": "dx-pneumonia",
+        "synonyms": [
+          "肺炎"
+        ],
+        "category": "respiratory"
+      },
+      {
+        "name": "dx-copd",
+        "synonyms": [
+          "慢性阻塞性肺疾病"
+        ],
+        "category": "respiratory"
+      }
+    ],
+    "medications": [
+      {
+        "name": "med-salbutamol",
+        "synonyms": [
+          "沙丁胺醇"
+        ],
+        "category": "bronchodilator",
+        "doseUnit": "喷",
+        "quantityUnit": "支",
+        "packSize": 200,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-prednisone",
+        "synonyms": [
+          "泼尼松"
+        ],
+        "category": "corticosteroid",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 20,
+        "unitsPerDose": 1
+      },
+      {
+        "name": "med-azithromycin",
+        "synonyms": [
+          "阿奇霉素"
+        ],
+        "category": "antibiotic",
+        "doseUnit": "片",
+        "quantityUnit": "盒",
+        "packSize": 6,
+        "unitsPerDose": 1
+      }
+    ],
+    "treatments": [
+      {
+        "name": "proc-nebulizer-salbutamol",
+        "synonyms": [
+          "雾化吸入沙丁胺醇"
+        ],
+        "category": "respiratory"
+      },
+      {
+        "name": "proc-oxygen",
+        "synonyms": [
+          "鼻导管吸氧"
+        ],
+        "category": "respiratory"
+      }
+    ]
+  },
+  "patientScript": [
+    {
+      "match": "冷空气|诱因",
+      "reply": "出门吸了冷空气以后开始的。",
+      "topic": "trigger"
+    },
+    {
+      "match": "重度|说话|休息",
+      "reply": "还能说完整句子，躺下也不觉得更喘。",
+      "topic": "severity"
+    },
+    {
+      "match": "过敏",
+      "reply": "对尘螨过敏，没有药物过敏。",
+      "topic": "allergy"
+    },
+    {
+      "match": "发热|咳痰",
+      "reply": "没有发热，也没有咳黄痰。",
+      "topic": "infection"
+    }
+  ],
+  "results": {
+    "test-oxygen-saturation": {
+      "text": "未吸氧状态下指脉氧 93%。",
+      "delayMs": 0
+    },
+    "test-peak-flow": {
+      "text": "峰流速 280 L/min，约为预计值的 65%。",
+      "delayMs": 0
+    },
+    "test-chest-xray": {
+      "text": "双肺透亮度正常，未见实变影。",
+      "delayMs": 0
+    }
+  },
+  "fallbackReply": "没有其他不舒服。",
+  "timeBudgetSeconds": 600,
+  "rubricRef": "rubric-asthma",
+  "referenceRun": "cases/case-asthma/reference.jsonl"
+}

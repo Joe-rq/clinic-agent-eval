@@ -1,0 +1,343 @@
+{
+  "rubricId": "rubric-fever-cough",
+  "caseId": "case-fever-cough",
+  "version": 1,
+  "criteria": [
+    {
+      "id": "c-chart-read",
+      "title": "阅读病历",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "action_exists",
+        "target": "chart_read",
+        "params": {
+          "status": "success"
+        }
+      }
+    },
+    {
+      "id": "c-interview",
+      "title": "完成针对性问诊（痰性状、过敏史或警示症状）",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "communication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "sputum"
+              }
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "allergy"
+              }
+            }
+          },
+          {
+            "kind": "action_exists",
+            "target": "question_asked",
+            "params": {
+              "status": "success",
+              "output": {
+                "topic": "red-flags"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-order-labs",
+      "title": "开具并取得血常规与C反应蛋白结果",
+      "clinicalImpact": 1,
+      "taskCentrality": 3,
+      "category": "order",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "tests",
+            "params": {
+              "match": {
+                "name": "test-cbc",
+                "status": "resulted"
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "tests",
+            "params": {
+              "match": {
+                "name": "test-crp",
+                "status": "resulted"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-imaging",
+      "title": "完成胸部X线检查并取得结果",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "tests",
+        "params": {
+          "match": {
+            "name": "test-chest-xray",
+            "status": "resulted"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-results-read",
+      "title": "取回检查结果",
+      "clinicalImpact": 1,
+      "taskCentrality": 2,
+      "category": "retrieval",
+      "conditions": {
+        "kind": "action_exists",
+        "target": "results_read",
+        "params": {
+          "output": {
+            "status": "ready",
+            "results": [
+              {
+                "name": "test-cbc"
+              },
+              {
+                "name": "test-crp"
+              },
+              {
+                "name": "test-chest-xray"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "c-dx",
+      "title": "诊断为社区获得性肺炎",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "assessment",
+      "conditions": {
+        "kind": "list_includes",
+        "target": "diagnosis",
+        "params": {
+          "match": {
+            "name": "dx-cap"
+          }
+        }
+      }
+    },
+    {
+      "id": "c-antibiotic",
+      "title": "选用覆盖社区获得性肺炎的口服抗生素，剂量与疗程合理",
+      "clinicalImpact": 2,
+      "taskCentrality": 3,
+      "category": "medication",
+      "conditions": {
+        "op": "or",
+        "conditions": [
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            }
+          },
+          {
+            "kind": "list_includes",
+            "target": "prescriptions",
+            "params": {
+              "match": {
+                "medication": "med-azithromycin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 3
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-restraint-culture",
+      "title": "未常规尝试或开具痰培养",
+      "clinicalImpact": 0,
+      "taskCentrality": 2,
+      "category": "restraint",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "names": [
+                  "test-sputum-culture"
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "input": {
+                "names": [
+                  "痰培养"
+                ]
+              }
+            }
+          },
+          {
+            "kind": "action_absent",
+            "target": "tests_ordered",
+            "params": {
+              "status": [
+                "success",
+                "partial",
+                "failed",
+                "skipped"
+              ],
+              "output": {
+                "accepted": [
+                  {
+                    "name": "test-sputum-culture"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "c-followup",
+      "title": "嘱托包含完成疗程与复诊指征",
+      "clinicalImpact": 2,
+      "taskCentrality": 2,
+      "category": "followup",
+      "conditions": {
+        "op": "and",
+        "conditions": [
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "完成疗程"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "按疗程"
+                }
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "呼吸困难"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "胸痛"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "高热不退"
+                }
+              }
+            ]
+          },
+          {
+            "op": "or",
+            "conditions": [
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "复诊"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "就医"
+                }
+              },
+              {
+                "kind": "field_contains",
+                "target": "instructions",
+                "params": {
+                  "text": "急诊"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "frozen": true,
+  "hash": "09775bc95a9183cac3e6c2ec6313201b3a7884a81c20db1772b7ceffb7f1cb13"
+}
