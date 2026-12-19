@@ -23,6 +23,8 @@
 - 评测方法文档 `docs/method.md`：评终态不评自述（权威事件、`chart_snapshot`、`ungraded`）、双轴失效分类、一致性与配对协议（接口等价、冻结 hash 绑定、`compare` 配对条件与不检查 `judgeVersion` 的边界）、闸门漏洞审查（代码闸门表与 rubric 审查清单），字段与 `analyze` / `score` / `compare` 输出一一对应；README 改写为「是什么 / 不是什么」、5 分钟 quickstart、合成病例表与发布前自检（补明作者/提交者身份不在 `leak-scan` 范围及人工核对要求）。
 - `tests/test_cases.py`：校验病例数量、`rubricRef` / `referenceRun` 指向、冻结 hash、`lint-rubric` 无问题、参考运行通过 `validate`、重放 `reference_steps.json` 与提交 trace 逐事件一致（豁免 `durationMs`）、逐条判据满足且满分的 `score`、多路径判据比例、`cases/README.md` 统计表与 rubric 一致，并用 CLI 走通每例的 `validate` → `analyze` → `score` → `report` 流程。
 
+- Agent 上手层：根目录 `CLAUDE.md`（架构地图、硬不变量、验证三件套、常见任务与易错点）与项目技能 `.claude/skills/clinic-eval/SKILL.md`（按任务路由的工作流）；README 文档列表挂入口。
+
 ### Changed (PR4)
 
 - `docs/failure-taxonomy.md` 临床轴与代码对齐：rubric 判据声明的是 `category`（10 个取值，定义于 `clinic_eval/rubric.py`）并用 `clinicalImpact` / `taskCentrality` 派生 `weight` / `critical`；`score` 输出 `criteria[]` 的 `met` / `category` / `critical` 与顶层 `criticalMissed`，不再声称 rubric 直接声明五族；五族改为按 `category` 归并的阅读口径并给出对应表。
