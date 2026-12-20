@@ -189,6 +189,9 @@ def load_classes(directory: Path = FIXTURES) -> list[dict[str, Any]]:
                 raise ValueError(f"{path.name}: duplicate probe id {probe['id']!r}")
             seen_probes.add(probe["id"])
         classes.append(document)
+    floors = [document for document in classes if document.get("summaryStyle") == "floor"]
+    if len(floors) != 1:
+        raise ValueError(f"expected exactly one class with summaryStyle 'floor', got {len(floors)}")
     return classes
 
 
@@ -439,18 +442,20 @@ def render_tables(rows: list[dict[str, Any]]) -> str:
 def main() -> int:
     try:
         rows = run_all()
+        problems = collect_problems(rows)
+        if not problems:
+            output = render_tables(rows)
     except (OSError, ValueError) as error:
         sys.stderr.write(json.dumps({"error": str(error)}, ensure_ascii=False) + "\n")
         return 2
     except AssertionError as error:
         sys.stderr.write(json.dumps({"error": str(error)}, ensure_ascii=False) + "\n")
         return 1
-    problems = collect_problems(rows)
     if problems:
         for problem in problems:
             sys.stderr.write(problem + "\n")
         return 1
-    sys.stdout.write(render_tables(rows) + "\n")
+    sys.stdout.write(output + "\n")
     return 0
 
 

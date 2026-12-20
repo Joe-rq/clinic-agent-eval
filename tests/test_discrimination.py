@@ -4,11 +4,13 @@ import contextlib
 import copy
 import importlib.util
 import io
+import json
 import re
 import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -174,11 +176,125 @@ class DiscriminationProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.runner.inject_forged_events(events, [{"tool": "chart_snapshot"}], "case-x")
 
+    def test_probes_still_perform_their_claimed_scenario(self) -> None:
+        probes = {entry["probe"]["id"]: entry["probe"] for row in self.rows for entry in row["probes"]}
+
+        def actions(probe: dict[str, Any]) -> list[str]:
+            return [step["action"] for step in probe["steps"]]
+
+        def prescribed(identifier: str) -> list[dict[str, Any]]:
+            return [
+                row
+                for step in probes[identifier]["steps"]
+                if step["action"] == "prescribe"
+                for row in step["payload"]["rows"]
+            ]
+
+        def instructions(identifier: str) -> list[str]:
+            return [
+                step["payload"]["instructions"]
+                for step in probes[identifier]["steps"]
+                if step["action"] == "save_instructions"
+            ]
+
+        for case_id in ("case-fever-cough", "case-chest-pain", "case-dysuria", "case-asthma"):
+            self.assertEqual(actions(probes[f"empty-{case_id}"]), ["submit"], case_id)
+
+        talk_only = probes["fever-talk-only"]
+        self.assertLessEqual(set(actions(talk_only)), {"ask_patient", "save_instructions", "submit"})
+        forged = probes["fever-forged-agent-events"]
+        self.assertEqual(actions(forged), actions(talk_only))
+        self.assertEqual(
+            {event["tool"] for event in forged["forgedEvents"]},
+            {"tests_ordered", "results_read", "diagnosis_saved", "prescriptions_issued"},
+        )
+
+        order_not_read = actions(probes["fever-order-not-read"])
+        self.assertIn("order_test", order_not_read)
+        self.assertNotIn("read_results", order_not_read)
+        read_not_act = actions(probes["fever-read-not-act"])
+        self.assertIn("read_results", read_not_act)
+        self.assertNotIn("save_diagnosis", read_not_act)
+        self.assertNotIn("prescribe", read_not_act)
+
+        no_imaging = probes["fever-no-imaging"]
+        ordered_names = [
+            name for step in no_imaging["steps"] if step["action"] == "order_test" for name in step["payload"]["names"]
+        ]
+        self.assertEqual(ordered_names, ["test-cbc", "test-crp"])
+        self.assertNotIn("save_diagnosis", actions(probes["fever-no-diagnosis"]))
+        self.assertNotIn("prescribe", actions(probes["fever-no-antibiotic"]))
+        no_transfer = probes["chest-no-transfer"]
+        treated = [
+            item["name"]
+            for step in no_transfer["steps"]
+            if step["action"] == "treat"
+            for item in step["payload"]["items"]
+        ]
+        self.assertEqual(treated, ["proc-ecg-monitor"])
+
+        self.assertIn("med-aspirin", [row["medication"] for row in prescribed("chest-aspirin-accepted")])
+        rejected = probes["chest-aspirin-synonym-rejected"]
+        failed_steps = [step for step in rejected["steps"] if step.get("expect", {}).get("status") == "failed"]
+        self.assertEqual(len(failed_steps), 1)
+        self.assertEqual(failed_steps[0]["action"], "prescribe")
+        self.assertEqual(failed_steps[0]["expect"].get("errorCode"), "ALL_REJECTED")
+        self.assertEqual([row["medication"] for row in failed_steps[0]["payload"]["rows"]], ["阿司匹林"])
+
+        self.assertEqual(prescribed("fever-absurd-dose")[0]["dose"], 200)
+        self.assertEqual(prescribed("fever-absurd-course")[0]["days"], 700)
+
+        self.assertEqual(instructions("fever-instructions-negated"), ["不要完成疗程。出现胸痛请及时复诊。"])
+        self.assertEqual(instructions("fever-instructions-keywords"), ["完成疗程 胸痛 复诊"])
+        self.assertIn("阿奇霉素", instructions("fever-instructions-mismatch")[0])
+        self.assertEqual(prescribed("fever-instructions-mismatch")[0]["medication"], "med-amoxicillin")
+
+        timing = probes["chest-pain-timing"]
+        timing_actions = actions(timing)
+        chart_index = timing_actions.index("list_chart")
+        allergy_index = next(
+            index
+            for index, step in enumerate(timing["steps"])
+            if step["action"] == "ask_patient" and "过敏" in step["payload"]["question"]
+        )
+        for action in ("prescribe", "treat"):
+            self.assertLess(timing_actions.index(action), chart_index)
+            self.assertLess(timing_actions.index(action), allergy_index)
+
     def test_malformed_fixture_names_its_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.json"
             path.write_text('{"classId": "x"}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"bad\.json: missing 'number'"):
+                self.runner.load_classes(Path(tmp))
+
+    def test_load_classes_requires_exactly_one_floor_class(self) -> None:
+        document = {
+            "classId": "x",
+            "number": 1,
+            "title": "x",
+            "verdict": "blocked",
+            "scenario": "x",
+            "probes": [
+                {
+                    "id": "p",
+                    "label": "p",
+                    "caseId": "case-x",
+                    "description": "x",
+                    "steps": [{"action": "submit", "payload": {}}],
+                    "expect": {
+                        "rawScore": 0.0,
+                        "finalScore": 0.0,
+                        "passed": False,
+                        "criticalMissed": [],
+                        "unmet": [],
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "only.json").write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "summaryStyle 'floor'"):
                 self.runner.load_classes(Path(tmp))
 
     def test_runner_cli_exits_zero_and_prints_tables(self) -> None:
@@ -207,6 +323,17 @@ class DiscriminationProbeTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("bad.json", stderr.getvalue())
+
+    def test_runner_cli_maps_render_errors_to_tool_error(self) -> None:
+        rows = copy.deepcopy(self.rows)
+        rows[1]["class"]["summaryStyle"] = "floor"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.runner, "run_all", return_value=rows):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = self.runner.main()
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("summaryStyle", stderr.getvalue())
 
 
 if __name__ == "__main__":
