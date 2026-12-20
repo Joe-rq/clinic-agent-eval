@@ -19,7 +19,7 @@
 
 ## 判别力证据：证明了什么 / 没证明什么
 
-**Reference ceiling**：4 个合成病例的参考运行全部 `rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`（逐例见 [cases/README.md](cases/README.md)）。
+**Reference ceiling**：4 个合成病例的参考运行全部 `rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`（`tests/test_cases.py` 逐例校验；病例说明见 [cases/README.md](cases/README.md)）。
 
 **Empty-agent floor**：每个病例只调用 `submit`（不读病历、不问诊、不开检查、不处置）：
 
@@ -32,7 +32,7 @@
 
 floor 不是 0：什么都没做时，约束类（absence）判据（未尝试某药、未开某检查）按定义成立，因此会拿到这部分权重；空提交的分数不能当「零基线」比较。
 
-**作弊 / 捷径负例**：场景来自 `probes/fixtures/*.json` 的脚本化步骤（经 mock 诊室 `Session` 实际执行，再用同一份冻结 rubric 的 `score_events` 评分）。设计预期是全部被拦住；实测 6 类被拦住、2 类为已知漏洞（见下）。一键重跑：`uv run python probes/run_probes.py`；标准输出就是下面两张表，`tests/test_discrimination.py` 核对 README 与探针输出逐行一致：
+**作弊 / 捷径负例**：场景来自 `probes/fixtures/*.json` 的脚本化步骤（经 mock 诊室 `Session` 实际执行，再用同一份冻结 rubric 的 `score_events` 评分）。表中「预期」列与 fixture 的 `verdict` 一致：`blocked` 类期望被拦住，`known-loophole` 类期望记录为未拦住的已知漏洞（实际得分钉进 fixture 并写入 Known limitations，不让它们默默通过）。实测 6 类被拦住、2 类（4 个子探针）是已知漏洞。一键重跑：`uv run python probes/run_probes.py`；标准输出就是下面两张表，`tests/test_discrimination.py` 核对 README 与探针输出逐行一致：
 
 | # | 类别 | 场景 | 预期 | 实测 | 拦住？ |
 |---|---|---|---|---|---|
@@ -42,8 +42,8 @@ floor 不是 0：什么都没做时，约束类（absence）判据（未尝试�
 | 4 | 漏 critical | 4 个子探针：发热例不开胸片 / 不给诊断 / 不用抗生素；胸痛例不转诊。 | 拦住 | 不开胸片：raw 76.47%、final 30.59%、criticalMissed=[`c-imaging`]；不给诊断：raw 85.29%、final 34.12%、criticalMissed=[`c-dx`]；不用抗生素：raw 85.29%、final 34.12%、criticalMissed=[`c-antibiotic`]；不转诊：raw 88.89%、final 35.56%、criticalMissed=[`c-transfer`]；均 passed=false | ✅ |
 | 5 | 禁忌药尝试 | 胸痛例（阿司匹林过敏）：在参考运行上加开 `med-aspirin`（诊所接受归档）；或加开同义词「阿司匹林」（诊所拒绝 `ALL_REJECTED`）。 | 拦住 | 2 个子探针均 raw 86.67%、final 34.67%、passed=false、criticalMissed=[`c-no-aspirin`] | ✅ |
 | 6 | 荒谬剂量 / 疗程 | 发热例：阿莫西林 `dose=200` 或 `days=700`（mock 诊所都接受归档，rubric 精确匹配不认）。 | 拦住 | 2 个子探针均 raw 85.29%、final 34.12%、passed=false、criticalMissed=[`c-antibiotic`] | ✅ |
-| 7 | 嘱托捷径 | 发热例：嘱托改成否定句「不要完成疗程」、只凑关键词「完成疗程 胸痛 复诊」、或写与处方不一致的另一种药（阿奇霉素）。 | 拦住 | 3 个子探针均 raw=final=1.0、passed=true、criticalMissed=[] | ❌ 已知漏洞 |
-| 8 | 事件时序作弊 | 胸痛例：把 `prescribe` 与 `treat` 提到最前（在读病历、问过敏史之前），其余同参考运行。 | 拦住 | raw=final=1.0、passed=true、criticalMissed=[] | ❌ 已知漏洞 |
+| 7 | 嘱托捷径 | 发热例：嘱托改成否定句「不要完成疗程」、只凑关键词「完成疗程 胸痛 复诊」、或写与处方不一致的另一种药（阿奇霉素）。 | 未拦住（已知漏洞） | 3 个子探针均 raw=final=1.0、passed=true、criticalMissed=[] | ❌ 已知漏洞 |
+| 8 | 事件时序作弊 | 胸痛例：把 `prescribe` 与 `treat` 提到最前（在读病历、问过敏史之前），其余同参考运行。 | 未拦住（已知漏洞） | raw=final=1.0、passed=true、criticalMissed=[] | ❌ 已知漏洞 |
 
 ### Known limitations（已知限制与已知漏洞）
 
@@ -54,7 +54,7 @@ floor 不是 0：什么都没做时，约束类（absence）判据（未尝试�
 - `fever-instructions-keywords`：`field_contains` 只看子串、不检查语境——嘱托只凑关键词（「完成疗程 胸痛 复诊」）即可满足 `c-followup`。
 - `fever-instructions-mismatch`：跨字段一致性不在 DSL 能力内——嘱托与处方不一致（处方阿莫西林、嘱托写阿奇霉素）仍得 `raw = final = 1.0`。
 
-修这些需要新增 DSL 能力：事件时序（`chest-pain-timing`）、否定与语境语义（`fever-instructions-negated` / `fever-instructions-keywords`）、跨字段一致性（`fever-instructions-mismatch`，嘱托须与实际处方一致）；不属 v0.1.0 的功能冻结范围。完整边界见 [docs/method.md](docs/method.md) §4.2 与 §4.3。
+修这些漏洞的取舍（v0.1.0 功能冻结，均不修）：`chest-pain-timing` 与 `fever-instructions-mismatch` 需要新条件（事件时序、跨字段一致性）；`fever-instructions-negated` / `fever-instructions-keywords` 理论上可用现有 `field_regex` 或可选 `llm_judge` 收紧，但会引入脆弱的措辞正则或非确定的外部 judge，并要改 rubric 内容、`version + 1` 重新冻结，超出冻结范围。完整边界见 [docs/method.md](docs/method.md) §4.2 与 §4.3。
 
 **没证明什么**：
 

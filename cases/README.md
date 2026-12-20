@@ -41,7 +41,7 @@ uv run python -m clinic_eval score --rubric "cases/$CASE/rubric.json" \
 uv run python cases/run_reference.py "$CASE" --output "/tmp/$CASE.replay.jsonl"
 ```
 
-`lint-rubric` 应输出 `"ok": true` 与空 `problems`；`score` 应得到 `status: "graded"`、`rawScore: 1.0`、`finalScore: 1.0`、`passed: true`。要重跑 mock 诊室见 [Mock Clinic 文档](../docs/mock-clinic.md)；要修改 rubric，按 [Rubric 与评分](../docs/rubric-and-scoring.md) 的流程升 `version`、重新 `lint-rubric --freeze`，并用 `--baseline` 对照上一版冻结 rubric。改了 rubric 后同时跑 `uv run python probes/run_probes.py` 并同步 `probes/fixtures/*.json` 的 `expect` 与 README 判别力表（`tests/test_discrimination.py` 会核对）。
+`lint-rubric` 应输出 `"ok": true` 与空 `problems`；`score` 应得到 `status: "graded"`、`rawScore: 1.0`、`finalScore: 1.0`、`passed: true`。要重跑 mock 诊室见 [Mock Clinic 文档](../docs/mock-clinic.md)；要修改 rubric，按 [Rubric 与评分](../docs/rubric-and-scoring.md) 的流程升 `version`、重新 `lint-rubric --freeze`，并用 `--baseline` 对照上一版冻结 rubric。改了 rubric 后同时跑 `uv run python probes/run_probes.py` 并同步 `probes/fixtures/*.json` 的 `expect` 与 `verdict`、README 判别力表与 Known limitations 清单（`tests/test_discrimination.py` 会核对）。
 
 说明：胸痛与哮喘按急症处理，只要求检查终态为 `resulted`（`list_includes`），不单独要求 `results_read` 判据（「先救治后看结果」）；发热与尿痛另有取回具体检查结果的判据。
 

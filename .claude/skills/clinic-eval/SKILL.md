@@ -39,7 +39,7 @@ uv run python -m clinic_eval leak-scan .
 
 - 涉及隐私/历史/发布再加 `uv run python -m clinic_eval leak-scan . --history`。
 - 病例/rubric 改动跑 `uv run python -m clinic_eval lint-rubric cases/<id>/rubric.json --case cases/<id>/case.json --reference-run cases/<id>/reference.jsonl` 与 `uv run python cases/run_reference.py <id> --output <新路径>`。
-- 改了文档/病例统计要同步 `cases/README.md`、README、CHANGELOG；`tests/test_cases.py` 会逐格核对统计表。改 rubric 后跑 `uv run python probes/run_probes.py` 并同步 `probes/fixtures/*.json` 的 `expect` 与 README 判别力表（`tests/test_discrimination.py` 核对）。
+- 改了文档/病例统计要同步 `cases/README.md`、README、CHANGELOG；`tests/test_cases.py` 会逐格核对统计表。改 rubric 后跑 `uv run python probes/run_probes.py` 并同步 `probes/fixtures/*.json` 的 `expect` 与 `verdict`、README 判别力表与 Known limitations 清单（`tests/test_discrimination.py` 核对）。
 
 ## 4. 不要做
 

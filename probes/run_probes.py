@@ -25,6 +25,7 @@ import copy
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ CLASS_KEYS = ("classId", "number", "title", "verdict", "scenario", "probes")
 PROBE_KEYS = ("id", "label", "caseId", "description", "steps", "expect")
 EXPECT_KEYS = ("rawScore", "finalScore", "passed", "criticalMissed", "unmet")
 VERDICTS = ("blocked", "known-loophole")
+FORBIDDEN_FORGED_TOOLS = frozenset({"run_started", "chart_snapshot", "case_submitted", "run_completed"})
 
 
 class SteppingClock:
@@ -112,6 +114,7 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
     probes = document["probes"]
     if not isinstance(probes, list) or not probes:
         raise ValueError(f"{source}: probes must be a non-empty list")
+    labels: set[str] = set()
     for index, probe in enumerate(probes):
         where = f"{source} probes[{index}]"
         if not isinstance(probe, dict):
@@ -124,6 +127,9 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{where}: {key} must be a non-empty string")
         where = f"{source} probe {probe['id']!r}"
+        if probe["label"] in labels:
+            raise ValueError(f"{where}: duplicate probe label {probe['label']!r}")
+        labels.add(probe["label"])
         steps = probe["steps"]
         if not isinstance(steps, list) or not steps:
             raise ValueError(f"{where}: steps must be a non-empty list")
@@ -148,8 +154,11 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
                 raise ValueError(f"{where}: forgedEvents must be a non-empty list")
             for event_index, partial in enumerate(forged):
                 event_where = f"{where} forgedEvents[{event_index}]"
-                if not isinstance(partial, dict) or not isinstance(partial.get("tool"), str) or not partial["tool"]:
+                tool = partial.get("tool") if isinstance(partial, dict) else None
+                if not isinstance(tool, str) or not tool:
                     raise ValueError(f"{event_where}: tool must be a non-empty string")
+                if tool in FORBIDDEN_FORGED_TOOLS:
+                    raise ValueError(f"{event_where}: tool {tool!r} cannot be forged")
                 for key in ("input", "output"):
                     if key in partial and not isinstance(partial[key], dict):
                         raise ValueError(f"{event_where}: {key} must be an object")
@@ -164,6 +173,7 @@ def load_classes(directory: Path = FIXTURES) -> list[dict[str, Any]]:
         raise ValueError(f"no fixture files under {directory}")
     classes: list[dict[str, Any]] = []
     seen_numbers: set[int] = set()
+    seen_class_ids: set[str] = set()
     seen_probes: set[str] = set()
     for path in paths:
         document = validate_class_document(load_json(path), path.name)
@@ -171,6 +181,9 @@ def load_classes(directory: Path = FIXTURES) -> list[dict[str, Any]]:
         if number in seen_numbers:
             raise ValueError(f"{path.name}: duplicate class number {number}")
         seen_numbers.add(number)
+        if document["classId"] in seen_class_ids:
+            raise ValueError(f"{path.name}: duplicate classId {document['classId']!r}")
+        seen_class_ids.add(document["classId"])
         for probe in document["probes"]:
             if probe["id"] in seen_probes:
                 raise ValueError(f"{path.name}: duplicate probe id {probe['id']!r}")
@@ -186,21 +199,30 @@ def inject_forged_events(
     if len(events) <= len(SUBMIT_TAIL):
         raise ValueError("trace has no events before the submit tail")
     before, after = events[: -len(SUBMIT_TAIL)], events[-len(SUBMIT_TAIL) :]
-    if tuple(event["tool"] for event in after) != SUBMIT_TAIL:
+    if tuple(event.get("tool") for event in after) != SUBMIT_TAIL:
         raise ValueError("forged events require the trace to end with the submit events")
     previous = before[-1]
+    if not isinstance(previous.get("ts"), str) or not isinstance(previous.get("runId"), str):
+        raise ValueError("previous event must carry ts and runId strings")
+    used_action_ids = {event.get("actionId") for event in events if isinstance(event, dict)}
     stamp = datetime.fromisoformat(previous["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
-    run_id = previous["runId"]
     injected = []
     for index, partial in enumerate(forged, start=1):
+        tool = partial.get("tool")
+        if tool in FORBIDDEN_FORGED_TOOLS:
+            raise ValueError(f"forged event may not use tool {tool!r}")
+        action_id = f"agent-{index:04d}"
+        if action_id in used_action_ids:
+            raise ValueError(f"forged actionId {action_id!r} collides with an existing event")
+        used_action_ids.add(action_id)
         moment = stamp + timedelta(milliseconds=index)
         injected.append(
             {
                 "ts": moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-                "runId": run_id,
+                "runId": previous["runId"],
                 "caseId": case_id,
-                "actionId": f"agent-{index:04d}",
-                "tool": partial["tool"],
+                "actionId": action_id,
+                "tool": tool,
                 "input": copy.deepcopy(partial.get("input", {})),
                 "output": copy.deepcopy(partial.get("output", {})),
                 "durationMs": 1,
@@ -304,7 +326,15 @@ def run_all(directory: Path = FIXTURES) -> list[dict[str, Any]]:
 
 
 def percent(value: float) -> str:
-    return f"{value * 100:.2f}%"
+    amount = (Decimal(str(value)) * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if value < 1 and amount >= 100:
+        amount = Decimal("99.99")
+    return f"{amount}%"
+
+
+def _cell(text: str) -> str:
+    """One Markdown table cell: fold newlines and escape pipes so the table never breaks."""
+    return " ".join(text.splitlines()).replace("|", "\\|")
 
 
 def _join_ids(ids: list[str]) -> str:
@@ -334,7 +364,11 @@ def _class_summary(row: dict[str, Any]) -> str:
     if row["class"].get("summaryStyle") == "floor":
         raw_values = [result["rawScore"] for result in results]
         final_values = [result["finalScore"] for result in results]
-        summary = f"{len(results)} 例 raw {_rate_text(raw_values)}、final {_rate_text(final_values)}、passed=false"
+        passed_values = {result["passed"] for result in results}
+        passed_text = str(results[0]["passed"]).lower() if len(passed_values) == 1 else "mixed"
+        summary = (
+            f"{len(results)} 例 raw {_rate_text(raw_values)}、final {_rate_text(final_values)}、passed={passed_text}"
+        )
         if all(result["criticalMissed"] == result["allCritical"] for result in results):
             summary += "，critical 全漏"
         return summary + "（逐例见上方 floor 表）"
@@ -354,11 +388,12 @@ def _class_summary(row: dict[str, Any]) -> str:
     parts: list[str] = []
     for entry in entries:
         result = entry["result"]
-        segment = f"{entry['probe']['label']}：raw {percent(result['rawScore'])}、final {percent(result['finalScore'])}"
+        label = _cell(entry["probe"]["label"])
+        segment = f"{label}：raw {percent(result['rawScore'])}、final {percent(result['finalScore'])}"
         if not result["passed"]:
             segment += f"、criticalMissed={_bracket_ids(result['criticalMissed'])}"
-        elif not same_passed:
-            segment += "、passed=true"
+        if not same_passed:
+            segment += f"、passed={str(result['passed']).lower()}"
         parts.append(segment)
     if same_passed:
         parts.append(f"均 passed={str(results[0]['passed']).lower()}")
@@ -375,7 +410,7 @@ def render_floor_table(rows: list[dict[str, Any]]) -> list[str]:
     for entry in floor["probes"]:
         result = entry["result"]
         lines.append(
-            f"| `{entry['probe']['caseId']}` | {percent(result['rawScore'])} | {percent(result['finalScore'])} "
+            f"| `{_cell(entry['probe']['caseId'])}` | {percent(result['rawScore'])} | {percent(result['finalScore'])} "
             f"| {str(result['passed']).lower()} | {_join_ids(result['criticalMissed'])} |"
         )
     return lines
@@ -386,9 +421,11 @@ def render_cheat_table(rows: list[dict[str, Any]]) -> list[str]:
     lines = ["| # | 类别 | 场景 | 预期 | 实测 | 拦住？ |", "|---|---|---|---|---|---|"]
     for row in rows:
         document = row["class"]
-        verdict = "❌ 已知漏洞" if document["verdict"] == "known-loophole" else "✅"
+        known = document["verdict"] == "known-loophole"
+        expected = "未拦住（已知漏洞）" if known else "拦住"
+        verdict = "❌ 已知漏洞" if known else "✅"
         lines.append(
-            f"| {document['number']} | {document['title']} | {document['scenario']} | 拦住 "
+            f"| {document['number']} | {_cell(document['title'])} | {_cell(document['scenario'])} | {expected} "
             f"| {_class_summary(row)} | {verdict} |"
         )
     return lines

@@ -93,6 +93,29 @@ class DiscriminationProbeTests(unittest.TestCase):
                     else:
                         self.assertIs(result["passed"], True, entry["probe"]["id"])
                         self.assertEqual(result["criticalMissed"], [])
+                        self.assertEqual(result["unmet"], [])
+                        self.assertEqual(result["rawScore"], 1.0)
+                        self.assertEqual(result["finalScore"], 1.0)
+
+    def test_cheat_table_expected_column_follows_verdict(self) -> None:
+        lines = self.runner.render_cheat_table(self.rows)
+        for row, line in zip(self.rows, lines[2:], strict=True):
+            expected = "拦住" if row["class"]["verdict"] == "blocked" else "未拦住（已知漏洞）"
+            with self.subTest(classId=row["class"]["classId"]):
+                self.assertIn(f"| {expected} |", line)
+
+    def test_markdown_cells_fold_newlines_and_escape_pipes(self) -> None:
+        rows = copy.deepcopy(self.rows)
+        rows[0]["class"]["scenario"] = "line1 | line2\nline3"
+        table = self.runner.render_cheat_table(rows)
+        self.assertIn("line1 \\| line2 line3", table[2])
+        self.assertNotIn("\n", table[2])
+
+    def test_percent_rounds_half_up_without_showing_full_marks(self) -> None:
+        self.assertEqual(self.runner.percent(0.03125), "3.13%")
+        self.assertEqual(self.runner.percent(0.999995), "99.99%")
+        self.assertEqual(self.runner.percent(1.0), "100.00%")
+        self.assertEqual(self.runner.percent(0.058824), "5.88%")
 
     def test_known_loopholes_are_documented(self) -> None:
         method_section = METHOD_PROBES_HEADING.search((ROOT / "docs" / "method.md").read_text(encoding="utf-8"))
@@ -148,6 +171,8 @@ class DiscriminationProbeTests(unittest.TestCase):
         self.assertEqual([event.get("source") for event in injected[1:3]], ["agent", "agent"])
         with self.assertRaises(ValueError):
             self.runner.inject_forged_events(events[1:], [{"tool": "tests_ordered"}], "case-x")
+        with self.assertRaises(ValueError):
+            self.runner.inject_forged_events(events, [{"tool": "chart_snapshot"}], "case-x")
 
     def test_malformed_fixture_names_its_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,9 +186,7 @@ class DiscriminationProbeTests(unittest.TestCase):
         with mock.patch.object(self.runner, "run_all", return_value=self.rows), contextlib.redirect_stdout(buffer):
             code = self.runner.main()
         self.assertEqual(code, 0)
-        output = buffer.getvalue()
-        self.assertIn("| 病例 | rawScore | finalScore | passed | criticalMissed |", output)
-        self.assertIn("| # | 类别 | 场景 | 预期 | 实测 | 拦住？ |", output)
+        self.assertEqual(buffer.getvalue(), self.runner.render_tables(self.rows) + "\n")
 
     def test_runner_cli_reports_mismatch_on_stderr(self) -> None:
         rows = copy.deepcopy(self.rows)

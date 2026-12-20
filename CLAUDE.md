@@ -80,7 +80,7 @@ uv run python cases/run_reference.py "$CASE" --output "/tmp/clinic-demo/$CASE.re
 3. 写 draft `rubric.json`（不带 `frozen`/`hash`）→ `lint-rubric <rubric.json> --case <case.json> --reference-run <reference.jsonl>` 清零 `problems`/`warnings` → 加 `--freeze` 写回 `frozen: true` 与 `hash`。
 4. 同步 `cases/README.md` 统计表与总计行（`tests/test_cases.py` 逐格核对）；跑三件套。
 
-修改已冻结 rubric：`version + 1` → 删旧 `frozen`/`hash`（或确保内容变化）→ 重写/重冻结 → 用上一版冻结 rubric 作为 `--baseline` 验证历史；旧的 `score` 结果保留旧 hash。改了 rubric 或 `docs/method.md` 的判别力口径后，跑 `uv run python probes/run_probes.py` 并同步更新 `probes/fixtures/*.json` 的 `expect` 与 README 判别力表（`tests/test_discrimination.py` 会核对）。
+修改已冻结 rubric：`version + 1` → 删旧 `frozen`/`hash`（或确保内容变化）→ 重写/重冻结 → 用上一版冻结 rubric 作为 `--baseline` 验证历史；旧的 `score` 结果保留旧 hash。改了 rubric 或 `docs/method.md` 的判别力口径后，跑 `uv run python probes/run_probes.py` 并同步更新 `probes/fixtures/*.json` 的 `expect` 与 `verdict`、README 判别力表、Known limitations 清单与「8 类 20 个」计数（`tests/test_discrimination.py` 会核对）。
 
 ### C. 修改评分 / lint / compare / trace 代码
 

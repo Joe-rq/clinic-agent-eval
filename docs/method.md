@@ -135,7 +135,7 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 - `fever-instructions-keywords`：凑关键词。`field_contains` 只看子串、不检查语境；嘱托只写「完成疗程 胸痛 复诊」即可满足 `c-followup`。
 - `fever-instructions-mismatch`：跨字段一致性。处方阿莫西林、嘱托写阿奇霉素仍满足 `c-followup`。
 
-修这些漏洞需要新增 DSL 能力：事件先后（`chest-pain-timing`）、否定与语境语义（`fever-instructions-negated` / `fever-instructions-keywords`）、跨字段一致性（`fever-instructions-mismatch`，嘱托须与实际处方一致），不属于 v0.1.0 功能冻结范围；在出现真实消费者前不扩 DSL。任何 rubric 修改（`version + 1`、重新冻结）都要同步更新 `probes/fixtures/*.json` 的 `expect` 与 README 判别力表。
+修这些漏洞的取舍（v0.1.0 功能冻结，均不修）：`chest-pain-timing` 与 `fever-instructions-mismatch` 需要新增 DSL 条件（事件时序、跨字段一致性）；`fever-instructions-negated` 与 `fever-instructions-keywords` 理论上可用现有 `field_regex`（脆弱的措辞正则）或可选 `llm_judge`（非确定性、默认关闭）收紧，但都需要改 rubric 内容并 `version + 1` 重新冻结，超出 v0.1.0 功能冻结范围；在出现真实消费者前不扩 DSL。任何 rubric 修改（`version + 1`、重新冻结）都要同步更新 `probes/fixtures/*.json` 的 `expect` 与 `verdict`、README 判别力表、README/method 的 Known limitations 清单与「8 类 20 个」计数。
 
 ### 4.4 合成病例的参考运行
 
