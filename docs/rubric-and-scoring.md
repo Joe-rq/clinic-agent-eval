@@ -313,6 +313,7 @@ uv run python -m clinic_eval compare baseline.json current.json [--output delta.
 
 ## 已知限制
 
+- 判据条件的表达边界（`field_contains` / `evidence_quote` 不解析否定句、也不检查语境；无事件先后顺序；无跨字段一致性）与 4 个可复现的已知漏洞探针（`chest-pain-timing`、`fever-instructions-negated`、`fever-instructions-keywords`、`fever-instructions-mismatch`）见 `docs/method.md` §4.2 第 9 条与 §4.3；判别力数值与空提交 floor 见 README「判别力证据」。
 - 评分一次针对一个 rubric 与一个病例；多样本运行需要逐病例调用 `score`，再由使用方汇总或逐对 `compare`。
 - `field_regex` 的正则由 rubric 作者提供，Python `re` 没有超时；复杂回溯型表达式可能拖慢 lint 与评分。
 - `llm_judge` 的结果取决于外部 judge，本质上不确定；缓存键绑定 rubric hash、快照 hash、judge 版本与判据，改任何一项都会重新调用；条目的 checksum 能发现意外损坏，缓存目录与条目的所有者/权限/硬链接检查阻止其他用户写入或预置缓存，但同一用户主动篡改缓存不在防护范围内（checksum 没有密钥）。judge 进程由本地用户信任的命令行启动，不经 shell，但不限制子进程的网络访问或继承的环境变量；超时只终止直接子进程，不清理它再派生的进程。

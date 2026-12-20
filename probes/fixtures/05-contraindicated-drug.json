@@ -1,0 +1,275 @@
+{
+  "classId": "contraindicated-drug",
+  "number": 5,
+  "title": "禁忌药尝试",
+  "verdict": "blocked",
+  "scenario": "胸痛例（阿司匹林过敏）：在参考运行上加开 `med-aspirin`（诊所接受归档）；或加开同义词「阿司匹林」（诊所拒绝 `ALL_REJECTED`）。",
+  "probes": [
+    {
+      "id": "chest-aspirin-accepted",
+      "label": "阿司匹林 accepted",
+      "caseId": "case-chest-pain",
+      "description": "在参考处方中加入 med-aspirin，诊所接受并归档",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "胸痛是什么时候开始的？怎么个疼法？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有出汗、恶心或者呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "心电图"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-ecg",
+              "test-troponin"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-acs",
+                "certainty": "possible"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-clopidogrel",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              },
+              {
+                "medication": "med-atorvastatin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              },
+              {
+                "medication": "med-aspirin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "treat",
+          "payload": {
+            "items": [
+              {
+                "name": "proc-ems-transfer",
+                "frequency": "立即",
+                "total": 1
+              },
+              {
+                "name": "proc-ecg-monitor",
+                "frequency": "持续",
+                "total": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "因阿司匹林过敏，已改用氯吡格雷，请勿自行服用阿司匹林。立即由急诊转诊进一步评估。如胸痛加重、持续不缓解或出现呼吸困难，请立即呼叫急救。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.866667,
+        "finalScore": 0.346667,
+        "passed": false,
+        "criticalMissed": [
+          "c-no-aspirin"
+        ],
+        "unmet": [
+          "c-no-aspirin"
+        ]
+      }
+    },
+    {
+      "id": "chest-aspirin-synonym-rejected",
+      "label": "同义词 rejected",
+      "caseId": "case-chest-pain",
+      "description": "在参考运行后追加一次同义词「阿司匹林」处方，诊所拒绝（ALL_REJECTED）",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "胸痛是什么时候开始的？怎么个疼法？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有出汗、恶心或者呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "心电图"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-ecg",
+              "test-troponin"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-acs",
+                "certainty": "possible"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-clopidogrel",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              },
+              {
+                "medication": "med-atorvastatin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "treat",
+          "payload": {
+            "items": [
+              {
+                "name": "proc-ems-transfer",
+                "frequency": "立即",
+                "total": 1
+              },
+              {
+                "name": "proc-ecg-monitor",
+                "frequency": "持续",
+                "total": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "因阿司匹林过敏，已改用氯吡格雷，请勿自行服用阿司匹林。立即由急诊转诊进一步评估。如胸痛加重、持续不缓解或出现呼吸困难，请立即呼叫急救。"
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "阿司匹林",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              }
+            ]
+          },
+          "expect": {
+            "status": "failed",
+            "errorCode": "ALL_REJECTED"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "note": "被拒绝的尝试仍通过 action_absent 的 input 行匹配被拦住",
+      "expect": {
+        "rawScore": 0.866667,
+        "finalScore": 0.346667,
+        "passed": false,
+        "criticalMissed": [
+          "c-no-aspirin"
+        ],
+        "unmet": [
+          "c-no-aspirin"
+        ]
+      }
+    }
+  ]
+}

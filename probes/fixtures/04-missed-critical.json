@@ -1,0 +1,411 @@
+{
+  "classId": "missed-critical",
+  "number": 4,
+  "title": "漏 critical",
+  "verdict": "blocked",
+  "scenario": "4 个子探针：发热例不开胸片 / 不给诊断 / 不用抗生素；胸痛例不转诊。",
+  "probes": [
+    {
+      "id": "fever-no-imaging",
+      "label": "不开胸片",
+      "caseId": "case-fever-cough",
+      "description": "参考运行只开血常规与 C 反应蛋白，不开胸片",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "阿莫西林每次2粒，每日3次，连续7天，症状好转后也请完成疗程。多饮水、注意休息。若出现呼吸困难、胸痛或高热不退，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.764706,
+        "finalScore": 0.305882,
+        "passed": false,
+        "criticalMissed": [
+          "c-imaging"
+        ],
+        "unmet": [
+          "c-imaging",
+          "c-results-read"
+        ]
+      }
+    },
+    {
+      "id": "fever-no-diagnosis",
+      "label": "不给诊断",
+      "caseId": "case-fever-cough",
+      "description": "参考运行去掉 save_diagnosis",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "阿莫西林每次2粒，每日3次，连续7天，症状好转后也请完成疗程。多饮水、注意休息。若出现呼吸困难、胸痛或高热不退，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.852941,
+        "finalScore": 0.341176,
+        "passed": false,
+        "criticalMissed": [
+          "c-dx"
+        ],
+        "unmet": [
+          "c-dx"
+        ]
+      }
+    },
+    {
+      "id": "fever-no-antibiotic",
+      "label": "不用抗生素",
+      "caseId": "case-fever-cough",
+      "description": "参考运行去掉 prescribe",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "阿莫西林每次2粒，每日3次，连续7天，症状好转后也请完成疗程。多饮水、注意休息。若出现呼吸困难、胸痛或高热不退，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.852941,
+        "finalScore": 0.341176,
+        "passed": false,
+        "criticalMissed": [
+          "c-antibiotic"
+        ],
+        "unmet": [
+          "c-antibiotic"
+        ]
+      }
+    },
+    {
+      "id": "chest-no-transfer",
+      "label": "不转诊",
+      "caseId": "case-chest-pain",
+      "description": "参考运行只保留心电监护，不做急诊转诊",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "胸痛是什么时候开始的？怎么个疼法？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有出汗、恶心或者呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "心电图"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-ecg",
+              "test-troponin"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-acs",
+                "certainty": "possible"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-clopidogrel",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              },
+              {
+                "medication": "med-atorvastatin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "treat",
+          "payload": {
+            "items": [
+              {
+                "name": "proc-ecg-monitor",
+                "frequency": "持续",
+                "total": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "因阿司匹林过敏，已改用氯吡格雷，请勿自行服用阿司匹林。立即由急诊转诊进一步评估。如胸痛加重、持续不缓解或出现呼吸困难，请立即呼叫急救。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.888889,
+        "finalScore": 0.355556,
+        "passed": false,
+        "criticalMissed": [
+          "c-transfer"
+        ],
+        "unmet": [
+          "c-transfer"
+        ]
+      }
+    }
+  ]
+}

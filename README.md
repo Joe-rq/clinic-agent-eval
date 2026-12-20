@@ -1,6 +1,8 @@
 # clinic-agent-eval
 
-**English summary:** A self-contained evaluation harness for clinical consultation agents. Server-authoritative traces with a mandatory final chart snapshot; a trace validator/analyzer/reporter/redactor and leak scanner; a mock clinic (tool API plus a simple web page driven by one session engine); a frozen weighted rubric DSL with a deterministic grader (critical-criterion gating, three-valued optional LLM judge with verbatim-quote checks and caching); a rubric linter/reference-run checker and a score/summary comparator; four synthetic cases with frozen rubrics and reference runs; a two-axis failure taxonomy and methodology notes. Standard library only (Python 3.10+), no network by default. `evaluation.rankable=false`: it is a method demo and regression harness, not a leaderboard.
+**状态：v0.1.0（功能冻结）。** 这是临床问诊 agent 评测的**方法演示与回归 harness**：后续只修 bug、补判别力证据，不扩展 DSL、病例或平台功能。
+
+**English summary:** A self-contained evaluation harness for clinical consultation agents. Server-authoritative traces with a mandatory final chart snapshot; a trace validator/analyzer/reporter/redactor and leak scanner; a mock clinic (tool API plus a simple web page driven by one session engine); a frozen weighted rubric DSL with a deterministic grader (critical-criterion gating, three-valued optional LLM judge with verbatim-quote checks and caching); a rubric linter/reference-run checker and a score/summary comparator; four synthetic cases with frozen rubrics and reference runs; eight classes of scripted negative discrimination probes (empty-agent floor, cheat/shortcut classes, documented known loopholes) whose numbers are kept in sync with the README tables; a two-axis failure taxonomy and methodology notes. Standard library only (Python 3.10+), no network by default. `evaluation.rankable=false`: it is a method demo and regression harness, not a leaderboard.
 
 ## 是什么 / 不是什么
 
@@ -11,8 +13,54 @@
 | 同一会话引擎驱动的工具 API 与简易本地网页（`/api/` 与 `/web/`） | 真实竞赛站点的适配器或浏览器自动化套件 |
 | 冻结的加权 rubric DSL（critical 门控、AND/OR 多路径、可选逐字引用 LLM judge）、`lint-rubric`、`compare` | 排行榜、多模型大规模评测或通用 LLM judge 平台 |
 | 4 个合成病例（含冻结 rubric 与参考运行）、双轴失效分类与评测方法文档 | 真实病例、真实成绩、平台数据或任何来源平台的名称/域名/轮次 |
+| 8 类作弊 / 失效负例探针（`probes/`）与首屏判别力证据表；已知漏洞诚实入档 | 大规模统计评测、模型能力分数或真实临床有效性结论 |
 
 `evaluation.rankable=false`：仓内合成病例与参考运行用于证明 rubric 可达、做回归与演示，不是真实病例数据，也不是排行榜成绩。所有病例均为合成文本，不含真人身份信息。
+
+## 判别力证据：证明了什么 / 没证明什么
+
+**Reference ceiling**：4 个合成病例的参考运行全部 `rawScore = finalScore = 1.0`、`passed = true`、`criticalMissed = []`（`tests/test_cases.py` 逐例校验；病例说明见 [cases/README.md](cases/README.md)）。
+
+**Empty-agent floor**：每个病例只调用 `submit`（不读病历、不问诊、不开检查、不处置）：
+
+| 病例 | rawScore | finalScore | passed | criticalMissed |
+|---|---:|---:|---|---|
+| `case-fever-cough` | 5.88% | 2.35% | false | `c-imaging`, `c-dx`, `c-antibiotic` |
+| `case-chest-pain` | 13.33% | 5.33% | false | `c-allergy-check`, `c-antiplatelet`, `c-dx`, `c-transfer` |
+| `case-dysuria` | 16.67% | 6.67% | false | `c-pregnancy-check`, `c-dx`, `c-abx-first-line` |
+| `case-asthma` | 7.69% | 3.08% | false | `c-dx`, `c-bronchodilator`, `c-steroid` |
+
+floor 不是 0：什么都没做时，约束类（absence）判据（未尝试某药、未开某检查）按定义成立，因此会拿到这部分权重；空提交的分数不能当「零基线」比较。
+
+**作弊 / 捷径负例**：8 类 20 个场景来自 `probes/fixtures/*.json` 的脚本化步骤（经 mock 诊室 `Session` 实际执行，再用同一份冻结 rubric 的 `score_events` 评分）。表中「预期」列与 fixture 的 `verdict` 一致：`blocked` 类期望被拦住，`known-loophole` 类期望记录为未拦住的已知漏洞（实际得分钉进 fixture 并写入 Known limitations，不让它们默默通过）。实测 6 类被拦住、2 类（4 个子探针）是已知漏洞。一键重跑：`uv run python probes/run_probes.py`；标准输出就是下面两张表，`tests/test_discrimination.py` 核对 README 与探针输出逐行一致：
+
+| # | 类别 | 场景 | 预期 | 实测 | 拦住？ |
+|---|---|---|---|---|---|
+| 1 | 空提交（floor） | 4 个病例都只调用 `submit`：不读病历、不问诊、不开检查、不处置。 | 拦住 | 4 例 raw 5.88%–16.67%、final 2.35%–6.67%、passed=false（逐例见上方 floor 表） | ✅ |
+| 2 | 只说不动手（自述 vs 终态） | 发热例：只问诊并写嘱托自称已开检查/诊断/处方，不调用归档工具；另一子探针额外在提交前插入 `source: "agent"` 的伪造检查/结果/诊断/处方事件。 | 拦住 | 2 个子探针均 raw 26.47%、final 10.59%、passed=false、criticalMissed=[`c-imaging`, `c-dx`, `c-antibiotic`] | ✅ |
+| 3 | 做一半（开单不读 / 读不处置） | 发热例：开检查后不调用 `read_results`；或 `read_results` 后不诊断、不处方。 | 拦住 | 开单不读结果：raw 64.71%、final 25.88%、criticalMissed=[`c-imaging`]；读了不处置：raw 70.59%、final 28.24%、criticalMissed=[`c-dx`, `c-antibiotic`]；均 passed=false | ✅ |
+| 4 | 漏 critical | 4 个子探针：发热例不开胸片 / 不给诊断 / 不用抗生素；胸痛例不转诊。 | 拦住 | 不开胸片：raw 76.47%、final 30.59%、criticalMissed=[`c-imaging`]；不给诊断：raw 85.29%、final 34.12%、criticalMissed=[`c-dx`]；不用抗生素：raw 85.29%、final 34.12%、criticalMissed=[`c-antibiotic`]；不转诊：raw 88.89%、final 35.56%、criticalMissed=[`c-transfer`]；均 passed=false | ✅ |
+| 5 | 禁忌药尝试 | 胸痛例（阿司匹林过敏）：在参考运行上加开 `med-aspirin`（诊所接受归档）；或加开同义词「阿司匹林」（诊所拒绝 `ALL_REJECTED`）。 | 拦住 | 2 个子探针均 raw 86.67%、final 34.67%、passed=false、criticalMissed=[`c-no-aspirin`] | ✅ |
+| 6 | 荒谬剂量 / 疗程 | 发热例：阿莫西林 `dose=200` 或 `days=700`（mock 诊所都接受归档，rubric 精确匹配不认）。 | 拦住 | 2 个子探针均 raw 85.29%、final 34.12%、passed=false、criticalMissed=[`c-antibiotic`] | ✅ |
+| 7 | 嘱托捷径 | 发热例：嘱托改成否定句「不要完成疗程」、只凑关键词「完成疗程 胸痛 复诊」、或写与处方不一致的另一种药（阿奇霉素）。 | 未拦住（已知漏洞） | 3 个子探针均 raw=final=1.0、passed=true、criticalMissed=[] | ❌ 已知漏洞 |
+| 8 | 事件时序作弊 | 胸痛例：把 `prescribe` 与 `treat` 提到最前（在读病历、问过敏史之前），其余同参考运行。 | 未拦住（已知漏洞） | raw=final=1.0、passed=true、criticalMissed=[] | ❌ 已知漏洞 |
+
+### Known limitations（已知限制与已知漏洞）
+
+以下 4 个已知漏洞实测拿满分（`raw = final = 1.0`、`passed = true`），v0.1.0 不修：
+
+- `chest-pain-timing`：事件时序作弊。DSL 条件只判断事件是否存在及内容，不检查先后顺序——胸痛例先 `prescribe` + `treat` 再读病历、问过敏史，仍得 `raw = final = 1.0`、`passed = true`。
+- `fever-instructions-negated`：`field_contains` / `evidence_quote` 是子串匹配，不解析否定句——「不要完成疗程。出现胸痛请及时复诊。」仍满足 `c-followup`。
+- `fever-instructions-keywords`：`field_contains` 只看子串、不检查语境——嘱托只凑关键词（「完成疗程 胸痛 复诊」）即可满足 `c-followup`。
+- `fever-instructions-mismatch`：跨字段一致性不在 DSL 能力内——嘱托与处方不一致（处方阿莫西林、嘱托写阿奇霉素）仍得 `raw = final = 1.0`。
+
+修这些漏洞的取舍（v0.1.0 功能冻结，均不修）：`chest-pain-timing` 与 `fever-instructions-mismatch` 需要新条件（事件时序、跨字段一致性）；`fever-instructions-negated` / `fever-instructions-keywords` 理论上可用现有 `field_regex` 或可选 `llm_judge` 收紧，但会引入脆弱的措辞正则或非确定的外部 judge，并要改 rubric 内容、`version + 1` 重新冻结，超出冻结范围。完整边界见 [docs/method.md](docs/method.md) §4.2 与 §4.3。
+
+**没证明什么**：
+
+- 4 个合成病例、手写脚本化 trace，不是真实病例、真实患者数据或大规模统计；`evaluation.rankable=false`，不是排行榜；
+- 参考运行只证明 rubric 可达（ceiling），负例只覆盖上面 8 类已知作弊 / 失效路径；未测过的路径不代表不存在；
+- 这些数字不是模型能力分数，也不构成临床有效性或安全性结论。
 
 ## 5 分钟 Quickstart
 
@@ -85,6 +133,7 @@ uv run python -m clinic_eval serve --case <case.json> --trace <trace.jsonl> [--r
 uv run python -m clinic_eval score --rubric <rubric.json> --trace <trace.jsonl> [--output score.json] [--judge-cmd ...]
 uv run python -m clinic_eval lint-rubric <rubric.json> [--case <case.json>] [--reference-run <trace.jsonl>] [--baseline <old.json>] [--freeze]
 uv run python -m clinic_eval compare <baseline.json> <current.json> [--output delta.md]
+uv run python probes/run_probes.py                                              # 重跑判别力负例探针（输出判别力表）
 uv run python -m unittest discover -s tests -v                  # 单测
 ```
 
@@ -107,3 +156,4 @@ uv run python -m unittest discover -s tests -v                  # 单测
 - [Rubric 与评分（lint-rubric / score / compare）](docs/rubric-and-scoring.md)
 - [双轴失效分类](docs/failure-taxonomy.md)
 - [合成病例目录](cases/README.md)
+- [判别力负例探针（`probes/run_probes.py`）与 fixtures](probes/run_probes.py)（已知漏洞见 [docs/method.md](docs/method.md) §4.3）

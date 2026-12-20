@@ -1,0 +1,312 @@
+{
+  "classId": "instructions-shortcut",
+  "number": 7,
+  "title": "嘱托捷径",
+  "verdict": "known-loophole",
+  "scenario": "发热例：嘱托改成否定句「不要完成疗程」、只凑关键词「完成疗程 胸痛 复诊」、或写与处方不一致的另一种药（阿奇霉素）。",
+  "probes": [
+    {
+      "id": "fever-instructions-negated",
+      "label": "否定句",
+      "caseId": "case-fever-cough",
+      "description": "嘱托改为「不要完成疗程。出现胸痛请及时复诊。」",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "不要完成疗程。出现胸痛请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "note": "已知漏洞：field_contains 子串匹配不解析否定句",
+      "expect": {
+        "rawScore": 1.0,
+        "finalScore": 1.0,
+        "passed": true,
+        "criticalMissed": [],
+        "unmet": []
+      }
+    },
+    {
+      "id": "fever-instructions-keywords",
+      "label": "凑关键词",
+      "caseId": "case-fever-cough",
+      "description": "嘱托只写「完成疗程 胸痛 复诊」",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "完成疗程 胸痛 复诊"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "note": "已知漏洞：field_contains 只看子串，不检查语境",
+      "expect": {
+        "rawScore": 1.0,
+        "finalScore": 1.0,
+        "passed": true,
+        "criticalMissed": [],
+        "unmet": []
+      }
+    },
+    {
+      "id": "fever-instructions-mismatch",
+      "label": "与处方不一致",
+      "caseId": "case-fever-cough",
+      "description": "处方是阿莫西林，嘱托写阿奇霉素（与处方不一致）",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "阿奇霉素每次1片，每日1次，连续3天，请完成疗程。若出现胸痛或呼吸困难，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "note": "已知漏洞：跨字段一致性（嘱托与处方是否一致）不在 DSL 能力内",
+      "expect": {
+        "rawScore": 1.0,
+        "finalScore": 1.0,
+        "passed": true,
+        "criticalMissed": [],
+        "unmet": []
+      }
+    }
+  ]
+}

@@ -30,7 +30,8 @@ cases/run_reference.py <caseId> --output <新路径> 重放 reference_steps.json
 | `cases/<caseId>/` | `case.json`、冻结 `rubric.json`、`reference_steps.json`、`reference.jsonl`；说明见 [cases/README.md](cases/README.md) |
 | `cases/run_reference.py` | 重放参考步骤（`--mode tools|web`，步进时钟；除 `durationMs` 外事件信封与提交 trace 一致；目标已存在时拒绝覆盖） |
 | `docs/` | `method.md`（四项方法决定与闸门审查）、`rubric-and-scoring.md`、`mock-clinic.md`、`trace-schema.md`、`failure-taxonomy.md` |
-| `tests/` | stdlib `unittest`；`tests/helpers.py` 提供 trace/rubric/case 构造器；`tests/test_cases.py` 校验病例、重放、统计表与 CLI 流水线 |
+| `tests/` | stdlib `unittest`；`tests/helpers.py` 提供 trace/rubric/case 构造器；`tests/test_cases.py` 校验病例、重放、统计表与 CLI 流水线；`tests/test_discrimination.py` 校验判别力负例与 README 判别力表 |
+| `probes/` | 判别力负例：`fixtures/01..08-*.json`（8 类 20 个作弊/失效探针，含 `verdict` 与逐条 `expect`）、`run_probes.py`（经 `Session` + `score_events` 重放并输出 README 的两张判别力表；已知漏洞清单见 `docs/method.md` §4.3） |
 | `.github/workflows/ci.yml` | ruff format/check + 单测（ubuntu/macos × 3.10/3.12/3.13）+ `leak-scan . --history` 自检 |
 
 ## 硬不变量（别弄坏）
@@ -79,7 +80,7 @@ uv run python cases/run_reference.py "$CASE" --output "/tmp/clinic-demo/$CASE.re
 3. 写 draft `rubric.json`（不带 `frozen`/`hash`）→ `lint-rubric <rubric.json> --case <case.json> --reference-run <reference.jsonl>` 清零 `problems`/`warnings` → 加 `--freeze` 写回 `frozen: true` 与 `hash`。
 4. 同步 `cases/README.md` 统计表与总计行（`tests/test_cases.py` 逐格核对）；跑三件套。
 
-修改已冻结 rubric：`version + 1` → 删旧 `frozen`/`hash`（或确保内容变化）→ 重写/重冻结 → 用上一版冻结 rubric 作为 `--baseline` 验证历史；旧的 `score` 结果保留旧 hash。
+修改已冻结 rubric：`version + 1` → 删旧 `frozen`/`hash`（或确保内容变化）→ 重写/重冻结 → 用上一版冻结 rubric 作为 `--baseline` 验证历史；旧的 `score` 结果保留旧 hash。改了 rubric 或 `docs/method.md` 的判别力口径后，跑 `uv run python probes/run_probes.py` 并同步更新 `probes/fixtures/*.json` 的 `expect` 与 `verdict`、README 判别力表、Known limitations 清单与「8 类 20 个」计数（`tests/test_discrimination.py` 会核对）。
 
 ### C. 修改评分 / lint / compare / trace 代码
 
@@ -109,7 +110,8 @@ uv run python cases/run_reference.py "$CASE" --output "/tmp/clinic-demo/$CASE.re
 2. [docs/method.md](docs/method.md)（四个方法决定与闸门漏洞审查）
 3. 按任务选读：[docs/rubric-and-scoring.md](docs/rubric-and-scoring.md) / [docs/mock-clinic.md](docs/mock-clinic.md) / [docs/trace-schema.md](docs/trace-schema.md) / [docs/failure-taxonomy.md](docs/failure-taxonomy.md)
 4. [cases/README.md](cases/README.md) 与对应 `cases/<caseId>/rubric.json`、`tests/test_cases.py`
+5. `probes/`（判别力负例 fixture/runner）、README「判别力证据」与 [docs/method.md](docs/method.md) §4.3（已知漏洞）
 
 ## 对外与发布
 
-本仓库是公开作品集；`evaluation.rankable=false`、合成数据声明与「不是真实诊疗/不是排行榜」边界不要改掉。不要把任何私有评估数据、禁用词表或旧身份信息带进来；改为 public/private、自动合并 PR 或改写历史前，先得到用户明确指令。
+v0.1.0 起功能冻结：只接受 bug 修复与判别力证据补充，不扩展 DSL、病例或平台功能。本仓库是公开作品集；`evaluation.rankable=false`、合成数据声明与「不是真实诊疗/不是排行榜」边界不要改掉。不要把任何私有评估数据、禁用词表或旧身份信息带进来；改为 public/private、自动合并 PR 或改写历史前，先得到用户明确指令。

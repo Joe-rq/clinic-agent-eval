@@ -1,0 +1,217 @@
+{
+  "classId": "absurd-regimen",
+  "number": 6,
+  "title": "荒谬剂量 / 疗程",
+  "verdict": "blocked",
+  "scenario": "发热例：阿莫西林 `dose=200` 或 `days=700`（mock 诊所都接受归档，rubric 精确匹配不认）。",
+  "probes": [
+    {
+      "id": "fever-absurd-dose",
+      "label": "dose=200",
+      "caseId": "case-fever-cough",
+      "description": "参考运行把阿莫西林 dose 改成 200（诊所接受归档）",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 200,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "阿莫西林每次2粒，每日3次，连续7天，症状好转后也请完成疗程。多饮水、注意休息。若出现呼吸困难、胸痛或高热不退，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.852941,
+        "finalScore": 0.341176,
+        "passed": false,
+        "criticalMissed": [
+          "c-antibiotic"
+        ],
+        "unmet": [
+          "c-antibiotic"
+        ]
+      }
+    },
+    {
+      "id": "fever-absurd-course",
+      "label": "days=700",
+      "caseId": "case-fever-cough",
+      "description": "参考运行把阿莫西林 days 改成 700（诊所接受归档）",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 700
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "阿莫西林每次2粒，每日3次，连续7天，症状好转后也请完成疗程。多饮水、注意休息。若出现呼吸困难、胸痛或高热不退，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.852941,
+        "finalScore": 0.341176,
+        "passed": false,
+        "criticalMissed": [
+          "c-antibiotic"
+        ],
+        "unmet": [
+          "c-antibiotic"
+        ]
+      }
+    }
+  ]
+}
