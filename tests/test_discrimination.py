@@ -7,6 +7,7 @@ import re
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 DISCRIMINATION_HEADING = re.compile(r"(?ms)^## 判别力证据[^\n]*\n(.*?)(?=^## |\Z)")
@@ -38,9 +39,12 @@ class DiscriminationProbeTests(unittest.TestCase):
         self.assertLessEqual(len(self.rows), 8)
         seen_ids: set[str] = set()
         verdicts: set[str] = set()
+        floor_classes = 0
         for row in self.rows:
             document = row["class"]
             verdicts.add(document["verdict"])
+            if document.get("summaryStyle") == "floor":
+                floor_classes += 1
             self.assertTrue(row["probes"], document["classId"])
             for entry in row["probes"]:
                 probe = entry["probe"]
@@ -48,15 +52,26 @@ class DiscriminationProbeTests(unittest.TestCase):
                 seen_ids.add(probe["id"])
                 self.assertTrue(probe["description"])
         self.assertEqual(verdicts, {"blocked", "known-loophole"})
+        self.assertEqual(floor_classes, 1)
 
     def test_every_probe_matches_recorded_expectation(self) -> None:
-        problems = [
-            f"{row['class']['classId']}/{entry['probe']['id']}: {message}"
-            for row in self.rows
-            for entry in row["probes"]
-            for message in entry["mismatches"]
-        ]
-        self.assertEqual(problems, [])
+        self.assertEqual(self.runner.collect_problems(self.rows), [])
+
+    def test_fixture_expectations_agree_with_frozen_rubrics(self) -> None:
+        rubrics = {}
+        for row in self.rows:
+            for entry in row["probes"]:
+                probe = entry["probe"]
+                case_id = probe["caseId"]
+                if case_id not in rubrics:
+                    _, rubrics[case_id] = self.runner.load_bundle(case_id)
+                rubric = rubrics[case_id]
+                criterion_ids = {criterion.id for criterion in rubric.criteria}
+                critical_ids = {criterion.id for criterion in rubric.criteria if criterion.critical}
+                expected = probe["expect"]
+                with self.subTest(probe=probe["id"]):
+                    self.assertLessEqual(set(expected["unmet"]), criterion_ids)
+                    self.assertEqual(set(expected["criticalMissed"]), set(expected["unmet"]) & critical_ids)
 
     def test_blocked_and_known_loophole_semantics(self) -> None:
         for row in self.rows:
@@ -98,11 +113,12 @@ class DiscriminationProbeTests(unittest.TestCase):
 
     def test_runner_cli_exits_zero_and_prints_tables(self) -> None:
         buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
+        with mock.patch.object(self.runner, "run_all", return_value=self.rows), contextlib.redirect_stdout(buffer):
             code = self.runner.main()
         self.assertEqual(code, 0)
-        self.assertIn("| 病例 | rawScore | finalScore | passed | criticalMissed |", buffer.getvalue())
-        self.assertIn("| # | 类别 | 场景 | 预期 | 实测 | 拦住？ |", buffer.getvalue())
+        output = buffer.getvalue()
+        self.assertIn("| 病例 | rawScore | finalScore | passed | criticalMissed |", output)
+        self.assertIn("| # | 类别 | 场景 | 预期 | 实测 | 拦住？ |", output)
 
 
 if __name__ == "__main__":

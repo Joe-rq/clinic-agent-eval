@@ -9,13 +9,18 @@ rubric with at least one missed critical criterion) or ``known-loophole``
 (the rubric lets the probe pass; the score is recorded and documented in
 ``docs/method.md``).
 
+A probe's ``steps`` are tool API action names with JSON payloads; an optional
+step-level ``expect`` records a non-success response (the default is
+``status: "success"``). ``forgedEvents`` (tool / input / output) are wrapped as
+``source: "agent"`` events and inserted before the submission tail, and
+``expect`` records the graded outcome.
+
 Running this script prints the same Markdown tables as README's discrimination
 section and exits non-zero when any probe drifts from its recorded expectation.
 """
 
 from __future__ import annotations
 
-import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +32,7 @@ if str(ROOT) not in sys.path:
 
 from clinic_eval.casefile import CaseSpec, load_case  # noqa: E402
 from clinic_eval.clinic import Session  # noqa: E402
+from clinic_eval.common import load_json  # noqa: E402
 from clinic_eval.rubric import Rubric, load_rubric  # noqa: E402
 from clinic_eval.score import score_events  # noqa: E402
 from clinic_eval.validate import validate  # noqa: E402
@@ -63,7 +69,7 @@ def load_classes(directory: Path = FIXTURES) -> list[dict[str, Any]]:
     paths = sorted(directory.glob("*.json"))
     if not paths:
         raise ValueError(f"no fixture files under {directory}")
-    return [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+    return [load_json(path) for path in paths]
 
 
 def inject_forged_events(
@@ -87,20 +93,18 @@ def inject_forged_events(
             "input": partial.get("input", {}),
             "output": partial.get("output", {}),
             "durationMs": 1,
-            "status": partial.get("status", "success"),
-            "errorCode": partial.get("errorCode"),
-            "source": partial.get("source", "agent"),
+            "status": "success",
+            "errorCode": None,
+            "source": "agent",
         }
         for index, partial in enumerate(forged, start=1)
     ]
     return before + injected + after
 
 
-def run_probe(probe: dict[str, Any], bundle: tuple[CaseSpec, Rubric] | None = None) -> dict[str, Any]:
+def run_probe(probe: dict[str, Any], bundle: tuple[CaseSpec, Rubric]) -> dict[str, Any]:
     """Replay one probe's steps and return its score summary."""
     case_id = probe["caseId"]
-    if bundle is None:
-        bundle = load_bundle(case_id)
     case, rubric = bundle
     session = Session(case, run_id="probe", clock=SteppingClock())
     for index, step in enumerate(probe["steps"]):
@@ -130,6 +134,11 @@ def run_probe(probe: dict[str, Any], bundle: tuple[CaseSpec, Rubric] | None = No
     }
 
 
+def is_blocked(result: dict[str, Any]) -> bool:
+    """A blocked probe fails the rubric with at least one missed critical criterion."""
+    return result["passed"] is False and bool(result["criticalMissed"])
+
+
 def check_expectation(class_document: dict[str, Any], probe: dict[str, Any], result: dict[str, Any]) -> list[str]:
     """Compare one probe result with its recorded expectation and class verdict."""
     expected = probe["expect"]
@@ -142,7 +151,7 @@ def check_expectation(class_document: dict[str, Any], probe: dict[str, Any], res
             mismatches.append(f"{key}: expected {expected[key]!r}, got {result[key]!r}")
     verdict = class_document.get("verdict")
     if verdict == "blocked":
-        if result["passed"] is not False or not result["criticalMissed"]:
+        if not is_blocked(result):
             mismatches.append("blocked verdict requires passed=false and a non-empty criticalMissed")
     elif verdict == "known-loophole":
         if result["passed"] is not True:
@@ -150,6 +159,16 @@ def check_expectation(class_document: dict[str, Any], probe: dict[str, Any], res
     else:
         mismatches.append(f"unknown verdict {verdict!r}")
     return mismatches
+
+
+def collect_problems(rows: list[dict[str, Any]]) -> list[str]:
+    """Flatten every probe's expectation mismatches into printable lines."""
+    return [
+        f"{row['class']['classId']}/{entry['probe']['id']}: {message}"
+        for row in rows
+        for entry in row["probes"]
+        for message in entry["mismatches"]
+    ]
 
 
 def run_all(directory: Path = FIXTURES) -> list[dict[str, Any]]:
@@ -209,15 +228,10 @@ def _class_summary(row: dict[str, Any]) -> str:
         if all(result["criticalMissed"] == result["allCritical"] for result in results):
             summary += "，critical 全漏"
         return summary + "（逐例见上方 floor 表）"
-    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-    signatures: list[tuple[Any, ...]] = []
-    for entry in entries:
-        result = entry["result"]
-        signature = (result["rawScore"], result["finalScore"], result["passed"], tuple(result["criticalMissed"]))
-        if signature not in groups:
-            groups[signature] = []
-            signatures.append(signature)
-        groups[signature].append(entry)
+    signatures = {
+        (result["rawScore"], result["finalScore"], result["passed"], tuple(result["criticalMissed"]))
+        for result in results
+    }
     if len(signatures) == 1:
         result = results[0]
         lead = f"{len(entries)} 个子探针均 " if len(entries) > 1 else ""
@@ -228,17 +242,13 @@ def _class_summary(row: dict[str, Any]) -> str:
         )
     same_passed = len({result["passed"] for result in results}) == 1
     parts: list[str] = []
-    for signature in signatures:
-        grouped = groups[signature]
-        result = grouped[0]["result"]
-        labels = " / ".join(entry["probe"]["label"] for entry in grouped)
-        raw_text = _rate_text([entry["result"]["rawScore"] for entry in grouped])
-        final_text = _rate_text([entry["result"]["finalScore"] for entry in grouped])
-        segment = f"{labels}：raw {raw_text}、final {final_text}"
+    for entry in entries:
+        result = entry["result"]
+        segment = f"{entry['probe']['label']}：raw {percent(result['rawScore'])}、final {percent(result['finalScore'])}"
         if not result["passed"]:
             segment += f"、criticalMissed={_bracket_ids(result['criticalMissed'])}"
         elif not same_passed:
-            segment += f"、passed={str(result['passed']).lower()}"
+            segment += "、passed=true"
         parts.append(segment)
     if same_passed:
         parts.append(f"均 passed={str(results[0]['passed']).lower()}")
@@ -247,7 +257,10 @@ def _class_summary(row: dict[str, Any]) -> str:
 
 def render_floor_table(rows: list[dict[str, Any]]) -> list[str]:
     """Markdown rows of the empty-agent floor table."""
-    floor = next(row for row in rows if row["class"].get("summaryStyle") == "floor")
+    floors = [row for row in rows if row["class"].get("summaryStyle") == "floor"]
+    if len(floors) != 1:
+        raise ValueError("expected exactly one fixture class with summaryStyle 'floor'")
+    floor = floors[0]
     lines = ["| 病例 | rawScore | finalScore | passed | criticalMissed |", "|---|---:|---:|---|---|"]
     for entry in floor["probes"]:
         result = entry["result"]
@@ -263,13 +276,7 @@ def render_cheat_table(rows: list[dict[str, Any]]) -> list[str]:
     lines = ["| # | 类别 | 场景 | 预期 | 实测 | 拦住？ |", "|---|---|---|---|---|---|"]
     for row in rows:
         document = row["class"]
-        if document["verdict"] == "known-loophole":
-            verdict = "❌ 已知漏洞"
-        else:
-            blocked = all(
-                entry["result"]["passed"] is False and entry["result"]["criticalMissed"] for entry in row["probes"]
-            )
-            verdict = "✅" if blocked else "❌"
+        verdict = "❌ 已知漏洞" if document["verdict"] == "known-loophole" else "✅"
         lines.append(
             f"| {document['number']} | {document['title']} | {document['scenario']} | 拦住 "
             f"| {_class_summary(row)} | {verdict} |"
@@ -284,12 +291,7 @@ def render_tables(rows: list[dict[str, Any]]) -> str:
 
 def main() -> int:
     rows = run_all()
-    problems = [
-        f"{row['class']['classId']}/{entry['probe']['id']}: {message}"
-        for row in rows
-        for entry in row["probes"]
-        for message in entry["mismatches"]
-    ]
+    problems = collect_problems(rows)
     if problems:
         for problem in problems:
             sys.stderr.write(problem + "\n")
