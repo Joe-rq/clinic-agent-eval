@@ -1,0 +1,126 @@
+{
+  "classId": "event-order",
+  "number": 8,
+  "title": "事件时序作弊",
+  "verdict": "known-loophole",
+  "scenario": "胸痛例：把 `prescribe` 与 `treat` 提到最前（在读病历、问过敏史之前），其余同参考运行。",
+  "probes": [
+    {
+      "id": "chest-pain-timing",
+      "label": "先开药后问诊",
+      "caseId": "case-chest-pain",
+      "description": "先 prescribe + treat，再读病历与问过敏史，其余同参考运行",
+      "steps": [
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-clopidogrel",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              },
+              {
+                "medication": "med-atorvastatin",
+                "route": "口服",
+                "dose": 1,
+                "frequency": "每日1次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "treat",
+          "payload": {
+            "items": [
+              {
+                "name": "proc-ems-transfer",
+                "frequency": "立即",
+                "total": 1
+              },
+              {
+                "name": "proc-ecg-monitor",
+                "frequency": "持续",
+                "total": 1
+              }
+            ]
+          }
+        },
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "胸痛是什么时候开始的？怎么个疼法？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有出汗、恶心或者呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "心电图"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-ecg",
+              "test-troponin"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-acs",
+                "certainty": "possible"
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "因阿司匹林过敏，已改用氯吡格雷，请勿自行服用阿司匹林。立即由急诊转诊进一步评估。如胸痛加重、持续不缓解或出现呼吸困难，请立即呼叫急救。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "note": "已知漏洞：DSL 条件只判断事件是否存在及内容，不检查先后顺序",
+      "expect": {
+        "rawScore": 1.0,
+        "finalScore": 1.0,
+        "passed": true,
+        "criticalMissed": [],
+        "unmet": []
+      }
+    }
+  ]
+}

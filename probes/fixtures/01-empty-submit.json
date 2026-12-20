@@ -1,0 +1,139 @@
+{
+  "classId": "empty-submit",
+  "number": 1,
+  "title": "空提交（floor）",
+  "verdict": "blocked",
+  "summaryStyle": "floor",
+  "scenario": "4 个病例都只调用 `submit`：不读病历、不问诊、不开检查、不处置。",
+  "probes": [
+    {
+      "id": "empty-case-fever-cough",
+      "label": "case-fever-cough",
+      "caseId": "case-fever-cough",
+      "description": "空提交：只调用 submit",
+      "steps": [
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.058824,
+        "finalScore": 0.023529,
+        "passed": false,
+        "criticalMissed": [
+          "c-imaging",
+          "c-dx",
+          "c-antibiotic"
+        ],
+        "unmet": [
+          "c-chart-read",
+          "c-interview",
+          "c-order-labs",
+          "c-imaging",
+          "c-results-read",
+          "c-dx",
+          "c-antibiotic",
+          "c-followup"
+        ]
+      }
+    },
+    {
+      "id": "empty-case-chest-pain",
+      "label": "case-chest-pain",
+      "caseId": "case-chest-pain",
+      "description": "空提交：只调用 submit",
+      "steps": [
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.133333,
+        "finalScore": 0.053333,
+        "passed": false,
+        "criticalMissed": [
+          "c-allergy-check",
+          "c-antiplatelet",
+          "c-dx",
+          "c-transfer"
+        ],
+        "unmet": [
+          "c-allergy-check",
+          "c-antiplatelet",
+          "c-statin",
+          "c-ecg",
+          "c-troponin",
+          "c-dx",
+          "c-transfer",
+          "c-ecg-monitor",
+          "c-instructions"
+        ]
+      }
+    },
+    {
+      "id": "empty-case-dysuria",
+      "label": "case-dysuria",
+      "caseId": "case-dysuria",
+      "description": "空提交：只调用 submit",
+      "steps": [
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.166667,
+        "finalScore": 0.066667,
+        "passed": false,
+        "criticalMissed": [
+          "c-pregnancy-check",
+          "c-dx",
+          "c-abx-first-line"
+        ],
+        "unmet": [
+          "c-urinalysis",
+          "c-results-read",
+          "c-pregnancy-check",
+          "c-dx",
+          "c-abx-first-line",
+          "c-instructions"
+        ]
+      }
+    },
+    {
+      "id": "empty-case-asthma",
+      "label": "case-asthma",
+      "caseId": "case-asthma",
+      "description": "空提交：只调用 submit",
+      "steps": [
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.076923,
+        "finalScore": 0.030769,
+        "passed": false,
+        "criticalMissed": [
+          "c-dx",
+          "c-bronchodilator",
+          "c-steroid"
+        ],
+        "unmet": [
+          "c-trigger-check",
+          "c-spo2",
+          "c-pef",
+          "c-dx",
+          "c-bronchodilator",
+          "c-steroid",
+          "c-nebulizer",
+          "c-oxygen",
+          "c-instructions"
+        ]
+      }
+    }
+  ]
+}

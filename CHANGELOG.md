@@ -2,7 +2,9 @@
 
 本文件记录对外可见的改动，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+v0.1.0 是方法演示与回归 harness 的首个版本，**功能冻结**：后续改动只修 bug 或补判别力证据，不扩展 DSL、病例或平台功能。
+
+## [0.1.0] - 2026-12-20
 
 ### Added
 
@@ -24,6 +26,10 @@
 - `tests/test_cases.py`：校验病例数量、`rubricRef` / `referenceRun` 指向、冻结 hash、`lint-rubric` 无问题、参考运行通过 `validate`、重放 `reference_steps.json` 与提交 trace 逐事件一致（豁免 `durationMs`）、逐条判据满足且满分的 `score`、多路径判据比例、`cases/README.md` 统计表与 rubric 一致，并用 CLI 走通每例的 `validate` → `analyze` → `score` → `report` 流程。
 
 - Agent 上手层：根目录 `CLAUDE.md`（架构地图、硬不变量、验证三件套、常见任务与易错点）与项目技能 `.claude/skills/clinic-eval/SKILL.md`（按任务路由的工作流）；README 文档列表挂入口。
+- 判别力负例探针 `probes/`：8 类 20 个手写脚本化作弊/失效探针（`probes/fixtures/01..08-*.json`，fixture 写清步骤、`verdict`（`blocked` / `known-loophole`）与逐条 `expect`），`probes/run_probes.py` 经 mock 诊室 `Session` + `score_events` 重放并输出 README 的两张判别力表（空提交 floor 逐例表 + 每类一行的作弊/捷径表）；覆盖空提交、只说不动手与 `source: "agent"` 伪造事件、开单不读结果 / 读了不处置、漏 critical、禁忌药尝试（accepted 与同义词 rejected）、荒谬剂量 / 疗程、嘱托捷径（否定句 / 凑关键词 / 与处方不一致）与事件时序作弊；`tests/test_discrimination.py` 校验 fixture 期望、trace 合法性、已知漏洞写入 `docs/method.md` 与 README、README 表与探针输出逐行一致。
+- README 首屏「判别力证据：证明了什么 / 没证明什么」：Reference ceiling、Empty-agent floor（floor 非 0 的原因）、8 类作弊/捷径结果表、已知漏洞清单（`chest-pain-timing`、`fever-instructions-negated`、`fever-instructions-keywords`、`fever-instructions-mismatch`）与诚实边界（4 个合成病例、手写脚本化 trace、`evaluation.rankable=false`、不是模型能力或临床结论）。
+- `docs/method.md` §4.3「判别力负例探针与已知漏洞（v0.1.0 实测）」：被拦住的 6 类探针与 4 个已知漏洞的实测结论、根因（DSL 能力边界）及不修理由；`§4.2` 第 9 条与 `CLAUDE.md` 同步指向探针。
+- 版本与冻结：`CHANGELOG.md` 的 `[Unreleased]` 收口为 `[0.1.0] - 2026-12-20`；README 与 `CLAUDE.md` 声明 v0.1.0 功能冻结（后续只修 bug 或补判别力证据）；不改 rubric、不改 `clinic_eval/` 运行时代码。
 
 ### Changed (PR4)
 

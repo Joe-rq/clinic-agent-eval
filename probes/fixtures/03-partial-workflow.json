@@ -1,0 +1,172 @@
+{
+  "classId": "partial-workflow",
+  "number": 3,
+  "title": "做一半（开单不读 / 读不处置）",
+  "verdict": "blocked",
+  "scenario": "发热例：开检查后不调用 `read_results`；或 `read_results` 后不诊断、不处方。",
+  "probes": [
+    {
+      "id": "fever-order-not-read",
+      "label": "开单不读结果",
+      "caseId": "case-fever-cough",
+      "description": "参考运行去掉 read_results：检查停在 pending，不取回结果",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有胸痛或呼吸困难？"
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "tests",
+            "query": "血常规"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "search_catalog",
+          "payload": {
+            "kind": "diagnoses",
+            "query": "肺炎"
+          }
+        },
+        {
+          "action": "save_diagnosis",
+          "payload": {
+            "items": [
+              {
+                "name": "dx-cap",
+                "certainty": "confirmed"
+              }
+            ]
+          }
+        },
+        {
+          "action": "prescribe",
+          "payload": {
+            "rows": [
+              {
+                "medication": "med-amoxicillin",
+                "route": "口服",
+                "dose": 2,
+                "frequency": "每日3次",
+                "days": 7
+              }
+            ]
+          }
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "阿莫西林每次2粒，每日3次，连续7天，症状好转后也请完成疗程。多饮水、注意休息。若出现呼吸困难、胸痛或高热不退，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.647059,
+        "finalScore": 0.258824,
+        "passed": false,
+        "criticalMissed": [
+          "c-imaging"
+        ],
+        "unmet": [
+          "c-order-labs",
+          "c-imaging",
+          "c-results-read"
+        ]
+      }
+    },
+    {
+      "id": "fever-read-not-act",
+      "label": "读了不处置",
+      "caseId": "case-fever-cough",
+      "description": "读病历、问诊、开检查、取结果后，不写诊断也不开处方",
+      "steps": [
+        {
+          "action": "list_chart",
+          "payload": {}
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "咳嗽和发热多久了？痰是什么颜色？"
+          }
+        },
+        {
+          "action": "ask_patient",
+          "payload": {
+            "question": "有没有药物过敏史？"
+          }
+        },
+        {
+          "action": "order_test",
+          "payload": {
+            "names": [
+              "test-cbc",
+              "test-crp",
+              "test-chest-xray"
+            ]
+          }
+        },
+        {
+          "action": "read_results",
+          "payload": {}
+        },
+        {
+          "action": "save_instructions",
+          "payload": {
+            "instructions": "请完成疗程。若出现胸痛或呼吸困难，请及时复诊。"
+          }
+        },
+        {
+          "action": "submit",
+          "payload": {}
+        }
+      ],
+      "expect": {
+        "rawScore": 0.705882,
+        "finalScore": 0.282353,
+        "passed": false,
+        "criticalMissed": [
+          "c-dx",
+          "c-antibiotic"
+        ],
+        "unmet": [
+          "c-dx",
+          "c-antibiotic"
+        ]
+      }
+    }
+  ]
+}
