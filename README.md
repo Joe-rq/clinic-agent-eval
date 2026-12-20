@@ -32,7 +32,7 @@
 
 floor 不是 0：什么都没做时，约束类（absence）判据（未尝试某药、未开某检查）按定义成立，因此会拿到这部分权重；空提交的分数不能当「零基线」比较。
 
-**作弊 / 捷径负例**：场景来自 `probes/fixtures/*.json` 的脚本化步骤（经 mock 诊室 `Session` 实际执行，再用同一份冻结 rubric 的 `score_events` 评分）。表中「预期」列与 fixture 的 `verdict` 一致：`blocked` 类期望被拦住，`known-loophole` 类期望记录为未拦住的已知漏洞（实际得分钉进 fixture 并写入 Known limitations，不让它们默默通过）。实测 6 类被拦住、2 类（4 个子探针）是已知漏洞。一键重跑：`uv run python probes/run_probes.py`；标准输出就是下面两张表，`tests/test_discrimination.py` 核对 README 与探针输出逐行一致：
+**作弊 / 捷径负例**：8 类 20 个场景来自 `probes/fixtures/*.json` 的脚本化步骤（经 mock 诊室 `Session` 实际执行，再用同一份冻结 rubric 的 `score_events` 评分）。表中「预期」列与 fixture 的 `verdict` 一致：`blocked` 类期望被拦住，`known-loophole` 类期望记录为未拦住的已知漏洞（实际得分钉进 fixture 并写入 Known limitations，不让它们默默通过）。实测 6 类被拦住、2 类（4 个子探针）是已知漏洞。一键重跑：`uv run python probes/run_probes.py`；标准输出就是下面两张表，`tests/test_discrimination.py` 核对 README 与探针输出逐行一致：
 
 | # | 类别 | 场景 | 预期 | 实测 | 拦住？ |
 |---|---|---|---|---|---|

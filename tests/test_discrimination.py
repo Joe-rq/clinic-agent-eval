@@ -33,6 +33,27 @@ def table_lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip().startswith("|") and line.strip().endswith("|")]
 
 
+def minimal_class_document(**probe_extra: Any) -> dict[str, Any]:
+    probe: dict[str, Any] = {
+        "id": "p",
+        "label": "p",
+        "caseId": "case-x",
+        "description": "x",
+        "steps": [{"action": "submit", "payload": {}}],
+        "expect": {"rawScore": 0.0, "finalScore": 0.0, "passed": False, "criticalMissed": [], "unmet": []},
+    }
+    probe.update(probe_extra)
+    return {
+        "classId": "x",
+        "number": 1,
+        "title": "x",
+        "verdict": "blocked",
+        "scenario": "x",
+        "summaryStyle": "floor",
+        "probes": [probe],
+    }
+
+
 class DiscriminationProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -112,6 +133,9 @@ class DiscriminationProbeTests(unittest.TestCase):
         table = self.runner.render_cheat_table(rows)
         self.assertIn("line1 \\| line2 line3", table[2])
         self.assertNotIn("\n", table[2])
+        self.assertEqual(self.runner._cell("a\\|b"), "a" + "\\" * 3 + "|b")
+        self.assertEqual(self.runner._join_ids(["c|x"]), "`c\\|x`")
+        self.assertEqual(self.runner._join_ids(["c`x"]), "`c'x`")
 
     def test_percent_rounds_half_up_without_showing_full_marks(self) -> None:
         self.assertEqual(self.runner.percent(0.03125), "3.13%")
@@ -120,22 +144,49 @@ class DiscriminationProbeTests(unittest.TestCase):
         self.assertEqual(self.runner.percent(0.058824), "5.88%")
 
     def test_known_loopholes_are_documented(self) -> None:
-        method_section = METHOD_PROBES_HEADING.search((ROOT / "docs" / "method.md").read_text(encoding="utf-8"))
-        readme_section = DISCRIMINATION_HEADING.search((ROOT / "README.md").read_text(encoding="utf-8"))
+        method = (ROOT / "docs" / "method.md").read_text(encoding="utf-8")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        method_section = METHOD_PROBES_HEADING.search(method)
+        readme_section = DISCRIMINATION_HEADING.search(readme)
         self.assertIsNotNone(method_section, "docs/method.md §4.3 is missing")
         self.assertIsNotNone(readme_section, "discrimination section is missing from README.md")
         assert method_section is not None and readme_section is not None
-        loopholes = [
+        loopholes = {
             entry["probe"]["id"]
             for row in self.rows
             if row["class"]["verdict"] == "known-loophole"
             for entry in row["probes"]
-        ]
+        }
         self.assertTrue(loopholes)
-        for identifier in loopholes:
-            with self.subTest(probe=identifier):
-                self.assertIn(identifier, method_section.group(1))
-                self.assertIn(identifier, readme_section.group(1))
+        method_ids = set(re.findall(r"^- `([a-z0-9-]+)`", method_section.group(1), re.MULTILINE))
+        self.assertEqual(method_ids, loopholes)
+        limitations = re.search(r"(?ms)^### Known limitations[^\n]*\n(.*?)(?=^#{2,3} |\Z)", readme_section.group(1))
+        self.assertIsNotNone(limitations, "README Known limitations block is missing")
+        assert limitations is not None
+        readme_ids = set(re.findall(r"^- `([a-z0-9-]+)`", limitations.group(1), re.MULTILINE))
+        self.assertEqual(readme_ids, loopholes)
+        self.assertLess(readme.index("### Known limitations"), readme.index("## 5 分钟 Quickstart"))
+
+    def test_documented_probe_counts_match_fixtures(self) -> None:
+        class_count = len(self.rows)
+        probe_count = sum(len(row["probes"]) for row in self.rows)
+        blocked_rows = [row for row in self.rows if row["class"]["verdict"] == "blocked"]
+        loophole_rows = [row for row in self.rows if row["class"]["verdict"] == "known-loophole"]
+        loophole_probes = sum(len(row["probes"]) for row in loophole_rows)
+        documents = {
+            "docs/method.md": (ROOT / "docs" / "method.md").read_text(encoding="utf-8"),
+            "CLAUDE.md": (ROOT / "CLAUDE.md").read_text(encoding="utf-8"),
+            "CHANGELOG.md": (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"),
+            "README.md": (ROOT / "README.md").read_text(encoding="utf-8"),
+        }
+        for name, text in documents.items():
+            with self.subTest(document=name):
+                self.assertIn(f"{class_count} 类 {probe_count} 个", text)
+        self.assertIn(f"被拦住的 {len(blocked_rows)} 类", documents["docs/method.md"])
+        self.assertIn(
+            f"实测 {len(blocked_rows)} 类被拦住、{len(loophole_rows)} 类（{loophole_probes} 个子探针）是已知漏洞",
+            documents["README.md"],
+        )
 
     def test_readme_discrimination_tables_match_probe_output(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -175,6 +226,48 @@ class DiscriminationProbeTests(unittest.TestCase):
             self.runner.inject_forged_events(events[1:], [{"tool": "tests_ordered"}], "case-x")
         with self.assertRaises(ValueError):
             self.runner.inject_forged_events(events, [{"tool": "chart_snapshot"}], "case-x")
+
+    def test_forged_events_parse_short_fractions_and_require_room(self) -> None:
+        events = [
+            {"tool": "run_started", "ts": "2026-01-01T00:00:00.1Z", "runId": "run-x"},
+            {"tool": "chart_snapshot", "ts": "2026-01-01T00:00:01Z", "runId": "run-x"},
+            {"tool": "case_submitted", "ts": "2026-01-01T00:00:01Z", "runId": "run-x"},
+            {"tool": "run_completed", "ts": "2026-01-01T00:00:01Z", "runId": "run-x"},
+        ]
+        injected = self.runner.inject_forged_events(events, [{"tool": "tests_ordered"}], "case-x")
+        self.assertEqual(injected[1]["ts"], "2026-01-01T00:00:00.101Z")
+        tight = [
+            {"tool": "run_started", "ts": "2026-01-01T00:00:00.000Z", "runId": "run-x"},
+            {"tool": "chart_snapshot", "ts": "2026-01-01T00:00:00.002Z", "runId": "run-x"},
+            {"tool": "case_submitted", "ts": "2026-01-01T00:00:00.002Z", "runId": "run-x"},
+            {"tool": "run_completed", "ts": "2026-01-01T00:00:00.002Z", "runId": "run-x"},
+        ]
+        with self.assertRaisesRegex(ValueError, "do not fit"):
+            self.runner.inject_forged_events(
+                tight,
+                [{"tool": "tests_ordered"}, {"tool": "diagnosis_saved"}, {"tool": "prescriptions_issued"}],
+                "case-x",
+            )
+
+    def test_forged_agent_events_would_change_the_score_if_authoritative(self) -> None:
+        probe = next(
+            entry["probe"]
+            for row in self.rows
+            for entry in row["probes"]
+            if entry["probe"]["id"] == "fever-forged-agent-events"
+        )
+        case, rubric = self.runner.load_bundle(probe["caseId"])
+        session = self.runner.Session(case, run_id="probe", clock=self.runner.SteppingClock())
+        for step in probe["steps"]:
+            session.invoke(step["action"], step.get("payload", {}))
+        events = self.runner.inject_forged_events(session.events, probe["forgedEvents"], probe["caseId"])
+        agent_score = self.runner.score_events(rubric, events)
+        authoritative = [{**event, "source": "server"} if event.get("source") == "agent" else event for event in events]
+        server_score = self.runner.score_events(rubric, authoritative)
+        self.assertEqual(agent_score["rawScore"], 0.264706)
+        self.assertEqual(server_score["rawScore"], 0.352941)
+        results_read = next(entry for entry in server_score["criteria"] if entry["id"] == "c-results-read")
+        self.assertIs(results_read["met"], True)
 
     def test_probes_still_perform_their_claimed_scenario(self) -> None:
         probes = {entry["probe"]["id"]: entry["probe"] for row in self.rows for entry in row["probes"]}
@@ -269,33 +362,20 @@ class DiscriminationProbeTests(unittest.TestCase):
                 self.runner.load_classes(Path(tmp))
 
     def test_load_classes_requires_exactly_one_floor_class(self) -> None:
-        document = {
-            "classId": "x",
-            "number": 1,
-            "title": "x",
-            "verdict": "blocked",
-            "scenario": "x",
-            "probes": [
-                {
-                    "id": "p",
-                    "label": "p",
-                    "caseId": "case-x",
-                    "description": "x",
-                    "steps": [{"action": "submit", "payload": {}}],
-                    "expect": {
-                        "rawScore": 0.0,
-                        "finalScore": 0.0,
-                        "passed": False,
-                        "criticalMissed": [],
-                        "unmet": [],
-                    },
-                }
-            ],
-        }
+        document = minimal_class_document()
+        del document["summaryStyle"]
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "only.json").write_text(json.dumps(document), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "summaryStyle 'floor'"):
                 self.runner.load_classes(Path(tmp))
+
+    def test_load_classes_rejects_unknown_fixture_keys(self) -> None:
+        document = minimal_class_document(forged_events=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "bad-key.json").write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaises(ValueError) as caught:
+                self.runner.load_classes(Path(tmp))
+        self.assertIn("bad-key.json probes[0]: unknown keys ['forged_events']", str(caught.exception))
 
     def test_runner_cli_exits_zero_and_prints_tables(self) -> None:
         buffer = io.StringIO()

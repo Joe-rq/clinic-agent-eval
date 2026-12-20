@@ -35,7 +35,7 @@ if str(ROOT) not in sys.path:
 
 from clinic_eval.casefile import CaseSpec, load_case  # noqa: E402
 from clinic_eval.clinic import Session  # noqa: E402
-from clinic_eval.common import load_json  # noqa: E402
+from clinic_eval.common import load_json, try_parse_ts  # noqa: E402
 from clinic_eval.rubric import Rubric, load_rubric  # noqa: E402
 from clinic_eval.score import score_events  # noqa: E402
 from clinic_eval.validate import validate  # noqa: E402
@@ -48,6 +48,11 @@ PROBE_KEYS = ("id", "label", "caseId", "description", "steps", "expect")
 EXPECT_KEYS = ("rawScore", "finalScore", "passed", "criticalMissed", "unmet")
 VERDICTS = ("blocked", "known-loophole")
 FORBIDDEN_FORGED_TOOLS = frozenset({"run_started", "chart_snapshot", "case_submitted", "run_completed"})
+CLASS_OPTIONAL_KEYS = ("summaryStyle",)
+PROBE_OPTIONAL_KEYS = ("forgedEvents", "note")
+STEP_KEYS = ("action", "payload", "expect")
+STEP_EXPECT_KEYS = ("status", "errorCode")
+FORGED_KEYS = ("tool", "input", "output")
 
 
 class SteppingClock:
@@ -70,6 +75,12 @@ def load_bundle(case_id: str) -> tuple[CaseSpec, Rubric]:
         load_case(directory / "case.json"),
         load_rubric(directory / "rubric.json", verify_hash=True, require_frozen=True),
     )
+
+
+def _reject_unknown(mapping: dict[str, Any], allowed: tuple[str, ...], where: str) -> None:
+    unknown = sorted(key for key in mapping if key not in allowed)
+    if unknown:
+        raise ValueError(f"{where}: unknown keys {unknown}")
 
 
 def _validate_expect(expect: Any, where: str) -> None:
@@ -95,6 +106,7 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
     """Check one fixture document's shape; errors name the fixture path."""
     if not isinstance(document, dict):
         raise ValueError(f"{source}: fixture must be a JSON object")
+    _reject_unknown(document, CLASS_KEYS + CLASS_OPTIONAL_KEYS, source)
     for key in CLASS_KEYS:
         if key not in document:
             raise ValueError(f"{source}: missing {key!r}")
@@ -119,6 +131,7 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
         where = f"{source} probes[{index}]"
         if not isinstance(probe, dict):
             raise ValueError(f"{where}: probe must be an object")
+        _reject_unknown(probe, PROBE_KEYS + PROBE_OPTIONAL_KEYS, where)
         for key in PROBE_KEYS:
             if key not in probe:
                 raise ValueError(f"{where}: missing {key!r}")
@@ -126,6 +139,8 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
             value = probe[key]
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{where}: {key} must be a non-empty string")
+        if "note" in probe and (not isinstance(probe["note"], str) or not probe["note"].strip()):
+            raise ValueError(f"{where}: note must be a non-empty string")
         where = f"{source} probe {probe['id']!r}"
         if probe["label"] in labels:
             raise ValueError(f"{where}: duplicate probe label {probe['label']!r}")
@@ -137,6 +152,7 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
             step_where = f"{where} steps[{step_index}]"
             if not isinstance(step, dict):
                 raise ValueError(f"{step_where}: step must be an object")
+            _reject_unknown(step, STEP_KEYS, step_where)
             if not isinstance(step.get("action"), str) or not step["action"].strip():
                 raise ValueError(f"{step_where}: action must be a non-empty string")
             if "payload" in step and not isinstance(step["payload"], dict):
@@ -145,6 +161,7 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
                 step_expect = step["expect"]
                 if not isinstance(step_expect, dict) or not isinstance(step_expect.get("status"), str):
                     raise ValueError(f"{step_where}: expect must be an object with a string status")
+                _reject_unknown(step_expect, STEP_EXPECT_KEYS, step_where)
                 code = step_expect.get("errorCode")
                 if code is not None and not isinstance(code, str):
                     raise ValueError(f"{step_where}: expect.errorCode must be a string or null")
@@ -154,7 +171,10 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
                 raise ValueError(f"{where}: forgedEvents must be a non-empty list")
             for event_index, partial in enumerate(forged):
                 event_where = f"{where} forgedEvents[{event_index}]"
-                tool = partial.get("tool") if isinstance(partial, dict) else None
+                if not isinstance(partial, dict):
+                    raise ValueError(f"{event_where}: forged event must be an object")
+                _reject_unknown(partial, FORGED_KEYS, event_where)
+                tool = partial.get("tool")
                 if not isinstance(tool, str) or not tool:
                     raise ValueError(f"{event_where}: tool must be a non-empty string")
                 if tool in FORBIDDEN_FORGED_TOOLS:
@@ -205,10 +225,14 @@ def inject_forged_events(
     if tuple(event.get("tool") for event in after) != SUBMIT_TAIL:
         raise ValueError("forged events require the trace to end with the submit events")
     previous = before[-1]
-    if not isinstance(previous.get("ts"), str) or not isinstance(previous.get("runId"), str):
-        raise ValueError("previous event must carry ts and runId strings")
+    stamp = try_parse_ts(previous.get("ts"))
+    if stamp is None or not isinstance(previous.get("runId"), str):
+        raise ValueError("previous event must carry an RFC 3339 ts and a runId string")
+    next_stamp = try_parse_ts(after[0].get("ts"))
+    if next_stamp is None:
+        raise ValueError("chart_snapshot event must carry an RFC 3339 ts")
     used_action_ids = {event.get("actionId") for event in events if isinstance(event, dict)}
-    stamp = datetime.fromisoformat(previous["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
+    stamp = stamp.astimezone(timezone.utc)
     injected = []
     for index, partial in enumerate(forged, start=1):
         tool = partial.get("tool")
@@ -219,6 +243,8 @@ def inject_forged_events(
             raise ValueError(f"forged actionId {action_id!r} collides with an existing event")
         used_action_ids.add(action_id)
         moment = stamp + timedelta(milliseconds=index)
+        if moment >= next_stamp:
+            raise ValueError("forged events do not fit between the previous event and the submit tail")
         injected.append(
             {
                 "ts": moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
@@ -253,6 +279,10 @@ def run_probe(probe: dict[str, Any], bundle: tuple[CaseSpec, Rubric]) -> dict[st
     events = session.events
     if probe.get("forgedEvents"):
         events = inject_forged_events(events, probe["forgedEvents"], case_id)
+    expected_forged = len(probe.get("forgedEvents", []))
+    agent_events = [event for event in events if event.get("source") == "agent"]
+    if len(agent_events) != expected_forged:
+        raise AssertionError(f"{probe['id']}: expected {expected_forged} agent-source events, got {len(agent_events)}")
     errors, warnings = validate(events)
     if errors or warnings:
         raise AssertionError(f"{probe['id']}: trace is not valid: errors={errors} warnings={warnings}")
@@ -336,12 +366,17 @@ def percent(value: float) -> str:
 
 
 def _cell(text: str) -> str:
-    """One Markdown table cell: fold newlines and escape pipes so the table never breaks."""
-    return " ".join(text.splitlines()).replace("|", "\\|")
+    """One Markdown table cell: fold newlines and escape backslashes and pipes safely."""
+    collapsed = " ".join(text.splitlines())
+    return collapsed.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _id_text(item: str) -> str:
+    return _cell(item).replace("`", "'")
 
 
 def _join_ids(ids: list[str]) -> str:
-    return ", ".join(f"`{item}`" for item in ids)
+    return ", ".join(f"`{_id_text(item)}`" for item in ids)
 
 
 def _bracket_ids(ids: list[str]) -> str:
