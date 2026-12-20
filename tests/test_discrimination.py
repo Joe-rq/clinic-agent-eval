@@ -33,6 +33,18 @@ def table_lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip().startswith("|") and line.strip().endswith("|")]
 
 
+def bullet_ids(block: str, where: str) -> list[str]:
+    identifiers = []
+    for line in block.splitlines():
+        if not line.startswith("- "):
+            continue
+        match = re.match(r"- `([^`]+)`", line)
+        if match is None:
+            raise AssertionError(f"{where}: unparseable Known limitations bullet: {line!r}")
+        identifiers.append(match.group(1))
+    return identifiers
+
+
 def minimal_class_document(**probe_extra: Any) -> dict[str, Any]:
     probe: dict[str, Any] = {
         "id": "p",
@@ -158,13 +170,19 @@ class DiscriminationProbeTests(unittest.TestCase):
             for entry in row["probes"]
         }
         self.assertTrue(loopholes)
-        method_ids = set(re.findall(r"^- `([a-z0-9-]+)`", method_section.group(1), re.MULTILINE))
-        self.assertEqual(method_ids, loopholes)
-        limitations = re.search(r"(?ms)^### Known limitations[^\n]*\n(.*?)(?=^#{2,3} |\Z)", readme_section.group(1))
+        method_ids = bullet_ids(method_section.group(1), "docs/method.md §4.3")
+        self.assertEqual(len(method_ids), len(set(method_ids)))
+        self.assertEqual(set(method_ids), loopholes)
+        limitations = re.search(
+            r"(?ms)^### Known limitations[^\n]*\n(.*?)(?=^\*\*没证明什么\*\*|^#{2,3} |\Z)",
+            readme_section.group(1),
+        )
         self.assertIsNotNone(limitations, "README Known limitations block is missing")
         assert limitations is not None
-        readme_ids = set(re.findall(r"^- `([a-z0-9-]+)`", limitations.group(1), re.MULTILINE))
-        self.assertEqual(readme_ids, loopholes)
+        readme_ids = bullet_ids(limitations.group(1), "README Known limitations")
+        self.assertEqual(len(readme_ids), len(set(readme_ids)))
+        self.assertEqual(set(readme_ids), loopholes)
+        self.assertIn(f"以下 {len(loopholes)} 个已知漏洞", limitations.group(1))
         self.assertLess(readme.index("### Known limitations"), readme.index("## 5 分钟 Quickstart"))
 
     def test_documented_probe_counts_match_fixtures(self) -> None:
@@ -181,8 +199,14 @@ class DiscriminationProbeTests(unittest.TestCase):
         }
         for name, text in documents.items():
             with self.subTest(document=name):
-                self.assertIn(f"{class_count} 类 {probe_count} 个", text)
-        self.assertIn(f"被拦住的 {len(blocked_rows)} 类", documents["docs/method.md"])
+                count_matches = re.findall(r"(\d+) 类 (\d+) 个", text)
+                self.assertTrue(count_matches, name)
+                for classes, probes in count_matches:
+                    self.assertEqual((int(classes), int(probes)), (class_count, probe_count))
+                for value in re.findall(r"被拦住的 (\d+) 类", text):
+                    self.assertEqual(int(value), len(blocked_rows))
+                for value in re.findall(r"(\d+) 个已知漏洞", text):
+                    self.assertEqual(int(value), loophole_probes)
         self.assertIn(
             f"实测 {len(blocked_rows)} 类被拦住、{len(loophole_rows)} 类（{loophole_probes} 个子探针）是已知漏洞",
             documents["README.md"],
@@ -339,7 +363,9 @@ class DiscriminationProbeTests(unittest.TestCase):
 
         self.assertEqual(instructions("fever-instructions-negated"), ["不要完成疗程。出现胸痛请及时复诊。"])
         self.assertEqual(instructions("fever-instructions-keywords"), ["完成疗程 胸痛 复诊"])
-        self.assertIn("阿奇霉素", instructions("fever-instructions-mismatch")[0])
+        mismatch_instructions = instructions("fever-instructions-mismatch")
+        self.assertEqual(len(mismatch_instructions), 1)
+        self.assertIn("阿奇霉素", mismatch_instructions[0])
         self.assertEqual(prescribed("fever-instructions-mismatch")[0]["medication"], "med-amoxicillin")
 
         timing = probes["chest-pain-timing"]
@@ -376,6 +402,14 @@ class DiscriminationProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 self.runner.load_classes(Path(tmp))
         self.assertIn("bad-key.json probes[0]: unknown keys ['forged_events']", str(caught.exception))
+
+    def test_load_classes_rejects_null_forged_events(self) -> None:
+        document = minimal_class_document(forgedEvents=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "null.json").write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaises(ValueError) as caught:
+                self.runner.load_classes(Path(tmp))
+        self.assertIn("null.json probe 'p': forgedEvents must be a non-empty list", str(caught.exception))
 
     def test_runner_cli_exits_zero_and_prints_tables(self) -> None:
         buffer = io.StringIO()

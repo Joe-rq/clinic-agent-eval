@@ -165,8 +165,8 @@ def validate_class_document(document: Any, source: str) -> dict[str, Any]:
                 code = step_expect.get("errorCode")
                 if code is not None and not isinstance(code, str):
                     raise ValueError(f"{step_where}: expect.errorCode must be a string or null")
-        forged = probe.get("forgedEvents")
-        if forged is not None:
+        if "forgedEvents" in probe:
+            forged = probe["forgedEvents"]
             if not isinstance(forged, list) or not forged:
                 raise ValueError(f"{where}: forgedEvents must be a non-empty list")
             for event_index, partial in enumerate(forged):
@@ -277,12 +277,12 @@ def run_probe(probe: dict[str, Any], bundle: tuple[CaseSpec, Rubric]) -> dict[st
                 f"status={response['status']!r} errorCode={response['errorCode']!r}"
             )
     events = session.events
-    if probe.get("forgedEvents"):
-        events = inject_forged_events(events, probe["forgedEvents"], case_id)
-    expected_forged = len(probe.get("forgedEvents", []))
+    forged = probe.get("forgedEvents") or []
+    if forged:
+        events = inject_forged_events(events, forged, case_id)
     agent_events = [event for event in events if event.get("source") == "agent"]
-    if len(agent_events) != expected_forged:
-        raise AssertionError(f"{probe['id']}: expected {expected_forged} agent-source events, got {len(agent_events)}")
+    if len(agent_events) != len(forged):
+        raise AssertionError(f"{probe['id']}: expected {len(forged)} agent-source events, got {len(agent_events)}")
     errors, warnings = validate(events)
     if errors or warnings:
         raise AssertionError(f"{probe['id']}: trace is not valid: errors={errors} warnings={warnings}")
