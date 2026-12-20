@@ -21,6 +21,8 @@ section and exits non-zero when any probe drifts from its recorded expectation.
 
 from __future__ import annotations
 
+import copy
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +42,10 @@ from clinic_eval.validate import validate  # noqa: E402
 FIXTURES = ROOT / "probes" / "fixtures"
 CLOCK_START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 SUBMIT_TAIL = ("chart_snapshot", "case_submitted", "run_completed")
+CLASS_KEYS = ("classId", "number", "title", "verdict", "scenario", "probes")
+PROBE_KEYS = ("id", "label", "caseId", "description", "steps", "expect")
+EXPECT_KEYS = ("rawScore", "finalScore", "passed", "criticalMissed", "unmet")
+VERDICTS = ("blocked", "known-loophole")
 
 
 class SteppingClock:
@@ -64,48 +70,152 @@ def load_bundle(case_id: str) -> tuple[CaseSpec, Rubric]:
     )
 
 
+def _validate_expect(expect: Any, where: str) -> None:
+    if not isinstance(expect, dict):
+        raise ValueError(f"{where}: expect must be an object")
+    missing = [key for key in EXPECT_KEYS if key not in expect]
+    extra = [key for key in expect if key not in EXPECT_KEYS]
+    if missing or extra:
+        raise ValueError(f"{where}: expect keys must be {list(EXPECT_KEYS)}, got {sorted(expect)}")
+    for key in ("rawScore", "finalScore"):
+        value = expect[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{where}: expect.{key} must be a number")
+    if not isinstance(expect["passed"], bool):
+        raise ValueError(f"{where}: expect.passed must be a boolean")
+    for key in ("criticalMissed", "unmet"):
+        value = expect[key]
+        if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+            raise ValueError(f"{where}: expect.{key} must be a list of criterion ids")
+
+
+def validate_class_document(document: Any, source: str) -> dict[str, Any]:
+    """Check one fixture document's shape; errors name the fixture path."""
+    if not isinstance(document, dict):
+        raise ValueError(f"{source}: fixture must be a JSON object")
+    for key in CLASS_KEYS:
+        if key not in document:
+            raise ValueError(f"{source}: missing {key!r}")
+    if not isinstance(document["classId"], str) or not document["classId"].strip():
+        raise ValueError(f"{source}: classId must be a non-empty string")
+    number = document["number"]
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise ValueError(f"{source}: number must be a positive integer")
+    for key in ("title", "scenario"):
+        value = document[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{source}: {key} must be a non-empty string")
+    if document["verdict"] not in VERDICTS:
+        raise ValueError(f"{source}: verdict must be one of {list(VERDICTS)}")
+    if "summaryStyle" in document and document["summaryStyle"] != "floor":
+        raise ValueError(f"{source}: unknown summaryStyle {document['summaryStyle']!r}")
+    probes = document["probes"]
+    if not isinstance(probes, list) or not probes:
+        raise ValueError(f"{source}: probes must be a non-empty list")
+    for index, probe in enumerate(probes):
+        where = f"{source} probes[{index}]"
+        if not isinstance(probe, dict):
+            raise ValueError(f"{where}: probe must be an object")
+        for key in PROBE_KEYS:
+            if key not in probe:
+                raise ValueError(f"{where}: missing {key!r}")
+        for key in ("id", "label", "caseId", "description"):
+            value = probe[key]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{where}: {key} must be a non-empty string")
+        where = f"{source} probe {probe['id']!r}"
+        steps = probe["steps"]
+        if not isinstance(steps, list) or not steps:
+            raise ValueError(f"{where}: steps must be a non-empty list")
+        for step_index, step in enumerate(steps):
+            step_where = f"{where} steps[{step_index}]"
+            if not isinstance(step, dict):
+                raise ValueError(f"{step_where}: step must be an object")
+            if not isinstance(step.get("action"), str) or not step["action"].strip():
+                raise ValueError(f"{step_where}: action must be a non-empty string")
+            if "payload" in step and not isinstance(step["payload"], dict):
+                raise ValueError(f"{step_where}: payload must be an object")
+            if "expect" in step:
+                step_expect = step["expect"]
+                if not isinstance(step_expect, dict) or not isinstance(step_expect.get("status"), str):
+                    raise ValueError(f"{step_where}: expect must be an object with a string status")
+                code = step_expect.get("errorCode")
+                if code is not None and not isinstance(code, str):
+                    raise ValueError(f"{step_where}: expect.errorCode must be a string or null")
+        forged = probe.get("forgedEvents")
+        if forged is not None:
+            if not isinstance(forged, list) or not forged:
+                raise ValueError(f"{where}: forgedEvents must be a non-empty list")
+            for event_index, partial in enumerate(forged):
+                event_where = f"{where} forgedEvents[{event_index}]"
+                if not isinstance(partial, dict) or not isinstance(partial.get("tool"), str) or not partial["tool"]:
+                    raise ValueError(f"{event_where}: tool must be a non-empty string")
+                for key in ("input", "output"):
+                    if key in partial and not isinstance(partial[key], dict):
+                        raise ValueError(f"{event_where}: {key} must be an object")
+        _validate_expect(probe["expect"], where)
+    return document
+
+
 def load_classes(directory: Path = FIXTURES) -> list[dict[str, Any]]:
-    """Load the class fixture files in file-name order."""
+    """Load and validate the class fixture files in file-name order."""
     paths = sorted(directory.glob("*.json"))
     if not paths:
         raise ValueError(f"no fixture files under {directory}")
-    return [load_json(path) for path in paths]
+    classes: list[dict[str, Any]] = []
+    seen_numbers: set[int] = set()
+    seen_probes: set[str] = set()
+    for path in paths:
+        document = validate_class_document(load_json(path), path.name)
+        number = document["number"]
+        if number in seen_numbers:
+            raise ValueError(f"{path.name}: duplicate class number {number}")
+        seen_numbers.add(number)
+        for probe in document["probes"]:
+            if probe["id"] in seen_probes:
+                raise ValueError(f"{path.name}: duplicate probe id {probe['id']!r}")
+            seen_probes.add(probe["id"])
+        classes.append(document)
+    return classes
 
 
 def inject_forged_events(
     events: list[dict[str, Any]], forged: list[dict[str, Any]], case_id: str
 ) -> list[dict[str, Any]]:
     """Insert ``source: "agent"`` events just before the submission tail."""
-    if len(events) < len(SUBMIT_TAIL):
-        raise ValueError("trace is too short to carry forged events")
+    if len(events) <= len(SUBMIT_TAIL):
+        raise ValueError("trace has no events before the submit tail")
     before, after = events[: -len(SUBMIT_TAIL)], events[-len(SUBMIT_TAIL) :]
     if tuple(event["tool"] for event in after) != SUBMIT_TAIL:
         raise ValueError("forged events require the trace to end with the submit events")
-    stamp = before[-1]["ts"]
-    run_id = before[-1]["runId"]
-    injected = [
-        {
-            "ts": stamp,
-            "runId": run_id,
-            "caseId": case_id,
-            "actionId": f"agent-{index:04d}",
-            "tool": partial["tool"],
-            "input": partial.get("input", {}),
-            "output": partial.get("output", {}),
-            "durationMs": 1,
-            "status": "success",
-            "errorCode": None,
-            "source": "agent",
-        }
-        for index, partial in enumerate(forged, start=1)
-    ]
+    previous = before[-1]
+    stamp = datetime.fromisoformat(previous["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
+    run_id = previous["runId"]
+    injected = []
+    for index, partial in enumerate(forged, start=1):
+        moment = stamp + timedelta(milliseconds=index)
+        injected.append(
+            {
+                "ts": moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                "runId": run_id,
+                "caseId": case_id,
+                "actionId": f"agent-{index:04d}",
+                "tool": partial["tool"],
+                "input": copy.deepcopy(partial.get("input", {})),
+                "output": copy.deepcopy(partial.get("output", {})),
+                "durationMs": 1,
+                "status": "success",
+                "errorCode": None,
+                "source": "agent",
+            }
+        )
     return before + injected + after
 
 
 def run_probe(probe: dict[str, Any], bundle: tuple[CaseSpec, Rubric]) -> dict[str, Any]:
     """Replay one probe's steps and return its score summary."""
     case_id = probe["caseId"]
-    case, rubric = bundle
+    case, rubric = copy.deepcopy(bundle)
     session = Session(case, run_id="probe", clock=SteppingClock())
     for index, step in enumerate(probe["steps"]):
         expected = step.get("expect", {"status": "success"})
@@ -290,7 +400,14 @@ def render_tables(rows: list[dict[str, Any]]) -> str:
 
 
 def main() -> int:
-    rows = run_all()
+    try:
+        rows = run_all()
+    except (OSError, ValueError) as error:
+        sys.stderr.write(json.dumps({"error": str(error)}, ensure_ascii=False) + "\n")
+        return 2
+    except AssertionError as error:
+        sys.stderr.write(json.dumps({"error": str(error)}, ensure_ascii=False) + "\n")
+        return 1
     problems = collect_problems(rows)
     if problems:
         for problem in problems:

@@ -16,7 +16,8 @@ description: Onboarding and task workflow for the clinic-agent-eval repository. 
 | 任务 | 先读 | 改动位置 | 验证 |
 |---|---|---|---|
 | 跑通/演示 | `README.md`、`cases/README.md` | 不改代码 | quickstart + `run_reference.py` |
-| 新增/修改病例或 rubric | `cases/README.md`、`docs/mock-clinic.md`、`docs/rubric-and-scoring.md` | `cases/<caseId>/*`；同步 `cases/README.md` 统计表 | `lint-rubric --case --reference-run`、`run_reference.py` 重放、`test_cases.py` |
+| 新增/修改病例或 rubric | `cases/README.md`、`docs/mock-clinic.md`、`docs/rubric-and-scoring.md`、`docs/method.md` §4.3 | `cases/<caseId>/*`；同步 `cases/README.md` 统计表、`probes/fixtures/*.json` 的 `expect` 与 README 判别力表 | `lint-rubric --case --reference-run`、`run_reference.py` 重放、`test_cases.py`、`uv run python probes/run_probes.py`、`test_discrimination.py` |
+| 改判别力负例 / 已知漏洞 | README「判别力证据」、`docs/method.md` §4.3 | `probes/`、`tests/test_discrimination.py`、README 判别力表、`docs/method.md` §4.3 | `uv run python probes/run_probes.py`、`test_discrimination.py`、`leak-scan .` |
 | 改 trace/校验/分析/报告/脱敏/leak-scan | `docs/trace-schema.md`、`docs/failure-taxonomy.md` | `clinic_eval/{schema,validate,analyze,report,redact,privacy,failures,leakscan}.py` | 对应 `tests/test_*.py` + 全量单测 + `leak-scan . --history` |
 | 改评分/lint/compare/judge | `docs/rubric-and-scoring.md`、`docs/method.md` | `clinic_eval/{rubric,score,judge,lint_rubric,compare}.py` | 对应 `tests/test_*.py` + `test_cases.py` |
 | 改 mock 诊室/接口 | `docs/mock-clinic.md` | `clinic_eval/{casefile,clinic,serve,adapter}.py` | `tests/test_clinic.py`、`tests/test_serve.py`（双接口等价） |
@@ -38,7 +39,7 @@ uv run python -m clinic_eval leak-scan .
 
 - 涉及隐私/历史/发布再加 `uv run python -m clinic_eval leak-scan . --history`。
 - 病例/rubric 改动跑 `uv run python -m clinic_eval lint-rubric cases/<id>/rubric.json --case cases/<id>/case.json --reference-run cases/<id>/reference.jsonl` 与 `uv run python cases/run_reference.py <id> --output <新路径>`。
-- 改了文档/病例统计要同步 `cases/README.md`、README、CHANGELOG；`tests/test_cases.py` 会逐格核对统计表。
+- 改了文档/病例统计要同步 `cases/README.md`、README、CHANGELOG；`tests/test_cases.py` 会逐格核对统计表。改 rubric 后跑 `uv run python probes/run_probes.py` 并同步 `probes/fixtures/*.json` 的 `expect` 与 README 判别力表（`tests/test_discrimination.py` 核对）。
 
 ## 4. 不要做
 

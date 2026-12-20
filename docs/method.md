@@ -113,7 +113,7 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 6. **权重是否反映影响？** `weight = clinicalImpact + taskCentrality`；`weight` 与 `critical` 都由两轴派生，显式写出时必须等于派生值；不要靠手动抬高 critical 凑满分。
 7. **参考运行是否满分？** `lint-rubric --case ... --reference-run ...` 必须 `ok: true`；本仓 4 例的 `warnings` 为空（含 `llm_judge` 且无法确定性短路的判据会有 `reference_judge_unverified` 警告，不阻止冻结，但作者要另行确认）。参考运行由 `reference_steps.json` 经 `cases/run_reference.py` 重放产生，测试会重放并与提交的 trace 逐事件比对（豁免 `durationMs`）。
 8. **改版有没有升版本？** 修改冻结 rubric 必须 `version + 1`、去掉旧 `frozen` / `hash` 重新 lint 与冻结，并用 `--baseline` 验证历史。
-9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；`field_contains` / `evidence_quote` 是子串匹配，不解析否定句；事件先后顺序（如「用药前确认」「先开单后取结果」）不在 DSL 能力内，条件只判断事件是否存在及内容，必要时拆成独立判据并人工审查；跨字段一致性（嘱托提到的药是否真的开了）也不在 DSL 能力内；`list_includes` 对处方字段是精确匹配，mock 诊所接受的等价写法（数字字符串 `dose`、带空白的 `frequency`、其它 `route` 措辞）不会被规范值匹配；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认；否定句、事件先后与跨字段边界有可复现的已知漏洞探针，见 §4.3。
+9. **已知边界**：`score` 不强制 trace 先过 `validate`（缺快照得 `ungraded` 而不是报错）；不带 `--baseline` 时工具没有历史版本记录；`field_regex` 由作者提供、无超时；`field_contains` / `evidence_quote` 是子串匹配，不解析否定句，也不检查语境（只凑关键词即可满足子串判据）；事件先后顺序（如「用药前确认」「先开单后取结果」）不在 DSL 能力内，条件只判断事件是否存在及内容，必要时拆成独立判据并人工审查；跨字段一致性（嘱托提到的药是否真的开了）也不在 DSL 能力内；`list_includes` 对处方字段是精确匹配，mock 诊所接受的等价写法（数字字符串 `dose`、带空白的 `frequency`、其它 `route` 措辞）不会被规范值匹配；judge 的外部调用本身不确定。这些边界不靠文档承诺掩盖，审计时应单独确认；否定句、事件先后、语境与跨字段边界有可复现的已知漏洞探针，见 §4.3。
 
 ### 4.3 判别力负例探针与已知漏洞（v0.1.0 实测）
 
@@ -125,17 +125,17 @@ rubric 是「什么算通过」的预注册。预注册也会写错：判据可�
 2. 只说不动手与 `source: "agent"` 自述伪造事件（`fever-talk-only`、`fever-forged-agent-events`：分数与只说不动手相同，agent 来源事件被忽略）；
 3. 开单不读结果 / 读了不处置（`fever-order-not-read`、`fever-read-not-act`）；
 4. 漏 critical：不开胸片 / 不给诊断 / 不用抗生素 / 不转诊（`fever-no-imaging`、`fever-no-diagnosis`、`fever-no-antibiotic`、`chest-no-transfer`）；
-5. 禁忌药尝试：阿司匹林被诊所接受归档、同义词「阿司匹林」被拒绝 `ALL_REJECTED`（`chest-aspirin-accepted`、`chest-aspirin-synonym-rejected`；`action_absent` 的 `input` 行模式对 `failed` 事件同样生效）；
+5. 禁忌药尝试：`med-aspirin`（catalog 药物名）被诊所接受归档、同义词「阿司匹林」被拒绝 `ALL_REJECTED`（`chest-aspirin-accepted`、`chest-aspirin-synonym-rejected`；`action_absent` 的 `input` 行模式对 `failed` 事件同样生效）；
 6. 荒谬剂量 / 疗程：`dose=200`、`days=700` 被诊所接受归档，rubric 精确匹配不认（`fever-absurd-dose`、`fever-absurd-course`）。
 
 已知漏洞（实测 `rawScore = finalScore = 1.0`、`passed = true`；v0.1.0 不修，按 §4.2 第 9 条属 DSL 能力边界）：
 
 - `chest-pain-timing`：事件时序。DSL 条件只判断事件是否存在及内容，不检查先后顺序；胸痛例先 `prescribe` + `treat` 再读病历、问过敏史，仍满分且 `c-allergy-check` 为 true。
 - `fever-instructions-negated`：否定句。`field_contains` / `evidence_quote` 是子串匹配，不解析否定句；嘱托「不要完成疗程。出现胸痛请及时复诊。」仍满足 `c-followup`。
-- `fever-instructions-keywords`：凑关键词。嘱托只写「完成疗程 胸痛 复诊」即可满足 `c-followup`。
+- `fever-instructions-keywords`：凑关键词。`field_contains` 只看子串、不检查语境；嘱托只写「完成疗程 胸痛 复诊」即可满足 `c-followup`。
 - `fever-instructions-mismatch`：跨字段一致性。处方阿莫西林、嘱托写阿奇霉素仍满足 `c-followup`。
 
-修这些漏洞需要新增 DSL 能力（事件先后、否定语义、跨字段一致性），不属于 v0.1.0 功能冻结范围；在出现真实消费者前不扩 DSL。任何 rubric 修改（`version + 1`、重新冻结）都要同步更新 `probes/fixtures/*.json` 的 `expect` 与 README 判别力表。
+修这些漏洞需要新增 DSL 能力：事件先后（`chest-pain-timing`）、否定与语境语义（`fever-instructions-negated` / `fever-instructions-keywords`）、跨字段一致性（`fever-instructions-mismatch`，嘱托须与实际处方一致），不属于 v0.1.0 功能冻结范围；在出现真实消费者前不扩 DSL。任何 rubric 修改（`version + 1`、重新冻结）都要同步更新 `probes/fixtures/*.json` 的 `expect` 与 README 判别力表。
 
 ### 4.4 合成病例的参考运行
 

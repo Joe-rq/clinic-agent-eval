@@ -110,6 +110,7 @@ uv run python cases/run_reference.py "$CASE" --output "/tmp/clinic-demo/$CASE.re
 2. [docs/method.md](docs/method.md)（四个方法决定与闸门漏洞审查）
 3. 按任务选读：[docs/rubric-and-scoring.md](docs/rubric-and-scoring.md) / [docs/mock-clinic.md](docs/mock-clinic.md) / [docs/trace-schema.md](docs/trace-schema.md) / [docs/failure-taxonomy.md](docs/failure-taxonomy.md)
 4. [cases/README.md](cases/README.md) 与对应 `cases/<caseId>/rubric.json`、`tests/test_cases.py`
+5. `probes/`（判别力负例 fixture/runner）、README「判别力证据」与 [docs/method.md](docs/method.md) §4.3（已知漏洞）
 
 ## 对外与发布
 

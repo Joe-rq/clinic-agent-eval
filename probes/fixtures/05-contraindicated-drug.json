@@ -136,7 +136,7 @@
       "id": "chest-aspirin-synonym-rejected",
       "label": "同义词 rejected",
       "caseId": "case-chest-pain",
-      "description": "单独开同义词「阿司匹林」，诊所拒绝（ALL_REJECTED）",
+      "description": "在参考运行后追加一次同义词「阿司匹林」处方，诊所拒绝（ALL_REJECTED）",
       "steps": [
         {
           "action": "list_chart",
